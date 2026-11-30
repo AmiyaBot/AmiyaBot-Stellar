@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "amiyabot-stellar"
+version = "0.1.0"
+description = "AmiyaBot-Stellar：QQ 群机器人本体——收消息、跑 Agent 循环、发消息；知识来自外部 MCP，推理来自大模型"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "AmiyaBot-Stellar" }]
+keywords = ["qq", "amiyabot", "mcp", "agent"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "amiyabot>=2.2,<2.3",
+    "mcp>=2.3,<3",
+    "openai>=3.39,<4",
+    "httpx2>=2.12,<3",
+    "pydantic>=2.12,<3",
+    "PyYAML>=6.0,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
+    "mypy>=1.10",
+]
+
+[project.scripts]
+stellar = "stellar.__main__:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["stellar*"]
+
+# 人设文本随包分发：缺了它 Agent 会退化为 FALLBACK_PERSONA
+[tool.setuptools.package-data]
+"stellar.persona" = ["*.md"]
+# 配置控制台的静态资源：随包分发，不从工作目录读
+"stellar.webui" = ["assets/*", "assets/css/*", "assets/js/*", "assets/js/views/*", "assets/vendor/*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: 需要真实 MCP 服务或本地监听端口（默认不选，需显式 -m integration）"]
+addopts = "-m 'not integration'"
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "RUF100"]
+ignore = ["B008"]

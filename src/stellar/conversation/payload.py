@@ -1,0 +1,288 @@
+"""从框架消息 payload 里读纯数据：图片/语音附件与引用内容。
+
+这是「平台推了什么 → 我们能读到什么」的翻译层：不依赖框架、不触网，可以离线覆盖。
+``trigger.py`` 的判定只消费这里的返回值。
+
+为什么单独成模块：引用解析的规则很密（嵌套上限、去重、聊天记录识别、分级截断），
+混在触发判定里会让「一条消息该走哪条路」这件小事淹没在细节里。
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import re
+from collections.abc import Iterator
+from typing import Any
+
+from stellar.core.contracts import FaceEmoji, RequestContext
+
+# 引用内容的上限：引用是「补充上下文」而不是主体，堆太多反而稀释当前问题。
+# 聊天记录（message_type=102）要单独放宽：它本身是一整段多人对话，
+# 截太短只能看到开头几轮，反而更容易理解错。
+_QUOTED_MAX_CHARS = 400
+_QUOTED_RECORD_MAX_CHARS = 1500
+_QUOTED_MAX_IMAGES = 4
+_QUOTED_MAX_DEPTH = 3
+_QUOTED_MAX_ELEMENTS = 40
+
+# 聊天记录的正文标记（官方示例里是「=== 消息 1 ===」这种分段）
+_RECORD_MARK = "=== 消息"
+
+# QQ 表情标记：<faceType=4,faceId="",ext="eyJ0ZXh0IjoiW+aDiuiutl0ifQ==">
+_FACE_RE = re.compile(r'<faceType=(\d+),\s*faceId="([^"]*)"(?:,\s*ext="([^"]*)")?\s*>')
+
+
+def extract_voice(data: Any) -> tuple[str, str]:
+    """从框架消息里取出语音：``(音频 URL, 平台侧转写文本)``。
+
+    两个字段都由适配器解包好（``MessageStructure.voice`` / ``voice_text``，
+    amiyabot>=2.1.9 起），转写缺失时是空串。
+
+    QQ 对多数语音自带转写，这条路径**零依赖、零延迟**。拿不到转写时由调用方
+    决定怎么说话，不能因此把整条消息丢掉：用户确实说了话。
+    """
+    url = str(getattr(data, "voice", "") or "").strip()
+    asr = str(getattr(data, "voice_text", "") or "").strip()
+    return url, asr
+
+
+def extract_image_urls(data: Any) -> list[str]:
+    """从框架消息里取出图片 URL（只取字符串，不下载）。
+
+    框架把附件按类型分流，图片放在 ``data.image`` 里；这里兼容「单个字符串」
+    与「对象列表」两种形态，取不到就是空列表。
+    """
+    raw = getattr(data, "image", None) or []
+    if isinstance(raw, str):
+        return [raw]
+
+    urls: list[str] = []
+    for item in raw:
+        url = item if isinstance(item, str) else getattr(item, "url", "")
+        if url:
+            urls.append(str(url))
+    return urls
+
+
+def extract_faces(data: Any) -> list[FaceEmoji]:
+    """读取正文里的 QQ 表情标记，名字从 ``ext`` 的 base64 JSON 里取。
+
+    官方 API 不给这类表情的图片地址，只能拿到名字；``faceType=6`` 的动画表情
+    另有图片附件，走正常的图片收集，这里不重复记。
+    """
+    payload = data if isinstance(data, dict) else getattr(data, "message", None)
+    text = getattr(data, "text", None)
+    if text is None and isinstance(payload, dict):
+        text = payload.get("content")
+    if not isinstance(text, str) or "<faceType" not in text:
+        return []
+
+    faces: list[FaceEmoji] = []
+    for match in _FACE_RE.finditer(text):
+        face_type = int(match.group(1))
+        face_id = match.group(2).strip()
+        name = _face_name(match.group(3) or "")
+        if not name and not face_id:
+            continue
+        faces.append(FaceEmoji(name, face_type, face_id))
+    return faces
+
+
+def _face_name(ext: str) -> str:
+    if not ext:
+        return ""
+    try:
+        raw = base64.b64decode(ext + "=" * (-len(ext) % 4), validate=True)
+        payload = json.loads(raw.decode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return ""
+    text = payload.get("text") if isinstance(payload, dict) else None
+    if not isinstance(text, str):
+        return ""
+    name = text.strip().strip("[]［］【】").strip()
+    if not name or len(name) > 12 or any(char in name for char in "<>\r\n\t"):
+        return ""
+    return name
+
+
+def _iter_msg_elements(elements: Any, depth: int = 0) -> Iterator[dict]:
+    """深度优先遍历 ``msg_elements``。
+
+    平台用它表达「一条消息里嵌了别的消息」：引用（103）、聊天记录（102）、
+    并行消息（101）都是这个结构，而且可以层层嵌套。深度和条数都设上限——
+    一份很长的聊天记录转发能展开出上百个元素，全读完只会拖慢判定、挤爆预算。
+    """
+    if not isinstance(elements, list) or depth > _QUOTED_MAX_DEPTH:
+        return
+
+    for index, item in enumerate(elements):
+        if index >= _QUOTED_MAX_ELEMENTS or not isinstance(item, dict):
+            continue
+        yield item
+        if item.get("msg_elements"):
+            yield from _iter_msg_elements(item["msg_elements"], depth + 1)
+
+
+def _ark_text(ark: Any) -> str:
+    """卡片消息（``ark_data``）的可读文本：优先 ``prompt``，其次标题/描述。
+
+    引用一张分享卡片时，正文只有「看看这个」，卡片里的标题才是信息本体。
+    """
+    if not isinstance(ark, dict):
+        return ""
+
+    prompt = str(ark.get("prompt") or "").strip()
+    if prompt:
+        return prompt
+
+    fields = ark.get("fields")
+    if isinstance(fields, dict):
+        for key in ("title", "desc"):
+            value = str(fields.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def _is_record_element(item: dict[str, Any]) -> bool:
+    """这个元素是不是「聊天记录」（合并转发）而不是单条消息。
+
+    两个判据都认：``message_type=102`` 是官方定义；正文里的 ``=== 消息 N ===``
+    是平台实际下发的分段标记。引用聊天记录时两者至少命中一个。
+    """
+    if item.get("message_type") == 102:
+        return True
+    return _RECORD_MARK in str(item.get("content") or "")
+
+
+def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
+    """从群消息的 ``msg_elements`` 里取出「被引用的内容」。
+
+    为什么需要：用户引用一张图再 @ 机器人说「看看这个」时，平台把原消息放在
+    ``msg_elements``（``message_type=103``）随事件一起推过来，但 ``amiyabot`` 只解了
+    顶层 ``content`` / ``attachments``，所以机器人只看得见后半句「看看这个」，
+    图完全丢失——表现成「没收到图片」。
+
+    这里不调任何接口：数据本来就在事件体里，只是没人读。
+
+    Returns:
+        ``(text, image_urls, sender_nickname, kind)``。
+        ``kind`` 为 ``"message"``（单条消息）或 ``"record"``（聊天记录）；
+        没有引用时四元全为空。
+
+    Note:
+        1. 与当前消息自身的内容做去重：某些推送形态会把当前消息也塞进列表，
+           不去重就会把「看看这个」当成被引用的原话重复一遍。
+        2. 聊天记录是**多人对话**，没有单一发送者，所以 ``sender`` 强制清空——
+           否则会把记录里最后一条的发言人当成「这条引用是谁说的」。
+    """
+    payload = getattr(data, "message", None)
+    if not isinstance(payload, dict):
+        return "", [], "", ""
+
+    elements = payload.get("msg_elements")
+    if not elements:
+        return "", [], "", ""
+
+    own_text = str(payload.get("content") or "").strip()
+    own_images = set(extract_image_urls(data))
+
+    texts: list[str] = []
+    images: list[str] = []
+    sender = ""
+    kind = "message"
+
+    for item in _iter_msg_elements(elements):
+        if _is_record_element(item):
+            kind = "record"
+
+        body = str(item.get("content") or "").strip()
+        if body and body != own_text and body not in texts:
+            texts.append(body)
+
+        for attachment in item.get("attachments") or []:
+            if not isinstance(attachment, dict):
+                continue
+            if not str(attachment.get("content_type") or "").startswith("image"):
+                continue
+            url = str(attachment.get("url") or "").strip()
+            if url and url not in own_images and url not in images:
+                images.append(url)
+
+        if not texts:
+            ark = _ark_text(item.get("ark_data"))
+            if ark:
+                texts.append(ark)
+
+        if not sender:
+            author = item.get("author")
+            if isinstance(author, dict):
+                sender = str(author.get("username") or "").strip()
+
+    if kind == "record":
+        sender = ""
+
+    text = "\n".join(texts).strip()
+    limit = _QUOTED_RECORD_MAX_CHARS if kind == "record" else _QUOTED_MAX_CHARS
+    if len(text) > limit:
+        # 明说「已截断」：只加一个省略号，模型会以为自己看到了完整对话，
+        # 然后基于残缺上下文下结论——这比看不到更糟。
+        text = text[:limit].rstrip() + "…（引用内容过长，已截断）"
+
+    return text, images[:_QUOTED_MAX_IMAGES], sender, kind
+
+
+def quote_shape(payload: dict[str, Any]) -> str:
+    """引用解不出内容时，把结构摘要打进日志。
+
+    只打**键名和条数**，不打具体内容：目的是核对平台字段有没有变
+    （比如 ``msg_elements`` 改名、图片挪到别的字段），不是记录用户说了什么。
+    """
+    elements = payload.get("msg_elements")
+    if not isinstance(elements, list):
+        return f"message_type={payload.get('message_type')!r} no_msg_elements keys={sorted(payload)}"
+
+    shapes = []
+    for item in elements[:3]:
+        if isinstance(item, dict):
+            shapes.append("{" + ",".join(sorted(item)) + "}")
+        else:
+            shapes.append(type(item).__name__)
+    return f"message_type={payload.get('message_type')!r} n={len(elements)} {' '.join(shapes)}"
+
+
+def format_quoted(ctx: RequestContext) -> str:
+    """把引用内容渲染成带标记的一段前缀，供拼进模型输入。
+
+    标记不能省：模型必须分清「引用里的话」和「用户这次说的话」，
+    否则会把别人的问题当成自己的任务来答。
+    """
+    if not ctx.has_quoted:
+        return ""
+
+    if ctx.quoted_kind == "record":
+        # 聊天记录是几个人在说话，不能让模型当成「某个人说的这一句」
+        head = "[引用了一段聊天记录（多人对话）]"
+    elif ctx.quoted_sender:
+        head = f"[引用 @{ctx.quoted_sender} 的消息]"
+    else:
+        head = "[引用消息]"
+    parts = [head]
+    if ctx.quoted_text:
+        parts.append(ctx.quoted_text)
+    if ctx.quoted_images:
+        parts.append(f"（含 {len(ctx.quoted_images)} 张图片，见附图）")
+    parts.append("[引用结束]")
+    return "\n".join(parts)
+
+
+__all__ = [
+    "extract_faces",
+    "extract_image_urls",
+    "extract_voice",
+    "format_quoted",
+    "parse_quoted",
+    "quote_shape",
+]

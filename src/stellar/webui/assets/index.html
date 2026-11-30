@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stellar 控制台</title>
+<script>
+  // 先定主题再渲染，避免深色下闪一帧白底
+  try {
+    const saved = localStorage.getItem("stellar.console.theme") || "auto";
+    const dark = saved === "dark" || (saved === "auto" && matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  } catch (e) {}
+</script>
+<link rel="stylesheet" href="/assets/css/console.css">
+</head>
+<body>
+<div id="app">
+  <div class="boot">
+    <div class="boot-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 2.6 20.4 7v10L12 21.4 3.6 17V7z"/>
+        <path d="M12 7.2 16.6 9.8v4.4L12 16.8l-4.6-2.6V9.8z"/>
+      </svg>
+    </div>
+    <div class="boot-text">正在连接控制台…</div>
+  </div>
+</div>
+<noscript><div class="noscript">这个页面需要 JavaScript 才能编辑配置、查看记录。</div></noscript>
+
+<script defer src="/assets/vendor/naive-ui.js"></script>
+<script defer src="/assets/js/core.js"></script>
+<script defer src="/assets/js/views/dashboard.js"></script>
+<script defer src="/assets/js/views/config.js"></script>
+<script defer src="/assets/js/views/profiles.js"></script>
+<script defer src="/assets/js/views/records.js"></script>
+<script defer src="/assets/js/views/archives.js"></script>
+<script defer src="/assets/js/views/stickers.js"></script>
+<script defer src="/assets/js/app.js"></script>
+</body>
+</html>

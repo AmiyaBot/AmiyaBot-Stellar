@@ -1,0 +1,67 @@
+# ============================================================================
+# AmiyaBot-Stellar 容器编排
+#
+#   make up                         # 构建 + 后台启动（构建后清悬空镜像）
+#   docker compose logs -f stellar  # 跟日志（关键字段都在 stdout）
+#   docker compose restart stellar  # 手改 config.yaml 后重启；控制台保存会热重载，不用重启
+#   docker compose down             # 停止（命名卷保留运行期数据）
+#
+# 凭据全部在 config.yaml 里（可写挂载注入），镜像里不含 config.yaml。
+# ============================================================================
+
+services:
+  stellar:
+    build:
+      context: .
+      # 国内网络默认走阿里云（官方 PyPI 拉 playwright 等大包会卡很久）；
+      # 需要换源时：PIP_INDEX_URL=... make up
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple}
+    image: amiya-bot-stellar:latest
+    container_name: amiya-bot-stellar
+    restart: unless-stopped
+
+    environment:
+      TZ: Asia/Shanghai
+
+    # 容器要访问宿主机上的服务（如自建 Amiya-TTS）时用 host.docker.internal：
+    # Linux 走 host-gateway，Docker Desktop（Mac / Windows）已内置这个名字。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    volumes:
+      # 全量配置（含凭据）挂载进去：手改后 `docker compose restart stellar` 生效。
+      # 必须是**可写**挂载：配置控制台要回写这份文件（只读时保存会失败）。
+      # 镜像里不带 config.yaml，所以这个挂载是必需的。
+      # 首次部署：cp config.yaml.example config.yaml，再填写凭据与 mcp.servers[].url。
+      # 注意：本文件必须先存在（否则会被 Docker 建成目录，导致加载失败）。
+      - ./config.yaml:/app/config.yaml
+      # 日志与框架媒体资源用命名卷：避免 bind mount 的属主/权限问题
+      - stellar-logs:/app/logs
+      - stellar-resource:/app/resource
+      # 运行期数据（会话记忆、旁听窗口、群风格、群记忆、表情库、回复记录）：
+      # 不挂卷则每次重建容器都会丢失
+      - stellar-data:/app/data
+
+    # 媒体服务（框架下完内网图再上传）默认绑容器内 127.0.0.1:8086，只服务容器自己，
+    # 不需要映射到宿主机；要暴露得先把 config.yaml 的 media.host 改成 0.0.0.0。
+    # ports:
+    #   - "8086:8086"
+
+    # 配置控制台：容器内绑 0.0.0.0:8787（config.yaml 的 webui.host），这里映射到宿主机。
+    # 只绑宿主机环回地址：口令是唯一防线，别顺手把它放到局域网上。
+    # 要让同网段的机器访问，改成 "8787:8787" 并确认口令足够长。
+    ports:
+      - "127.0.0.1:8787:8787"
+
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  stellar-logs:
+  stellar-resource:
+  stellar-data:

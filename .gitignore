@@ -1,0 +1,51 @@
+# 虚拟环境
+.venv/
+venv/
+
+# 敏感凭据：config.yaml 含 secrets 段，本地保留、不入库（模板 config.yaml.example 入库）
+/config.yaml
+# 配置控制台每次保存前留的备份，同样是明文凭据
+/config.yaml.*
+!/config.yaml.example
+.env
+.env.local
+.env.*.local
+
+# 本地日志目录（运行期生成）
+logs/
+
+# 运行期状态（群风格档案、群记忆等，学出来的东西不该入库）
+data/
+
+# 框架运行期资源（媒体服务静态目录）
+resource/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 测试与工具缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 日志
+*.log
+
+# 编辑器
+.idea/
+.vscode/
+.DS_Store
+
+# 本地工具状态（WorkBuddy 会话/任务数据，不入库）
+.workbuddy/
+
+# 临时文件
+.temp/
+
+# 构建产物
+*.whl
+*.tar.gz

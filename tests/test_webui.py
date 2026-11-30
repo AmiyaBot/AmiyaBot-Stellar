@@ -1,0 +1,1015 @@
+"""配置控制台测试：只改值、不泄密、校验与启动同一套规则。
+
+三条被锁住的性质：
+
+1. ``config.yaml`` 的注释逐字节不变（文本级补丁，不是 dump 整棵树）；
+2. 凭据只以「已设置 · 尾号」出现，明文永不出现在接口响应里；
+3. 保存前的校验与 ``load_settings`` 完全同源（``check_config``），
+   不会出现「网页说没事、启动报错」这种最难查的偏差。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import urllib.error
+import urllib.parse
+import urllib.request
+from email.message import Message
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from stellar.config import BehaviorConfig, Secrets, check_config
+from stellar.core.contracts import RequestContext
+from stellar.core.journal import ReplyJournal
+from stellar.webui import server as console
+from stellar.webui.schema import PROFILE_FIELDS, SECTIONS, describe, field_defaults
+from stellar.webui.yamlpatch import (
+    ConfigDocument,
+    PatchError,
+    encode_scalar,
+    encode_string,
+    write_config,
+)
+
+SAMPLE = """\
+# 顶部说明：这份文件的注释比字段值值钱
+secrets:
+  # 机器人
+  qq_appid: "102000001"
+  qq_client_secret: "secret-value-1234"
+
+llm:
+  provider: deepseek
+  # 模型凭据
+  api_key: "sk-abcdefgh12345678"
+  model: "deepseek-flash"
+
+mcp:
+  servers:
+    - name: amiya
+      # 地址必填
+      url: "http://127.0.0.1:9000/mcp"
+      enabled: true
+      timeout_ms: 15000
+      max_retry: 3
+      # 显式代理，一般留空
+      proxy: null
+
+web:
+  enabled: false
+  # 留空复用模型 key
+  api_key: ""
+
+bot:
+  # 统一前缀
+  prefix: ""
+  reply_on_error: true
+
+ambient:
+  enabled: true
+  # 冷却决定节奏
+  cooldown_s: 600
+  names: ["阿米娅", "amiya"]
+  stop_sequences:
+    - "a"
+    - "b"
+
+webui:
+  enabled: true
+  host: 127.0.0.1
+  port: 8787
+  token: ""
+"""
+
+
+def _write(work_dir: Path, body: str = SAMPLE, name: str = "config.yaml") -> Path:
+    path = work_dir / name
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def _state(path: Path) -> console._State:  # 同包的内部状态，测试直接用
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return console._State(config_path=path, settings=check_config(raw, quiet=True)[2], started_at=0.0)
+
+
+def _state_with_journal(path: Path, capacity: int = 10) -> tuple[console._State, ReplyJournal]:
+    """带回复记录的控制台状态（记录页与控制台首屏都要读它）。"""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    journal = ReplyJournal(capacity=capacity)
+    state = console._State(
+        config_path=path,
+        settings=check_config(raw, quiet=True)[2],
+        started_at=0.0,
+        journal=journal,
+    )
+    return state, journal
+
+
+def _seed(journal: ReplyJournal, text: str = "银灰精二需要什么材料", reply: str = "4 个近卫双芯片") -> dict:
+    ctx = RequestContext(text=text, user_id="u-1", nickname="博士", channel="group", channel_id="g-1")
+    ctx.session_key = "group:g-1:u-1"
+    record = journal.begin(ctx)
+    assert record is not None
+    record["outbound"]["text"] = reply
+    journal.commit(record, ms=1200)
+    return record
+
+
+def _comments(text: str) -> list[str]:
+    return [line for line in text.split("\n") if line.strip().startswith("#")]
+
+
+# ---------------------------------------------------------------------------
+# 文本级补丁：注释与排版
+# ---------------------------------------------------------------------------
+
+
+def test_patch_changes_only_target_lines() -> None:
+    """改三个值，注释一行不少、其它行原样保留。"""
+    doc = ConfigDocument(SAMPLE)
+    doc.set_value("bot", "prefix", "/")
+    doc.set_value("ambient", "cooldown_s", 300)
+    doc.set_value("secrets", "qq_appid", "999")
+
+    assert _comments(doc.text) == _comments(SAMPLE)
+    before = SAMPLE.split("\n")
+    after = doc.text.split("\n")
+    assert len(before) == len(after)
+    changed = [index for index, (a, b) in enumerate(zip(before, after, strict=True)) if a != b]
+    assert len(changed) == 3
+    assert "prefix: /" in doc.text
+    assert "cooldown_s: 300" in doc.text
+
+
+def test_patch_respects_list_style() -> None:
+    """flow 列表保持 flow、block 列表保持 block——不因为改值把排版风格换掉。"""
+    doc = ConfigDocument(SAMPLE)
+    doc.set_value("ambient", "names", ["阿米娅"])
+    assert 'names: ["阿米娅"]' in doc.text
+
+    doc.set_value("ambient", "stop_sequences", ["x", "z"])
+    assert "  stop_sequences:\n    - x\n    - z\n" in doc.text
+
+
+def test_patch_inserts_missing_field() -> None:
+    """字段在用户文件里被删过时，改回非默认值要能插进去而不是静默丢弃。"""
+    doc = ConfigDocument(SAMPLE)
+    doc.set_value("bot", "ignore_bots", False)
+    assert "  ignore_bots: false" in doc.text
+    assert yaml.safe_load(doc.text)["bot"]["ignore_bots"] is False
+
+
+def test_patch_raises_for_unknown_section() -> None:
+    doc = ConfigDocument(SAMPLE)
+    with pytest.raises(PatchError):
+        doc.set_value("nope", "key", 1)
+
+
+def test_patch_servers_add_update_remove() -> None:
+    """服务端列表的增删改都要落在正确缩进上，且写回后仍是合法 YAML。"""
+    doc = ConfigDocument(SAMPLE)
+    doc.set_server_value(0, "url", "http://10.0.0.2:8000/mcp")
+    doc.add_server({"name": "wiki", "url": "http://10.0.0.3:8000/mcp", "enabled": False})
+    assert doc.server_count() == 2
+
+    doc.set_server_value(1, "max_retry", 5)
+    doc.remove_server(1)
+    assert doc.server_count() == 1
+
+    data = yaml.safe_load(doc.text)
+    assert data["mcp"]["servers"][0]["url"] == "http://10.0.0.2:8000/mcp"
+    assert "# 显式代理，一般留空" in doc.text  # 删到的是新项，原注释还在
+
+
+def test_encode_scalar_roundtrip() -> None:
+    """容易被 YAML 误解析的字符串要加引号：布尔词、数字串、空串、含冒号。"""
+    cases = ["true", "no", "600", "3.14", "", "a: b", "#hash", "普通文本", "https://x/y"]
+    for value in cases:
+        assert yaml.safe_load(f"k: {encode_string(value)}") == {"k": value}, value
+
+    assert yaml.safe_load(f"k: {encode_scalar(0.1)}") == {"k": 0.1}
+    assert yaml.safe_load(f"k: {encode_scalar(True)}") == {"k": True}
+
+
+def test_write_config_falls_back_for_bind_mount(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """单文件 bind mount 不允许 rename 覆盖目标：必须退回原地写，否则容器里永远存不上。"""
+    path = _write(work_dir)
+
+    def _busy(source: object, target: object) -> None:
+        raise OSError(16, "Device or resource busy")
+
+    monkeypatch.setattr(os, "replace", _busy)
+    backup = write_config(path, SAMPLE.replace('prefix: ""', 'prefix: "/"'))
+
+    assert backup is not None and backup.exists()
+    assert 'prefix: "/"' in path.read_text(encoding="utf-8")
+    assert not list(work_dir.glob(".config.yaml.*.tmp")), "回退路径要清掉临时文件"
+
+
+def test_write_config_backup_dir(work_dir: Path) -> None:
+    """容器里单文件挂载时同目录不持久化：备份目录必须可控。"""
+    path = _write(work_dir)
+    backup_dir = work_dir / "data" / "config-backup"
+
+    backup = write_config(path, SAMPLE.replace('prefix: ""', 'prefix: "/"'), backup_dir)
+
+    assert backup is not None
+    assert backup.parent == backup_dir
+    assert backup.read_text(encoding="utf-8") == SAMPLE
+
+
+def test_write_config_backup_and_mode(work_dir: Path) -> None:
+    path = _write(work_dir)
+    backup = write_config(path, SAMPLE.replace('prefix: ""', 'prefix: "/"'))
+
+    assert backup is not None and backup.exists()
+    assert backup.read_text(encoding="utf-8") == SAMPLE
+    assert 'prefix: "/"' in path.read_text(encoding="utf-8")
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    assert mode == 0o600, f"含凭据的文件权限应为 600，实际 {oct(mode)}"
+
+
+# ---------------------------------------------------------------------------
+# 字段表：不能漏字段
+# ---------------------------------------------------------------------------
+
+
+def test_schema_covers_every_behavior_field() -> None:
+    """``models.py`` 里的每个字段都必须在控制台出现——漏了就等于「网页改不到」。"""
+    described = {f"{section['id']}.{field['key']}" for section in describe() for field in section["fields"]}
+    missing: list[str] = []
+
+    for name, info in BehaviorConfig.model_fields.items():
+        if name in ("mcp", "llm"):
+            # servers 是列表，由专门的卡片渲染；llm 移到「模型配置」页
+            continue
+        model = info.annotation
+        for key in model.model_fields:  # type: ignore[union-attr]
+            if f"{name}.{key}" not in described:
+                missing.append(f"{name}.{key}")
+
+    for key in Secrets.model_fields:
+        if f"secrets.{key}" not in described:
+            missing.append(f"secrets.{key}")
+
+    assert not missing, f"这些字段没有出现在控制台：{missing}"
+
+
+def test_llm_is_managed_by_model_page() -> None:
+    """系统配置不再出现模型段；模型参数由模型配置页的字段表覆盖。"""
+    assert "llm" not in {section["id"] for section in describe()}
+    keys = {field.key for field in PROFILE_FIELDS}
+    assert {"provider", "api_key", "base_url", "model", "temperature", "thinking", "reasoning_effort"} <= keys
+
+
+def test_schema_defaults_are_valid() -> None:
+    """字段表里声明的 key 必须都能在模型上取到默认值。"""
+    defaults = field_defaults()
+    for section in SECTIONS:
+        for item in section.fields:
+            assert f"{section.id}.{item.key}" in defaults, f"{section.id}.{item.key} 没有默认值"
+
+
+# ---------------------------------------------------------------------------
+# 读取：凭据只给「已设置」
+# ---------------------------------------------------------------------------
+
+
+def test_snapshot_masks_secrets(work_dir: Path) -> None:
+    snapshot = _state(_write(work_dir)).snapshot()
+
+    # 模型段已移到「模型配置」页，系统配置快照不再返回它
+    assert "llm.api_key" not in snapshot["values"]
+    assert "llm.api_key" not in snapshot["secrets"]
+    assert snapshot["secrets"]["secrets.qq_client_secret"]["set"] is True
+    # 整份响应里不能出现明文
+    dumped = json.dumps(snapshot, ensure_ascii=False)
+    assert "sk-abcdefgh12345678" not in dumped
+    assert "secret-value-1234" not in dumped
+
+
+def test_snapshot_reports_missing_fields(work_dir: Path) -> None:
+    body = SAMPLE.replace('  api_key: "sk-abcdefgh12345678"\n', "")
+    snapshot = _state(_write(work_dir, body)).snapshot()
+    paths = [issue["path"] for issue in snapshot["issues"]]
+    assert "llm.api_key" in paths
+    assert snapshot["status"]["config_ok"] is False
+
+
+def test_snapshot_tolerates_broken_yaml(work_dir: Path) -> None:
+    """YAML 坏了也要能把页面打开——修配置的前提是界面还能运行。"""
+    path = _write(work_dir, "secrets:\n  qq_appid: [unclosed\n")
+    state = console._State(config_path=path, settings=None, boot_error="boom", started_at=0.0)
+    snapshot = state.snapshot()
+    assert snapshot["meta"]["parse_error"]
+    assert snapshot["status"]["boot_error"] == "boom"
+
+
+# ---------------------------------------------------------------------------
+# 保存：校验 → 补丁 → 写盘
+# ---------------------------------------------------------------------------
+
+
+def test_save_only_patches_submitted_fields(work_dir: Path) -> None:
+    path = _write(work_dir)
+    state = _state(path)
+
+    status, body = state.save({"ambient.cooldown_s": 900}, None, force=False)
+
+    assert status == 200 and body["ok"] is True
+    text = path.read_text(encoding="utf-8")
+    assert "cooldown_s: 900" in text
+    assert 'prefix: ""' in text  # 没提交的字段原样
+    assert _comments(text) == _comments(SAMPLE)
+
+
+def test_save_allows_llm_path_even_though_it_is_hidden(work_dir: Path) -> None:
+    """系统配置不显示 llm，但模型配置页的默认模型卡仍要通过同一个保存接口写它。"""
+    path = _write(work_dir)
+    state = _state(path)
+
+    status, body = state.save({"llm.model": "deepseek-chat"}, None, force=False)
+
+    assert status == 200 and body["ok"] is True
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["llm"]["model"] == "deepseek-chat"
+
+
+def test_save_rejects_unknown_path(work_dir: Path) -> None:
+    state = _state(_write(work_dir))
+    status, body = state.save({"ambient.whatever": 1}, None, force=False)
+    assert status == 400
+    assert "未知字段" in body["message"]
+
+
+def test_save_blocks_invalid_config_unless_forced(work_dir: Path) -> None:
+    path = _write(work_dir)
+    state = _state(path)
+
+    status, body = state.save({"ambient.cooldown_s": -5}, None, force=False)
+    assert status == 422
+    assert any(issue["path"] == "ambient.cooldown_s" for issue in body["issues"])
+    assert "cooldown_s: 600" in path.read_text(encoding="utf-8"), "校验失败时不应写盘"
+
+    status, body = state.save({"ambient.cooldown_s": -5}, None, force=True)
+    assert status == 200 and body["ok"] is True
+    assert "cooldown_s: -5" in path.read_text(encoding="utf-8")
+
+
+def test_save_merges_partial_server_payload(work_dir: Path) -> None:
+    """前端只提交脏字段（``{_origin: 0, url: ...}``），其余字段用原有值补齐。"""
+    path = _write(work_dir)
+    state = _state(path)
+
+    status, body = state.save(
+        {},
+        [{"_origin": 0, "url": "http://10.0.0.9:8080/mcp"}],
+        force=False,
+    )
+    assert status == 200 and body["ok"] is True, body
+
+    server = yaml.safe_load(path.read_text(encoding="utf-8"))["mcp"]["servers"][0]
+    assert server["url"] == "http://10.0.0.9:8080/mcp"
+    assert server["timeout_ms"] == 15000
+    assert server["name"] == "amiya"
+
+
+def test_save_adds_and_removes_servers(work_dir: Path) -> None:
+    path = _write(work_dir)
+    state = _state(path)
+
+    added = {
+        "_origin": -1,
+        "name": "wiki",
+        "url": "http://10.0.0.3:8000/mcp",
+        "enabled": True,
+        "timeout_ms": 8000,
+    }
+    status, body = state.save({}, [{"_origin": 0}, added], force=False)
+    assert status == 200, body
+    servers = yaml.safe_load(path.read_text(encoding="utf-8"))["mcp"]["servers"]
+    assert [item["name"] for item in servers] == ["amiya", "wiki"]
+
+    # 只交回第一个 -> 第二个被删
+    status, body = state.save({}, [{"_origin": 0}], force=False)
+    assert status == 200, body
+    servers = yaml.safe_load(path.read_text(encoding="utf-8"))["mcp"]["servers"]
+    assert [item["name"] for item in servers] == ["amiya"]
+
+
+def test_save_secret_overwrites_and_clears(work_dir: Path) -> None:
+    path = _write(work_dir)
+    state = _state(path)
+
+    # 用可选的搜索 key：必填项清空会被校验拦下（那是正确行为，另有用例覆盖）
+    status, _ = state.save({"web.api_key": "sk-new-key-9999"}, None, force=False)
+    assert status == 200
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["web"]["api_key"] == "sk-new-key-9999"
+
+    status, _ = state.save({"web.api_key": ""}, None, force=False)
+    assert status == 200
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["web"]["api_key"] == ""
+
+
+def test_save_seeded_when_file_absent(work_dir: Path) -> None:
+    """config.yaml 不存在时，保存要能按模板创建（首次部署走网页也能起步）。"""
+    example = work_dir / "config.yaml.example"
+    example.write_text(SAMPLE, encoding="utf-8")
+    path = work_dir / "config.yaml"
+    state = console._State(config_path=path, settings=None, started_at=0.0)
+
+    assert state.snapshot()["meta"]["seeded_from"] == "config.yaml.example"
+    status, body = state.save({"ambient.cooldown_s": 120}, None, force=False)
+    assert status == 200, body
+    assert path.exists()
+    assert "cooldown_s: 120" in path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 安全：口令与绑定地址
+# ---------------------------------------------------------------------------
+
+
+def test_token_match_is_constant_time_and_strict() -> None:
+    assert console.token_matches("abc", "abc") is True
+    assert console.token_matches("abc", "abd") is False
+    assert console.token_matches("abc", "") is False
+    assert console.token_matches("", "") is True
+
+
+def test_non_loopback_host_requires_token() -> None:
+    raw = yaml.safe_load(SAMPLE)
+    raw["webui"] = {"enabled": True, "host": "0.0.0.0", "port": 8787, "token": ""}
+    missing, invalid, settings = check_config(raw, quiet=True)
+    assert settings is None
+    assert any("webui.token" in item for item in invalid)
+
+    raw["webui"]["token"] = "s3cret"
+    missing, invalid, settings = check_config(raw, quiet=True)
+    assert not invalid and settings is not None
+
+
+# ---------------------------------------------------------------------------
+# 控制台与回复记录：只读接口
+# ---------------------------------------------------------------------------
+
+
+def test_snapshot_exposes_record_count(work_dir: Path) -> None:
+    state, journal = _state_with_journal(_write(work_dir))
+    _seed(journal)
+    snapshot = state.snapshot()
+    assert snapshot["records"]["count"] == 1
+    assert snapshot["records"]["capacity"] == 10
+
+
+def test_dashboard_reports_features_stats_and_recent(work_dir: Path) -> None:
+    state, journal = _state_with_journal(_write(work_dir))
+    _seed(journal)
+
+    data = state.dashboard()
+    assert data["stats"]["total"] == 1
+    assert data["stats"]["avg_ms"] == 1200
+    assert {item["name"] for item in data["features"]} >= {"触发", "旁听", "群风格", "联网搜索"}
+    assert data["recent"][0]["text"] == "银灰精二需要什么材料"
+    assert data["system"]["config_path"].endswith("config.yaml")
+    assert data["model"]["model"] == "deepseek-flash"
+
+
+def test_dashboard_survives_missing_settings(work_dir: Path) -> None:
+    """救援模式没有 Settings：控制台仍要能开，不能整页 500。"""
+    state = console._State(config_path=_write(work_dir), settings=None, boot_error="配置坏了")
+    data = state.dashboard()
+    assert data["features"] == []
+    assert data["model"] == {}
+    assert data["system"]["boot_error"] == "配置坏了"
+
+
+def test_records_list_and_detail(work_dir: Path) -> None:
+    state, journal = _state_with_journal(_write(work_dir))
+    record = _seed(journal)
+
+    listing = state.records({"limit": ["5"]})
+    assert listing["total"] == 1
+    assert listing["records"][0]["id"] == record["id"]
+    assert listing["records"][0]["reply"] == "4 个近卫双芯片"
+
+    detail = state.record(record["id"])
+    assert detail["inbound"]["text"] == "银灰精二需要什么材料"
+    assert state.record("不存在的-id") is None
+
+
+def test_records_filters_and_limits(work_dir: Path) -> None:
+    state, journal = _state_with_journal(_write(work_dir))
+    _seed(journal, "银灰精二需要什么材料")
+    _seed(journal, "随便聊聊")
+
+    only = state.records({"q": ["银灰"]})
+    assert only["total"] == 1
+    assert state.records({"status": ["error"]})["total"] == 0
+    assert len(state.records({"limit": ["1"]})["records"]) == 1
+
+
+def test_records_without_journal_is_empty(work_dir: Path) -> None:
+    state = console._State(config_path=_write(work_dir), settings=None)
+    listing = state.records({})
+    assert listing["enabled"] is False
+    assert listing["records"] == []
+    assert state.record("x") is None
+    assert state.clear_records() == 0
+
+
+def test_clear_records_empties_memory(work_dir: Path) -> None:
+    state, journal = _state_with_journal(_write(work_dir))
+    _seed(journal)
+    _seed(journal, "第二条")
+    assert state.clear_records() == 2
+    assert state.records({})["total"] == 0
+
+
+# ---------------------------------------------------------------------------
+# HTTP 层：新接口的鉴权与清空
+# ---------------------------------------------------------------------------
+
+
+def _get(url: str, token: str = "") -> tuple[int, dict]:
+    request = urllib.request.Request(url, headers={"X-Stellar-Token": token} if token else {})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+def _post(url: str, body: dict, token: str = "") -> tuple[int, dict]:
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Stellar-Token"] = token
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+@pytest.mark.integration
+def test_console_http_routes_and_auth(work_dir: Path) -> None:
+    """起一个真的回环服务：路由、鉴权、清空都要在这层验证。
+
+    标记为 integration 只因为离线用例禁止建连接（``_forbid_network``），
+    它不依赖任何外部服务。
+    """
+    state, journal = _state_with_journal(_write(work_dir))
+    record = _seed(journal)
+    state.sources["kb"] = console.PageSource(
+        snapshot=lambda: {"enabled": True, "groups": [{"group_id": "g1"}]},
+        reset=lambda group_id: group_id == "g1",
+    )
+    handle = console._build(state, "127.0.0.1", 0, "s3cret")
+    handle.start()
+    try:
+        assert _get(handle.url + "/api/dashboard")[0] == 401
+        assert _get(handle.url + "/api/records")[0] == 401
+
+        status, body = _get(handle.url + "/api/dashboard", token="s3cret")
+        assert status == 200
+        assert body["stats"]["total"] == 1
+
+        status, body = _get(handle.url + f"/api/records/{record['id']}", token="s3cret")
+        assert status == 200
+        assert body["record"]["outbound"]["text"] == "4 个近卫双芯片"
+
+        status, body = _get(handle.url + "/api/kb", token="s3cret")
+        assert status == 200
+        assert body["data"]["groups"][0]["group_id"] == "g1"
+        status, body = _post(handle.url + "/api/kb/reset", {"group_id": "g1"}, token="s3cret")
+        assert status == 200
+        assert body["removed"] is True
+
+        missing = urllib.parse.quote("不存在的记录")
+        assert _get(handle.url + f"/api/records/{missing}", token="s3cret")[0] == 404
+
+        status, body = _post(handle.url + "/api/records/clear", {}, token="s3cret")
+        assert status == 200
+        assert body["removed"] == 1
+        assert _get(handle.url + "/api/records", token="s3cret")[1]["total"] == 0
+    finally:
+        handle.close()
+
+
+@pytest.mark.integration
+def test_console_http_rejects_wrong_token(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+    handle = console._build(state, "127.0.0.1", 0, "s3cret")
+    handle.start()
+    try:
+        status, body = _get(handle.url + "/api/records", token="wrong")
+        assert status == 401
+        assert body["auth"] is True
+    finally:
+        handle.close()
+
+
+# ---------------------------------------------------------------------------
+# 音色管理：provider / key 不到位时不发外网请求
+# ---------------------------------------------------------------------------
+
+_TTS_HEAD = """\
+secrets:
+  qq_appid: "102000001"
+  qq_client_secret: "secret-value-1234"
+
+llm:
+  provider: deepseek
+  api_key: "sk-abcdefgh12345678"
+  model: "deepseek-flash"
+
+mcp:
+  servers:
+    - name: amiya
+      url: "http://127.0.0.1:9000/mcp"
+
+tts:
+  provider: {provider}
+  api_key: {api_key}
+"""
+
+
+def test_voice_routes_need_modelverse(work_dir: Path) -> None:
+    """合成方式不是 IndexTTS-2.5 时直接说清楚，不拿别人的 key 去打 ModelVerse。"""
+    path = _write(work_dir, _TTS_HEAD.format(provider="amiya", api_key='""'))
+    status, body = _state(path).tts_voices()
+
+    assert status == 400
+    assert "IndexTTS-2.5" in body["message"]
+
+
+def test_voice_routes_need_key(work_dir: Path) -> None:
+    path = _write(work_dir, _TTS_HEAD.format(provider="modelverse", api_key='""'))
+    state = _state(path)
+
+    assert state.tts_voices()[0] == 400
+    assert "合成 Key" in state.tts_voices()[1]["message"]
+    assert state.create_tts_voice({"audio": "UkZGRg==", "duration_ms": 3000})[0] == 400
+
+
+def test_voice_create_rejects_bad_audio(work_dir: Path) -> None:
+    path = _write(work_dir, _TTS_HEAD.format(provider="modelverse", api_key='"sk-mv"'))
+    state = _state(path)
+
+    status, body = state.create_tts_voice({"name": "x", "audio": "不是base64", "duration_ms": 3000})
+    assert status == 400
+    assert "base64" in body["message"]
+
+    status, body = state.create_tts_voice({"name": "x", "audio": "UkZGRg==", "duration_ms": 0})
+    assert status == 400
+    assert "时长" in body["message"]
+
+
+
+
+def test_page_without_source_is_unavailable(work_dir: Path) -> None:
+    """救援模式或功能未装配：页面要能自己说清楚，而不是回 500。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    body = state.page("kb")
+    assert body["ok"] is True
+    assert body["available"] is False
+    assert body["data"] == {}
+    assert body["reason"]
+
+
+def test_page_returns_snapshot_and_reset_calls_component(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+    reset_calls: list[str] = []
+    state.sources["style"] = console.PageSource(
+        snapshot=lambda: {"enabled": True, "groups": [{"group_id": "g1", "level": 2}]},
+        reset=lambda group_id: reset_calls.append(group_id) or True,
+    )
+
+    body = state.page("style")
+    assert body["available"] is True
+    assert body["data"]["groups"][0]["group_id"] == "g1"
+
+    status, payload = state.reset_page("style", "g1")
+    assert status == 200
+    assert payload["removed"] is True
+    assert reset_calls == ["g1"]
+
+
+def test_reset_requires_group_id_and_handler(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+    state.sources["kb"] = console.PageSource(snapshot=lambda: {"enabled": True})
+    assert state.reset_page("kb", "  ")[0] == 400
+    assert state.reset_page("kb", "g1")[0] == 404
+    assert state.reset_page("nope", "g1")[0] == 404
+
+
+def test_page_snapshot_failure_is_reported_not_raised(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+
+    def boom() -> dict:
+        raise RuntimeError("坏档案")
+
+    state.sources["kb"] = console.PageSource(snapshot=boom)
+    body = state.page("kb")
+    assert body["ok"] is False
+    assert body["available"] is True
+    assert "RuntimeError" in body["message"]
+
+
+def test_reset_handler_failure_returns_500(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+
+    def boom(_: str) -> bool:
+        raise OSError("磁盘只读")
+
+    state.sources["kb"] = console.PageSource(snapshot=lambda: {}, reset=boom)
+    status, payload = state.reset_page("kb", "g1")
+    assert status == 500
+    assert payload["ok"] is False
+
+
+def test_page_detail_is_fetched_only_when_asked(work_dir: Path) -> None:
+    """列表不带正文：只有带 group 的请求才附详情，避免轮询搬大包。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    asked: list[str] = []
+
+    def detail(group_id: str) -> list[dict]:
+        asked.append(group_id)
+        return [{"title": "基建排班", "group_id": group_id}]
+
+    state.sources["kb"] = console.PageSource(
+        snapshot=lambda: {"enabled": True, "groups": [{"group_id": "g1"}]},
+        detail=detail,
+    )
+
+    assert "detail" not in state.page("kb")["data"]
+    body = state.page("kb", "g1")
+    assert body["data"]["detail"] == {"group_id": "g1", "notes": [{"title": "基建排班", "group_id": "g1"}]}
+    assert asked == ["g1"]
+
+
+def test_tts_form_shows_fields_per_provider() -> None:
+    """音色是专用控件；参考音只属于 amiya，语种/语速只属于 modelverse。"""
+    from stellar.webui.schema import describe
+
+    section = next(item for item in describe() if item["id"] == "tts")
+    fields = {item["key"]: item for item in section["fields"]}
+
+    assert fields["voice_id"]["kind"] == "voice"
+    assert fields["voice_id"]["show_if"] is None
+    assert list(fields["voice_id"]["options"]) == ["stella", "tide"]
+    assert fields["ref_audio_path"]["show_if"] == {"path": "tts.provider", "value": "amiya"}
+    assert fields["prompt_text"]["show_if"] == {"path": "tts.provider", "value": "amiya"}
+    assert fields["voice_source"]["show_if"] == {"path": "tts.provider", "value": "modelverse"}
+    assert fields["language"]["show_if"] == {"path": "tts.provider", "value": "modelverse"}
+    assert fields["speed"]["show_if"] == {"path": "tts.provider", "value": "modelverse"}
+    assert fields["provider"]["show_if"] is None
+    assert list(fields["provider"]["options"]) == ["deepseek", "amiya", "modelverse"]
+
+
+# ---------------------------------------------------------------------------
+# 表情包管理
+# ---------------------------------------------------------------------------
+
+
+def _sticker_source(calls: list) -> console.StickerSource:
+    sticker_id = "s_0123456789ab"
+
+    def add(data: bytes, *, source: str) -> str:
+        calls.append(("add", data, source))
+        return "added"
+
+    def change(action: str, target: str, payload: object = None) -> bool:
+        calls.append((action, target, payload))
+        return target == sticker_id
+
+    return console.StickerSource(
+        snapshot=lambda: {"counts": {"ready": 1}, "queue": 2, "pause_reason": "模型不支持图片"},
+        page=lambda **kwargs: calls.append(("page", kwargs)) or {"items": [{"id": sticker_id}], "total": 1},
+        file=lambda target: (b"GIF89a", "gif") if target == sticker_id else None,
+        add=add,
+        update_tags=lambda target, payload: change("update", target, payload),
+        set_blocked=lambda target, reason: change("block", target, reason),
+        unblock=lambda target: change("unblock", target),
+        delete=lambda target: change("delete", target),
+        relearn=lambda target: change("relearn", target),
+        export=lambda: b"PK archive",
+        clear=lambda: calls.append(("clear",)) or 1,
+    )
+
+
+def _multipart(files: list[bytes]) -> tuple[str, bytes]:
+    boundary = "stellar-test-upload"
+    chunks = []
+    for index, body in enumerate(files):
+        chunks.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="{index}.txt"\r\n'
+            'Content-Type: application/octet-stream\r\n\r\n'.encode() + body + b"\r\n"
+        )
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
+def _sticker_handler(state: console._State, path: str, *, body: bytes = b"", headers: dict | None = None):
+    handler = console._Handler.__new__(console._Handler)
+    handler.server = SimpleNamespace(state=state, token="s3cret")
+    handler.path = path
+    handler.headers = Message()
+    for key, value in (headers or {}).items():
+        handler.headers[key] = str(value)
+    handler.rfile = BytesIO(body)
+    handler.wfile = BytesIO()
+    handler.responses = []
+    handler.response_headers = {}
+    handler.send_response = lambda status: handler.responses.append(status)
+    handler.send_header = lambda key, value: handler.response_headers.update({key: value})
+    handler.end_headers = lambda: None
+    return handler
+
+
+def test_sticker_page_and_stats_use_injected_source(work_dir: Path) -> None:
+    calls: list = []
+    state = _state(_write(work_dir))
+    assert state.sticker_page({})["available"] is False
+    state.stickers = _sticker_source(calls)
+    body = state.sticker_page({"offset": ["-3"], "limit": ["900"], "status": ["ready"], "q": ["开心"]})
+    assert body["ok"] is True and body["total"] == 1
+    assert calls[-1] == ("page", {"offset": 0, "limit": 200, "status": "ready", "q": "开心"})
+    assert state.sticker_page({}, stats=True)["pause_reason"] == "模型不支持图片"
+
+
+def test_sticker_import_checks_file_heads_and_limits(work_dir: Path) -> None:
+    calls: list = []
+    state = _state(_write(work_dir))
+    state.stickers = _sticker_source(calls)
+    content_type, body = _multipart([
+        b"GIF89a image", b"\x89PNG\r\n\x1a\n image", b"\xff\xd8\xff image", b"RIFF1234WEBP image",
+        b"not an image", b"GIF89a" + b"a" * console.MAX_STICKER_BYTES,
+    ])
+    status, result = state.sticker_import(content_type, body)
+    assert status == 200
+    assert result == {"ok": True, "added": 4, "duplicate": 0, "blocked": 0, "invalid": 2, "full": 0}
+    assert len(calls) == 4
+    assert all(call[2] == "import" for call in calls)
+    calls.clear()
+    assert state.sticker_import(*_multipart([b"GIF89a"] * 51))[0] == 400
+    assert calls == []
+    assert state.sticker_import("application/zip", b"PK zip")[0] == 400
+    assert state.sticker_import("multipart/form-data; boundary=x", b"broken")[0] == 400
+
+
+def test_sticker_import_reports_service_outcomes(work_dir: Path) -> None:
+    from dataclasses import replace
+
+    state = _state(_write(work_dir))
+    outcomes = iter(("added", "duplicate", "blocked", "invalid", "full"))
+    state.stickers = replace(_sticker_source([]), add=lambda data, **kwargs: next(outcomes))
+    code, result = state.sticker_import(*_multipart([b"GIF89a"] * 5))
+    assert code == 200
+    assert all(result[key] == 1 for key in ("added", "duplicate", "blocked", "invalid", "full"))
+
+
+def test_sticker_actions_validate_and_delegate(work_dir: Path) -> None:
+    calls: list = []
+    state = _state(_write(work_dir))
+    state.stickers = _sticker_source(calls)
+    sticker_id = "s_0123456789ab"
+    for action in ("update", "block", "unblock", "delete", "relearn"):
+        assert state.sticker_action(action, {"id": sticker_id, "meaning": "开心", "pinned": True})[0] == 200
+        assert state.sticker_action(action, {"id": "../index.json"})[0] == 400
+        assert state.sticker_action(action, {"id": "s_ffffffffffff"})[0] == 404
+    assert calls[0] == ("update", sticker_id, {"id": sticker_id, "meaning": "开心", "pinned": True})
+    for payload in ({"emotions": "开心"}, {"scenes": [4]}, {"meaning": []}, {"pinned": "yes"}):
+        assert state.sticker_action("update", {"id": sticker_id, **payload})[0] == 400
+    assert state.sticker_action("clear", {})[0] == 400
+    assert state.sticker_action("clear", {"confirm": True}) == (200, {"ok": True, "removed": 1})
+
+
+def test_sticker_http_auth_file_traversal_and_export(work_dir: Path) -> None:
+    state = _state(_write(work_dir))
+    state.stickers = _sticker_source([])
+    for path in ("/api/stickers", "/api/stickers/stats", "/api/stickers/file/s_0123456789ab", "/api/stickers/export"):
+        handler = _sticker_handler(state, path)
+        handler.do_GET()
+        assert handler.responses == [401]
+    handler = _sticker_handler(state, "/api/stickers/file/s_0123456789ab?token=s3cret")
+    handler.do_GET()
+    assert handler.responses == [200]
+    assert handler.wfile.getvalue() == b"GIF89a"
+    assert handler.response_headers["Content-Type"] == "image/gif"
+    assert handler.response_headers["Cache-Control"] == "no-store"
+    for probe in ("../index.json", "%2e%2e%2findex.json", "s_0123456789ab.png", "s_0123456789ab/../../config.yaml"):
+        handler = _sticker_handler(state, f"/api/stickers/file/{probe}", headers={"X-Stellar-Token": "s3cret"})
+        handler.do_GET()
+        assert handler.responses == [404]
+    handler = _sticker_handler(state, "/api/stickers/export", headers={"X-Stellar-Token": "s3cret"})
+    handler.do_GET()
+    assert handler.responses == [200]
+    assert handler.response_headers["Content-Type"] == "application/zip"
+    assert handler.wfile.getvalue() == b"PK archive"
+
+
+def test_sticker_http_import_rejects_oversize_before_read(work_dir: Path) -> None:
+    state = _state(_write(work_dir))
+    state.stickers = _sticker_source([])
+    handler = _sticker_handler(state, "/api/stickers/import", headers={
+        "X-Stellar-Token": "s3cret", "Content-Length": console.MAX_STICKER_BODY_BYTES + 1,
+    })
+
+    class Unreadable:
+        def read(self, *args):
+            pytest.fail("超限请求不得读流")
+
+    handler.rfile = Unreadable()
+    handler.do_POST()
+    assert handler.responses == [413]
+    for action in ("import", "update", "relearn", "block", "unblock", "delete", "clear"):
+        handler = _sticker_handler(state, f"/api/stickers/{action}", body=b"{}", headers={"Content-Length": 2})
+        handler.do_POST()
+        assert handler.responses == [401]
+
+
+def test_sticker_http_import_and_action_dispatch(work_dir: Path) -> None:
+    calls: list = []
+    state = _state(_write(work_dir))
+    state.stickers = _sticker_source(calls)
+    content_type, body = _multipart([b"GIF89a image"])
+    handler = _sticker_handler(state, "/api/stickers/import", body=body, headers={
+        "X-Stellar-Token": "s3cret", "Content-Type": content_type, "Content-Length": len(body),
+    })
+    handler.do_POST()
+    assert handler.responses == [200]
+    assert json.loads(handler.wfile.getvalue())["added"] == 1
+    body = json.dumps({"id": "s_0123456789ab"}).encode()
+    handler = _sticker_handler(state, "/api/stickers/relearn", body=body, headers={
+        "X-Stellar-Token": "s3cret", "Content-Length": len(body),
+    })
+    handler.do_POST()
+    assert handler.responses == [200]
+    assert calls[-1][0] == "relearn"
+
+
+# ---------------------------------------------------------------------------
+# 前端静态资源：路由、缓存与路径穿越
+# ---------------------------------------------------------------------------
+
+
+def _fetch(url: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+    request = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, dict(response.headers), response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+
+
+@pytest.mark.integration
+def test_console_serves_frontend_assets(work_dir: Path) -> None:
+    """控制台前端是一个无构建的静态目录，路由与缓存头都在这一层。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    handle = console._build(state, "127.0.0.1", 0, "")
+    handle.start()
+    try:
+        status, headers, body = _fetch(handle.url + "/")
+        assert status == 200
+        assert headers["Content-Type"].startswith("text/html")
+        assert b'<div id="app">' in body
+
+        # index.html 里引用的每个脚本都必须真能取到，否则页面白屏而测试还是绿的
+        html = body.decode("utf-8")
+        for name in re.findall(r'src="(/assets/[^"]+)"', html):
+            code, _, payload = _fetch(handle.url + name)
+            assert code == 200, name
+            assert payload
+
+        status, headers, _ = _fetch(handle.url + "/assets/js/core.js")
+        assert status == 200
+        assert headers["Content-Type"].startswith("text/javascript")
+        assert headers["Cache-Control"] == "no-cache"
+        etag = headers["ETag"]
+
+        status, _, _ = _fetch(handle.url + "/assets/js/core.js", {"If-None-Match": etag})
+        assert status == 304
+
+        status, headers, payload = _fetch(handle.url + "/assets/vendor/naive-ui.js", {"Accept-Encoding": "gzip"})
+        assert status == 200
+        assert headers.get("Content-Encoding") == "gzip"
+        assert headers["Vary"] == "Accept-Encoding"
+        # 预压缩副本要比原文件小，否则发它没有意义
+        assert len(payload) < console.ASSET_DIR.joinpath("vendor/naive-ui.js").stat().st_size
+
+        for probe in ("/assets/%2e%2e/server.py", "/assets/nope.js", "/assets/js"):
+            status, _, _ = _fetch(handle.url + probe)
+            assert status == 404, probe
+    finally:
+        handle.close()

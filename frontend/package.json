@@ -1,0 +1,14 @@
+{
+  "name": "stellar-webui",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Stellar 控制台的前端依赖：只用来构建 assets/vendor，产物入库，运行时不需要 node",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "naive-ui": "2.45.3",
+    "vue": "3.5.46"
+  }
+}

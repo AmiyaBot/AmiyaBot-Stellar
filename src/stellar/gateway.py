@@ -1,0 +1,356 @@
+"""QQ 侧装配根：创建 ``AmiyaBot``、注册消息与交互处理器、管理启停。
+
+为什么不放在 ``integrations/qq/`` 里：它必须同时拿到会话层（Pipeline / 旁听 / 票据）
+和适配器（通道 / 键盘），是整个仓库里唯一「向上知道业务、向下知道框架」的地方。
+放在集成层会让 ``integrations -> conversation`` 成为反向依赖，
+所以它和 ``app.py`` 一样属于装配层，只是粒度更小（一个平台一份）。
+
+分层红线的准确表述：允许 ``import amiyabot`` 的是本文件、``integrations/qq/`` 下的
+适配器、``app.py`` 与 ``__main__.py``。
+"""
+
+from __future__ import annotations
+
+from amiyabot import AmiyaBot
+from amiyabot.adapters.tencent.qqGlobal import qq_global
+from amiyabot.adapters.tencent.qqGroup.builder import QQGroupChainBuilderOptions
+from amiyabot.builtin.message import Message
+
+from stellar.config import Settings
+from stellar.conversation.ambient import AmbientWatcher
+from stellar.conversation.at import downgrade_at_other_bot, has_unmatched_at_mark, mentions_other_bot
+from stellar.conversation.groupkb import GroupKnowledge
+from stellar.conversation.interaction import (
+    BUTTON_EXPIRED_REPLY,
+    interaction_session_key,
+    parse_interaction,
+)
+from stellar.conversation.pipeline import Pipeline
+from stellar.conversation.style import StyleLearner
+from stellar.conversation.tickets import (
+    TICKET_EXPIRED,
+    TICKET_OTHER_USER,
+    ButtonTicketStore,
+)
+from stellar.conversation.trigger import (
+    TRIGGER_AMBIENT,
+    TRIGGER_IGNORE,
+    TRIGGER_MENTION,
+    Trigger,
+    build_context,
+    classify,
+)
+from stellar.core.contracts import RequestContext
+from stellar.core.errors import StellarError
+from stellar.core.logging import get_logger
+from stellar.integrations.qq.chain import KEYBOARD_SUPPORTED
+from stellar.integrations.qq.channel import AmiyaBotReplyChannel, InteractionReplyResponder
+from stellar.stickers import StickerService
+
+_log = get_logger(stage="gateway")
+
+# 互动事件回应码：4 = 没有权限（客户端会提示，比我们发消息更安静）
+ACK_OK = 0
+ACK_NO_PERMISSION = 4
+
+
+class QQBotGateway:
+    """封装 ``AmiyaBot`` 的创建、消息注册与启停。
+
+    ``watcher`` 为空时退化为「只响应 @」的老行为：非 @ 的群消息仍会被
+    ``classify`` 判成 ambient，但没有缓冲可放，于是直接丢弃。
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        pipeline: Pipeline,
+        watcher: AmbientWatcher | None = None,
+        tickets: ButtonTicketStore | None = None,
+        style: StyleLearner | None = None,
+        groupkb: GroupKnowledge | None = None,
+        stickers: StickerService | None = None,
+    ) -> None:
+        self._settings = settings
+        self._pipeline = pipeline
+        self._watcher = watcher
+        # 与 Pipeline 共用同一份票据表（装配根传入）；单独构造只用于测试
+        self._tickets = tickets
+        # 群风格采样器：与旁听**相互独立**——旁听可以关，风格照样能学
+        self._style = style
+        # 群知识库：与风格共用「接收群消息」这条通路，但存的是「说过什么」而不是「怎么说」
+        self._groupkb = groupkb
+        self._stickers = stickers
+        self._bot: AmiyaBot | None = None
+
+    @classmethod
+    def build(
+        cls,
+        settings: Settings,
+        pipeline: Pipeline,
+        watcher: AmbientWatcher | None = None,
+        tickets: ButtonTicketStore | None = None,
+        style: StyleLearner | None = None,
+        groupkb: GroupKnowledge | None = None,
+        stickers: StickerService | None = None,
+    ) -> QQBotGateway:
+        """装配 ``qq_global`` 适配器并注册消息处理器。"""
+        gateway = cls(settings, pipeline, watcher, tickets, style, groupkb, stickers)
+        gateway._create_bot()
+        return gateway
+
+    @property
+    def bot(self) -> AmiyaBot | None:
+        return self._bot
+
+    def _create_bot(self) -> None:
+        secrets = self._settings.secrets
+        media = self._settings.behavior.media
+        bot_cfg = self._settings.behavior.bot
+        reply_cfg = self._settings.behavior.reply
+
+        # 非 0.0.0.0 可避免启动期 get_public_ip() 的网络调用
+        # download_media：内网媒体由框架自己下载再上传（amiyabot>=2.1.5）。
+        # download_media_types 必须带 3：容器里 media.host 是 127.0.0.1，平台回连不到，
+        # 语音交给平台下载只会得到 40093010。
+        options = QQGroupChainBuilderOptions(
+            host=media.host,
+            port=media.port,
+            download_media=media.download_images,
+            download_media_types=(1, 3),
+            media_download_timeout=media.download_timeout,
+        )
+        adapter = qq_global(secrets.qq_client_secret, default_chain_builder_options=options)
+        _log.info(
+            f"media download={'on' if media.download_images else 'off'} "
+            f"types=(1,3) timeout={media.download_timeout}s (intranet media needs it, otherwise 850026/40093010)"
+        )
+        _log.info(
+            f"buttons {'on' if reply_cfg.buttons_enabled else 'off'} "
+            f"keyboard_support={'yes' if KEYBOARD_SUPPORTED else 'no'} "
+            f"owner_only={'on' if reply_cfg.button_owner_only else 'off'} "
+            f"ttl={reply_cfg.button_ttl_s:g}s"
+        )
+        self._bot = AmiyaBot(secrets.qq_appid, secrets.qq_token, adapter=adapter)
+        bot = self._bot
+        pipeline = self._pipeline
+        # 把适配器的 api 交给回复通道：群配置（能否主动发言）只有拿到它才查得到。
+        # 注意 ``qq_global()`` 返回的是**工厂函数**，真正的实例在 ``bot.instance`` 上，
+        # 直接取 ``adapter.api`` 会拿到 function 而不是 api 对象（启动期直接 AttributeError）。
+        # 用 getattr 取 channel：测试里的桩 Pipeline 可能只实现了 handle()。
+        channel = getattr(pipeline, "channel", None)
+        api = getattr(getattr(bot, "instance", None), "api", None)
+        if isinstance(channel, AmiyaBotReplyChannel) and api is not None:
+            channel.bind_api(api)
+        watcher = self._watcher
+        style = self._style
+        groupkb = self._groupkb
+        stickers = self._stickers
+        tickets = self._tickets or ButtonTicketStore(reply_cfg)
+        ambient_cfg = self._settings.behavior.ambient
+        appid = secrets.qq_appid
+
+        async def _trig(data: Message) -> Trigger:
+            """判定触发方式，并复核「@ 的到底是不是这个机器人」。
+
+            ``amiyabot`` 的 ``remove_at_mark`` 会把 mentions 里**任意一个** bot 条目
+            当成机器人自己。群里有第二个机器人时，``@那个机器人`` 会被判成 ``@我``，
+            于是它跑出来回答本该由别人回答的问题。
+
+            这里用 ``/bot_state`` 里的 ``member_openid`` 精确复核一次：不是自己就退回 ambient
+            （保留旁听上下文，但不当作被点名）。拿不到 openid 时保持原判，宁可偶尔多答，
+            也不要因为探测失败就漏掉真的 @。
+
+            不做结果缓存：``_verify`` 与 ``_on_message`` 各调一次，但第二次走的是
+            ``GroupStateCache`` 的内存命中，成本可忽略；往 ``Message`` 上挂临时属性
+            反而要赌框架没有 ``__slots__``，不值。
+            """
+            quoted_self = (
+                channel.knows_own(getattr(data, "reference_message_id", "") or "")
+                if isinstance(channel, AmiyaBotReplyChannel)
+                else False
+            )
+            trigger = classify(data, bot_cfg, ambient_cfg, quoted_self=quoted_self)
+            # 只在「有歧义」时才去查自己的 openid：
+            #   A) mentions 里有别的机器人 → 框架拿它当自己
+            #   B) content 里的 @ 标记比 mentions 多 → 有对象不在 mentions 里
+            # 正常 @ 消息（标记数 == mentions 数）不触发，零额外开销。
+            if trigger == TRIGGER_MENTION and (mentions_other_bot(data) or has_unmatched_at_mark(data)):
+                group = str(getattr(data, "channel_openid", "") or "")
+                bot_id = await channel.bot_openid(group) if isinstance(channel, AmiyaBotReplyChannel) else ""
+                resolved = downgrade_at_other_bot(trigger, data, bot_id)
+                if resolved != trigger:
+                    _log.info(
+                        f"at other bot, downgraded to ambient channel={group or '-'} "
+                        f"user={getattr(data, 'user_id', '')} msg={getattr(data, 'message_id', '')}"
+                    )
+                trigger = resolved
+
+            return trigger
+
+        async def _verify(data: Message) -> bool:
+            trigger = await _trig(data)
+            if trigger == TRIGGER_IGNORE:
+                _log.debug(
+                    f"drop message: trigger=ignore user={getattr(data, 'user_id', '')} "
+                    f"msg={getattr(data, 'message_id', '')} chars={len(getattr(data, 'text', '') or '')}"
+                )
+                return False
+            if trigger != TRIGGER_AMBIENT:
+                _log.info(
+                    f"trigger={trigger} channel={getattr(data, 'channel_id', '') or '-'} "
+                    f"user={getattr(data, 'user_id', '')} chars={len(getattr(data, 'text', '') or '')}"
+                )
+            return True
+
+        # check_prefix=False：完全跳过框架的 @/前缀判定，触发策略 100% 自实现
+        # allow_direct=True：必须显式开启，否则私信会在 custom_verify 之前被丢弃
+        @bot.on_message(check_prefix=False, allow_direct=True, verify=_verify)
+        async def _on_message(data: Message):  # 框架回调，返回 None 即可
+            trigger = await _trig(data)
+            context = build_context(data, bot_cfg, trigger)
+            if context is None:
+                return None
+            # 群风格采样搭的是「接收群消息」这条通路：ambient.enabled=false 时
+            # 非 @ 消息在 classify 就判 ignore，只剩 @ 与叫名字的能进样本。
+            # observe 只做内存操作，异常不能影响消息处理。
+            if style is not None:
+                try:
+                    style.observe(context)
+                except Exception as exc:  # 采样失败绝不能挡住回复
+                    _log.warning(f"style observe failed err={type(exc).__name__}: {exc}")
+            # 群知识库采样：同一条接收通路，记的是「说过什么」。它只碰内存，
+            # 归纳在后台跑；任何异常都不能影响这一条消息的处理。
+            if groupkb is not None:
+                try:
+                    groupkb.observe(context)
+                except Exception as exc:  # 采样失败绝不能挡住回复
+                    _log.warning(f"groupkb observe failed err={type(exc).__name__}: {exc}")
+            if stickers is not None:
+                try:
+                    stickers.observe(context)
+                except Exception as exc:  # 收集失败不能挡住回复
+                    _log.warning(f"sticker observe failed err={type(exc).__name__}: {exc}")
+            if trigger == TRIGGER_AMBIENT:
+                # 旁听：只入缓冲 + 重置该群的评估计时器，不产生任何 LLM 调用
+                if watcher is not None:
+                    watcher.observe(context.channel_id, context)
+                return None
+            # 被点名的消息也要进缓冲：否则下一次别人问「那刚才那个呢」，
+            # 记录里只剩机器人的回答，没有引发回答的那个问题，上下文是断的。
+            # 用 remember 而不是 observe——它不重置 debounce，也不进参与率分母。
+            if watcher is not None:
+                watcher.remember(context.channel_id, context)
+            await pipeline.handle(context)
+            return None
+
+        # 按钮点击 → INTERACTION_CREATE。它不是一条消息，而是一条「互动事件」：
+        # 必须先 PUT 回应（否则用户端一直转圈），再用事件 id 当锚点发被动消息。
+        @bot.on_event("INTERACTION_CREATE")
+        async def _on_interaction(data, instance):  # 框架回调
+            click = parse_interaction(getattr(data, "data", None))
+            if click is None:
+                # 反馈 / 清空会话 / 授权等其它互动：不需要回应，也不该回话
+                return None
+
+            async def _ack(code: int) -> None:
+                """回应互动事件（``4`` = 没有权限，客户端自己会提示）。
+
+                协议细节（``PUT /interactions/{id}`` 的 JSON body、3 秒窗口）交给框架
+                （amiyabot>=2.1.8）。这里只补一件框架不做的：框架对非 2xx 只记
+                ``log.debug``，线上等于静默，所以自己看一眼状态码并升成 WARNING。
+                """
+                try:
+                    response = await data.ack_interaction(code)
+                except Exception as exc:  # 回应失败仍要尝试回消息
+                    _log.warning(
+                        f"interaction ack failed id={click.event_id} code={code} err={type(exc).__name__}: {exc}"
+                    )
+                    return
+
+                status = getattr(getattr(response, "response", None), "status", None)
+                error = getattr(response, "error", None)
+                if error is not None or (status is not None and status not in (200, 204)):
+                    _log.warning(
+                        f"interaction ack rejected id={click.event_id} code={code} "
+                        f"status={status or '-'} err={error or '-'}"
+                    )
+
+            session_key = interaction_session_key(click)
+            # 第二道闸：平台按 permission 拦人，这里再按票据拦「别人点的」和「过期的」。
+            # 判定是纯同步的，放在 ack 之前不会拖慢 3 秒窗口。
+            verdict = tickets.check(session_key, click.user_id)
+            if verdict == TICKET_OTHER_USER:
+                await _ack(ACK_NO_PERMISSION)
+                _log.info(
+                    f"interaction rejected reason=other_user session={session_key} "
+                    f"interaction_id={click.event_id}"
+                )
+                return None
+
+            if verdict == TICKET_EXPIRED:
+                await _ack(ACK_OK)
+                _log.info(
+                    f"interaction rejected reason=expired session={session_key} "
+                    f"ttl={reply_cfg.button_ttl_s:g}s interaction_id={click.event_id}"
+                )
+                # 不跑 Agent：脱离上下文的选项只会答非所问；但要让用户知道发生了什么
+                responder = InteractionReplyResponder(
+                    data,
+                    appid,
+                    owner_id=click.user_id,
+                    owner_only=reply_cfg.button_owner_only,
+                    at_id=click.user_id if click.channel == "group" else "",
+                )
+                try:
+                    await responder.send_interaction(BUTTON_EXPIRED_REPLY, at=True)
+                except Exception as exc:  # 提示失败不影响后续
+                    _log.warning(
+                        f"interaction expired notice failed id={click.event_id} err={type(exc).__name__}: {exc}"
+                    )
+                return None
+
+            await _ack(ACK_OK)
+
+            context = RequestContext(
+                text=click.text,
+                user_id=click.user_id or "unknown",
+                channel=click.channel,
+                channel_id=click.channel_id,
+                origin="mention",  # 点按钮 = 明确在跟机器人说话
+                raw=InteractionReplyResponder(
+                    data,
+                    appid,
+                    owner_id=click.user_id,
+                    owner_only=reply_cfg.button_owner_only,
+                    at_id=click.user_id if click.channel == "group" else "",
+                ),
+            )
+            context.session_key = session_key
+            _log.info(
+                f"interaction click session={context.session_key} scene={click.channel} "
+                f"chars={len(click.text)} ticket={verdict} interaction_id={click.event_id} "
+                f"event_id={getattr(data, 'event_id', '') or '-'}"
+            )
+            await pipeline.handle(context)
+            return None
+
+    async def run(self) -> None:
+        """启动长驻进程（收到 SIGINT 时由框架/上层触发关闭）。"""
+        if self._bot is None:
+            raise StellarError("Bot 尚未创建，请先调用 build()")
+        _log.info("bot starting")
+        await self._bot.start()
+
+    async def close(self) -> None:
+        """优雅关闭（重复调用安全）。"""
+        if self._bot is None:
+            return
+        try:
+            await self._bot.close()
+            _log.info("bot closed")
+        except Exception as exc:  # 关闭失败不应阻塞退出
+            _log.warning(f"bot close failed err={type(exc).__name__}: {exc}")
+
+
+__all__ = ["ACK_NO_PERMISSION", "ACK_OK", "QQBotGateway"]
