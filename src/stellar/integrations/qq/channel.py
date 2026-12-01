@@ -11,8 +11,9 @@
 from __future__ import annotations
 
 import copy
+import re
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from amiyabot.builtin.messageChain import Chain
@@ -25,16 +26,52 @@ from stellar.integrations.qq.chain import build_inline_keyboard, put_text
 from stellar.integrations.qq.groupinfo import GroupInfoCache, GroupNameDirectory
 from stellar.integrations.qq.state import GroupStateCache
 
+# 自己发出消息的账本上限（标识与原文各一份）：群里活跃时半小时能刷过 200 条
+_OWN_MAX = 200
 
-def _sent_ids(callback: Any) -> list[str]:
-    """从框架 callback 里取成功发送后分配的消息 id。"""
+# 文本兜底的最短长度。太短的话（「好」「在呢」）群友之间会互相复读，
+# 拿它当「引用的是我」等于把闲聊变成点名。
+_OWN_TEXT_MIN = 6
+
+# 比对引用原文前要抹掉的噪声：@ 标签、旧文本协议 @、QQ 表情标记
+_OWN_NOISE_RE = re.compile(r"<qqbot-at-user[^>]*>|<@!?[^>\s]+>|<faceType=[^>]*>")
+
+
+def _sent_marks(callback: Any) -> list[tuple[str, str]]:
+    """从框架 callback 里取成功发送的 ``(消息 id, 引用索引)``。
+
+    为什么要引用索引：平台表达「引用了哪条消息」用的是 ``ref_idx``（收消息时以
+    ``message_scene.ext.ref_msg_idx`` 回来），只有发送响应里的 ``ext_info.ref_idx``
+    与它同一套；``id`` 是 ``ROBOT1.0_`` 形态的消息 id，引用事件里根本不出现。
+    """
     items = callback if isinstance(callback, list) else [callback]
-    ids: list[str] = []
+    marks: list[tuple[str, str]] = []
     for item in items:
         body = getattr(getattr(item, "response", None), "json", None)
-        if isinstance(body, dict) and body.get("id"):
-            ids.append(str(body["id"]))
-    return ids
+        if not isinstance(body, dict):
+            continue
+        ext = body.get("ext_info")
+        message_id = str(body.get("id") or "")
+        ref_idx = str(ext.get("ref_idx") or "") if isinstance(ext, dict) else ""
+        # 平台拒绝时响应体里只有错误码：一个标识都没有 = 这条没发出去
+        if message_id or ref_idx:
+            marks.append((message_id, ref_idx))
+    return marks
+
+
+def _chain_text(chain: Any) -> str:
+    """把 Chain 里的文本元素拼起来：记的是实际发出去的字，不是拼装前的入参。"""
+    parts: list[str] = []
+    for item in getattr(chain, "chain", None) or []:
+        content = getattr(item, "content", "")
+        if isinstance(content, str) and content:
+            parts.append(content)
+    return "\n".join(parts)
+
+
+def quote_key(text: str) -> str:
+    """引用原文的比对键：抹掉 @ / 表情标记与全部空白后的样子。"""
+    return "".join(_OWN_NOISE_RE.sub("", text or "").split())
 
 
 class InteractionReplyResponder:
@@ -55,6 +92,7 @@ class InteractionReplyResponder:
         owner_id: str = "",
         owner_only: bool = True,
         at_id: str = "",
+        on_sent: Callable[[Any, str], None] | None = None,
     ) -> None:
         self._event = event
         self._appid = appid
@@ -64,6 +102,12 @@ class InteractionReplyResponder:
         self._owner_id = owner_id if (owner_only and owner_id) else ""
         # 这次点击的 @ 目标（群聊 member openid；私聊为空）。只用于本次事件的第一条回复。
         self._at_id = at_id
+        # 发出后回填账本：按钮回复也是「我的消息」，用户引用它同样是点名
+        self._on_sent = on_sent
+
+    def _remember(self, callback: Any, text: str) -> None:
+        if self._on_sent is not None:
+            self._on_sent(callback, text)
 
     async def send_interaction(
         self,
@@ -89,12 +133,14 @@ class InteractionReplyResponder:
             chain.image(url=url)
 
         if chain.chain:
-            await self._event.reply(chain)
+            self._remember(await self._event.reply(chain), text)
 
         if sticker:
             chain = Chain(at=False)
             chain.image(target=sticker)
-            if not chain.chain or not _sent_ids(await self._event.reply(chain)):
+            sent = await self._event.reply(chain) if chain.chain else None
+            self._remember(sent, "")
+            if not chain.chain or not _sent_marks(sent):
                 raise StellarError("sticker not sent")
 
 
@@ -120,8 +166,10 @@ class AmiyaBotReplyChannel:
         self._states = GroupStateCache()
         # 群名称：只给控制台看（群消息里只有 openid，没有名字）
         self._groups = GroupInfoCache()
-        # 自己发出的 message_id（环形）：用户引用我的话 = 被点名
+        # 自己发出消息的标识（引用索引 + 消息 id）：用户引用我的话 = 被点名
         self._own_ids: OrderedDict[str, None] = OrderedDict()
+        # 自己发出消息的原文：跨重启后引用索引会变，只能靠「这句就是我说的」认回来
+        self._own_texts: OrderedDict[str, None] = OrderedDict()
 
     def bind_api(self, api: Any) -> None:
         """适配器就绪后绑定 api（见 ``GroupStateCache.bind`` 的说明）。"""
@@ -224,7 +272,7 @@ class AmiyaBotReplyChannel:
         if sticker:
             chain = Chain(data, at=False)
             chain.image(target=sticker)
-            if not chain.chain or not _sent_ids(await self._send_chain(ctx, chain)):
+            if not chain.chain or not _sent_marks(await self._send_chain(ctx, chain)):
                 raise StellarError("sticker not sent")
 
     async def _send_voice(self, ctx: RequestContext, path: str) -> bool:
@@ -329,8 +377,46 @@ class AmiyaBotReplyChannel:
             raise StellarError(f"交互回复失败：{type(exc).__name__}: {exc}") from exc
 
     def knows_own(self, message_id: str) -> bool:
-        """这条 message_id 是不是自己最近发出的（引用自己的消息 = 被点名）。"""
+        """这条标识是不是自己最近发出的（引用自己的消息 = 被点名）。
+
+        标识可能是 ``REFIDX_…`` 引用索引，也可能是 ``ROBOT1.0_…`` 消息 id，
+        两者都在账本里。
+        """
         return bool(message_id) and message_id in self._own_ids
+
+    def knows_quote(self, reference_id: str, quoted_text: str = "") -> bool:
+        """这条消息是不是「引用了我说的话」。
+
+        主判据是引用索引：发送响应的 ``ext_info.ref_idx`` 与收消息时的
+        ``message_scene.ext.ref_msg_idx`` 是同一套编号。拿 ``ROBOT1.0_`` 形态的
+        message id 去比对永远对不上——引用事件里只给索引，不给消息 id。
+
+        兜底是原文：索引在同一进程内可靠，重启后同一条消息的索引会变，
+        这时只能靠被引用的内容认出自己说过的话。
+        """
+        if self.knows_own(reference_id):
+            return True
+        key = quote_key(quoted_text)
+        return len(key) >= _OWN_TEXT_MIN and key in self._own_texts
+
+    def remember_sent(self, callback: Any, text: str = "") -> None:
+        """记下刚发出去的消息：引用索引、消息 id 与原文。
+
+        交互回复（按钮点击）不走 ``_send_chain``，由 gateway 把这个方法挂到
+        responder 上回填，否则「点按钮得到的回答」被引用时认不出来。
+        """
+        for message_id, ref_idx in _sent_marks(callback):
+            for mark in (ref_idx, message_id):
+                if mark:
+                    self._own_ids[mark] = None
+        while len(self._own_ids) > _OWN_MAX:
+            self._own_ids.popitem(last=False)
+
+        key = quote_key(text)
+        if len(key) >= _OWN_TEXT_MIN:
+            self._own_texts[key] = None
+            while len(self._own_texts) > _OWN_MAX:
+                self._own_texts.popitem(last=False)
 
     async def _send_chain(self, ctx: RequestContext, chain: Chain) -> Any:
         """发送一条 Chain，返回框架的 callback（``None`` 表示一条都没发出去）。
@@ -345,10 +431,7 @@ class AmiyaBotReplyChannel:
             )
             raise StellarError(f"发送失败：{type(exc).__name__}: {exc}") from exc
 
-        for message_id in _sent_ids(callback):
-            self._own_ids[message_id] = None
-            while len(self._own_ids) > 200:
-                self._own_ids.popitem(last=False)
+        self.remember_sent(callback, _chain_text(chain))
         return callback
 
 

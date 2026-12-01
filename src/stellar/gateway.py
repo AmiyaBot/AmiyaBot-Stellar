@@ -25,6 +25,7 @@ from stellar.conversation.interaction import (
     interaction_session_key,
     parse_interaction,
 )
+from stellar.conversation.payload import parse_quoted
 from stellar.conversation.pipeline import Pipeline
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import (
@@ -142,6 +143,9 @@ class QQBotGateway:
         api = getattr(getattr(bot, "instance", None), "api", None)
         if isinstance(channel, AmiyaBotReplyChannel) and api is not None:
             channel.bind_api(api)
+        # 交互回复不走「通道 → Chain」这条普通发送路径，账本要手动回填，
+        # 否则「点按钮拿到的回答」被引用时不算点名
+        own_sent = channel.remember_sent if isinstance(channel, AmiyaBotReplyChannel) else None
         watcher = self._watcher
         style = self._style
         groupkb = self._groupkb
@@ -165,17 +169,24 @@ class QQBotGateway:
             ``GroupStateCache`` 的内存命中，成本可忽略；往 ``Message`` 上挂临时属性
             反而要赌框架没有 ``__slots__``，不值。
             """
-            quoted_self = (
-                channel.knows_own(getattr(data, "reference_message_id", "") or "")
-                if isinstance(channel, AmiyaBotReplyChannel)
-                else False
-            )
+            quoted_self = False
+            if isinstance(channel, AmiyaBotReplyChannel):
+                ref_id = str(getattr(data, "reference_message_id", "") or "")
+                # 没有 ref_msg_idx 的消息不可能「引用到我」，别白解析一遍引用块
+                if ref_id:
+                    quoted_self = channel.knows_quote(ref_id, parse_quoted(data)[0])
             trigger = classify(data, bot_cfg, ambient_cfg, quoted_self=quoted_self)
             # 只在「有歧义」时才去查自己的 openid：
             #   A) mentions 里有别的机器人 → 框架拿它当自己
             #   B) content 里的 @ 标记比 mentions 多 → 有对象不在 mentions 里
             # 正常 @ 消息（标记数 == mentions 数）不触发，零额外开销。
-            if trigger == TRIGGER_MENTION and (mentions_other_bot(data) or has_unmatched_at_mark(data)):
+            # 引用自己的消息不参与复核：引用块里带的是**被引用那条**的 @ 标记，
+            # 用它把「引用我」降级成旁听，正是漏答的来源。
+            if (
+                trigger == TRIGGER_MENTION
+                and not quoted_self
+                and (mentions_other_bot(data) or has_unmatched_at_mark(data))
+            ):
                 group = str(getattr(data, "channel_openid", "") or "")
                 bot_id = await channel.bot_openid(group) if isinstance(channel, AmiyaBotReplyChannel) else ""
                 resolved = downgrade_at_other_bot(trigger, data, bot_id)
@@ -301,6 +312,7 @@ class QQBotGateway:
                     owner_id=click.user_id,
                     owner_only=reply_cfg.button_owner_only,
                     at_id=click.user_id if click.channel == "group" else "",
+                    on_sent=own_sent,
                 )
                 try:
                     await responder.send_interaction(BUTTON_EXPIRED_REPLY, at=True)
@@ -324,6 +336,7 @@ class QQBotGateway:
                     owner_id=click.user_id,
                     owner_only=reply_cfg.button_owner_only,
                     at_id=click.user_id if click.channel == "group" else "",
+                    on_sent=own_sent,
                 ),
             )
             context.session_key = session_key

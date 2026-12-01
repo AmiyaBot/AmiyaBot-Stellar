@@ -99,6 +99,15 @@ class _IdRaw:
         return SimpleNamespace(response=SimpleNamespace(json={"id": f"mid-{self.count}"}))
 
 
+class _RefRaw(_IdRaw):
+    """带 ``ext_info.ref_idx`` 的框架桩：平台真正用来表达「引用了哪条消息」的字段。"""
+
+    async def send(self, chain: Any) -> Any:
+        body = await super().send(chain)
+        body.response.json["ext_info"] = {"ref_idx": f"REFIDX_{self.count}=="}
+        return body
+
+
 async def test_channel_remembers_own_message_ids() -> None:
     """记录自己发出的 message_id：用户引用它时才知道「这是在点我」。"""
     from amiyabot.builtin.messageChain import Chain
@@ -111,6 +120,41 @@ async def test_channel_remembers_own_message_ids() -> None:
     assert channel.knows_own("mid-1")
     assert not channel.knows_own("mid-2")
     assert not channel.knows_own("")
+
+
+async def test_channel_remembers_quote_index() -> None:
+    """只记 message_id 是不够的：引用事件里给的是 ``ref_idx``，不是 ``ROBOT1.0_`` 消息 id。"""
+    from amiyabot.builtin.messageChain import Chain
+
+    raw = _RefRaw()
+    channel = _channel()
+
+    await channel._send_chain(_ctx(raw), Chain(raw, at=False))
+    assert channel.knows_quote("REFIDX_1==")
+    assert not channel.knows_quote("REFIDX_2==")
+
+
+async def test_quote_is_recognised_by_text_after_restart() -> None:
+    """重启后引用索引会变，只能靠「被引用的内容就是我刚说过的话」认回来。"""
+
+    raw = _RefRaw()
+    channel = _channel()
+    await channel.send(_ctx(raw), "银灰精二要 4 个芯片")
+
+    fresh = _channel()  # 模拟重启：账本清空，但同一进程里发过的文本还在
+    fresh._own_texts.update(channel._own_texts)
+    assert fresh.knows_quote("REFIDX_NEW==", "银灰精二要 4 个芯片")
+    assert not fresh.knows_quote("REFIDX_NEW==", "这是别人说的话")
+
+
+async def test_short_reply_is_not_used_as_quote_fallback() -> None:
+    """太短的回复不做兜底：「好」「在呢」群友之间会互相复读，那不算点名。"""
+
+    raw = _RefRaw()
+    channel = _channel()
+    await channel.send(_ctx(raw), "在呢")
+
+    assert not channel.knows_quote("REFIDX_NEW==", "在呢")
 
 
 async def test_own_message_ids_are_bounded() -> None:

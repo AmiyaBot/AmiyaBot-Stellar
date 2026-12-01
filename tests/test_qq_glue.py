@@ -716,3 +716,78 @@ async def test_sticker_observe_failure_preserves_message_dispatch(
     else:
         assert pipeline.seen == []
         watcher.observe.assert_called_once_with("GROUP", ctx)
+
+
+# ---------------------------------------------------------------------------
+# 引用机器人自己的消息 = 被 @：不能记错标识，也不能被 @ 复核降级
+# ---------------------------------------------------------------------------
+
+
+class _LedgerPipeline(_StubPipeline):
+    """带真实回复通道的桩 Pipeline：引用账本在通道上，网关从它读。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.channel = AmiyaBotReplyChannel()
+
+
+def _quote_payload(ref: str, quoted: str, *, other_bot_at: bool = False) -> dict[str, Any]:
+    return {
+        "content": "这个怎么改",
+        "mentions": [{"id": "OTHER-BOT", "bot": True}] if other_bot_at else [],
+        "msg_elements": [{"message_type": 103, "content": quoted, "author": {"bot": True}}],
+        "message_scene": {"ext": [f"ref_msg_idx={ref}"]},
+    }
+
+
+async def test_quoted_self_triggers_reply_by_quote_index() -> None:
+    """引用索引命中自己发出的消息 → 与 @ 等价，即使没写 @。"""
+    pipeline = _LedgerPipeline()
+    pipeline.channel.remember_sent(
+        SimpleNamespace(response=SimpleNamespace(json={"id": "ROBOT1.0_x", "ext_info": {"ref_idx": "REFIDX_SELF=="}})),
+        "银灰精二要 4 个芯片",
+    )
+    gateway = QQBotGateway.build(_settings(), pipeline)
+
+    data = _fake_message(
+        text="这个怎么改",
+        reference_message_id="REFIDX_SELF==",
+        message=_quote_payload("REFIDX_SELF==", "银灰精二要 4 个芯片"),
+    )
+    await _dispatch(gateway, data)
+
+    assert len(pipeline.seen) == 1, "引用自己的消息必须进 Pipeline，不能掉成旁听"
+
+
+async def test_quoted_self_survives_at_mark_downgrade_check() -> None:
+    """引用块里带着别人的 @ 标记时，也不能把「引用我」降级成旁听。"""
+    pipeline = _LedgerPipeline()
+    pipeline.channel.remember_sent(
+        SimpleNamespace(response=SimpleNamespace(json={"id": "ROBOT1.0_x", "ext_info": {"ref_idx": "REFIDX_SELF=="}})),
+        "",
+    )
+    gateway = QQBotGateway.build(_settings(), pipeline)
+
+    data = _fake_message(
+        text="这个怎么改",
+        reference_message_id="REFIDX_SELF==",
+        message=_quote_payload("REFIDX_SELF==", "银灰精二要 4 个芯片", other_bot_at=True),
+    )
+    await _dispatch(gateway, data)
+
+    assert len(pipeline.seen) == 1
+
+
+async def test_quote_of_someone_else_stays_ambient() -> None:
+    """引用别人的消息仍然只是旁听：引用 ≠ 点名。"""
+    pipeline = _LedgerPipeline()
+    gateway = QQBotGateway.build(_settings(), pipeline)
+
+    data = _fake_message(
+        text="这个怎么改",
+        reference_message_id="REFIDX_OTHER==",
+        message=_quote_payload("REFIDX_OTHER==", "别人说的话"),
+    )
+    await _dispatch(gateway, data)
+
+    assert pipeline.seen == []

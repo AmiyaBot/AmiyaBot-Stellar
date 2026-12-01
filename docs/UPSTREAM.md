@@ -67,6 +67,7 @@ openai>=3.39,<4
 | 群 @ 语法 | 官方 `<qqbot-at-user id="member_openid" />`；文本消息里的 `<@openid>`（框架 `Chain.at()`）已被标记弃用 |
 | 引用消息 | 平台把被引用的消息塞在 `msg_elements`（`message_type=103`，聊天记录 `102`），`amiyabot` **完全不读**，必须自己解析 |
 | `ref_msg_idx` | 是 `message_scene.ext` 里的**引用索引**，不是消息 id；没有「按 id 取单条消息」的端点 |
+| `ext_info.ref_idx` | 发送响应里才有，与收到的 `ref_msg_idx` **同一套编号**——判断「用户引用的是不是我」只能靠它对账。重启后同一条消息的索引会变 |
 | `member_openid` | 是**机器人维度的全局 id**（多个群返回同一个值），不是「群内成员 id」 |
 | `create_package_task` | 对每条消息 `asyncio.create_task`，**没有任何并发上限**，限流必须自己做 |
 | `keyboard` 能力 | `keyboard.py` / `markdown_content` 缺失时只能发纯文本，启动日志 `keyboard_support=no` |
