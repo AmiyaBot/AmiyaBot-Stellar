@@ -9,7 +9,6 @@ from threading import Event
 
 import pytest
 
-from stellar.agent.agent import FALLBACK_EMPTY
 from stellar.agent.prompt import PromptBuilder
 from stellar.config import AmbientConfig, BehaviorConfig, BotConfig, ReplyConfig
 from stellar.config.models import StickerConfig
@@ -17,7 +16,7 @@ from stellar.conversation.ambient import AmbientBuffer, ParticipationDecision
 from stellar.conversation.pipeline import HELP_REPLY, Pipeline, SessionGate
 from stellar.conversation.reply import ListReplyChannel
 from stellar.core.contracts import STICKER_ONLY_TEXT, ToolResult
-from stellar.core.errors import MCPUnavailable, user_message
+from stellar.core.errors import MCPUnavailable
 from stellar.core.journal import ReplyJournal
 from stellar.stickers import StickerService
 from tests.conftest import FakeLLMClient, FakeToolSession, make_ctx, make_tool, text_response, tool_call_response
@@ -124,8 +123,8 @@ async def test_reply_sticker_gates(tmp_path, make_agent, memory, gate):
     assert "[[语音]]" not in pipeline.channel.joined
     assert "[[选项" not in pipeline.channel.joined
     if gate in {"only", "tool", "disabled", "private"}:
-        assert pipeline.channel.sent == [FALLBACK_EMPTY]
-        assert memory.snapshot(ctx.session_key)[-1].content == FALLBACK_EMPTY
+        # 只剩一个表情标记、又发不出去：没有任何文字内容可发，直接静默
+        assert pipeline.channel.sent == [], "没有可发的内容就静默，不补兜底句"
     elif gate == "voice":
         assert len(pipeline.channel.voices) == 1
         assert pipeline.channel.sent == [""]
@@ -210,9 +209,8 @@ async def test_failed_sticker_is_not_counted_or_remembered(tmp_path, make_agent,
     ctx = make_ctx()
 
     await pipeline.handle(ctx)
-    assert pipeline.channel.sent == [FALLBACK_EMPTY]
+    assert pipeline.channel.sent == [], "表情发送失败后没有兜底文案可发"
     assert not _outbound(pipeline).get("sticker")
-    assert memory.snapshot(ctx.session_key)[-1].content == FALLBACK_EMPTY
     assert await pipeline.handle_ambient(ctx, _JOIN, []) is None
     assert service.page()["items"][0]["sent"] == 0
     assert not _outbound(pipeline).get("sticker")
@@ -315,7 +313,8 @@ async def test_text_breaks_sticker_streak_but_not_timed_cooldown(tmp_path, make_
         await pipeline.handle(make_ctx())
 
     timed_gate = gap or cooldown
-    assert pipeline.channel.sent == ["", FALLBACK_EMPTY, _ANSWER, FALLBACK_EMPTY if timed_gate else ""]
+    # 时序闸门挡住第 3 次的表情，第 4 次自然也没有内容可发
+    assert pipeline.channel.sent == (["", _ANSWER] if timed_gate else ["", _ANSWER, ""])
     assert service.page()["items"][0]["sent"] == (1 if timed_gate else 2)
     # 同一张图冷却期间不出现在菜单里，最小间隔则只拦发送。
     assert service.page()["items"][0]["offered"] == (1 if cooldown else 4)
@@ -343,11 +342,11 @@ async def test_consecutive_text_and_different_stickers_are_blocked(tmp_path, mak
 async def test_complete_standalone_text_reply_breaks_streak(tmp_path, make_agent, memory, reply_kind, send_fails):
     service, _ = _ready_service(tmp_path, send_min_gap_s=0, send_same_cooldown_s=0)
     error = MCPUnavailable("连接中断")
-    reply_text = HELP_REPLY if reply_kind == "command" else user_message(error)
+    reply_text = HELP_REPLY if reply_kind == "command" else ""
 
     class Channel(ListReplyChannel):
         async def send(self, ctx, text, *args, **kwargs):
-            if send_fails and text == reply_text:
+            if send_fails and reply_kind == "command" and text == reply_text:
                 raise OSError("发送失败")
             await super().send(ctx, text, *args, **kwargs)
 
@@ -367,8 +366,13 @@ async def test_complete_standalone_text_reply_breaks_streak(tmp_path, make_agent
         pipeline.agent.run = fail_agent
         await pipeline.handle(make_ctx())
 
-    assert pipeline.channel.sent == ([""] if send_fails else ["", reply_text])
-    assert service.allow(ctx.channel_id) is not send_fails
+    if reply_kind == "command":
+        assert pipeline.channel.sent == ([""] if send_fails else ["", HELP_REPLY])
+        assert service.allow(ctx.channel_id) is not send_fails
+    else:
+        # 出错不再回兜底文案：只有那条表情消息本身，也就是没说过话
+        assert pipeline.channel.sent == [""]
+        assert not service.allow(ctx.channel_id), "没说话就不该解除连发表情锁定"
 
 
 async def test_sticker_menu_does_not_block_loop_while_store_is_locked(tmp_path, make_agent, memory):

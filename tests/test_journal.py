@@ -368,7 +368,7 @@ async def test_pipeline_records_error(make_agent, make_pipeline) -> None:
     assert record["status"] == STATUS_ERROR
     assert record["error"]["type"] == "LLMError"
     assert record["error"]["stage"] == "llm"
-    assert record["error"]["user_text"], "用户看到的那句话也要记下来"
+    assert record["error"]["user_text"] == "", "出错不再回群，user_text 恒为空"
     assert record["outbound"]["text"] == record["error"]["user_text"]
 
 

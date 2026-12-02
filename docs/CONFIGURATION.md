@@ -471,9 +471,9 @@ profiles:
 | `learn_profile` | `""` | 多模态模型的 `profiles.items[].id`。空字符串或 `null` 使用顶层 `llm`，跳过 `profiles.default` 和群绑定。未知 ID 会使学习暂停 |
 | `learn_timeout_s` | `40` | 单张学习超时秒数，必须大于 0 |
 | `learn_queue_limit` | `200` | 学习队列上限，至少为 1 |
-| `learn_max_per_hour` | `30` | 最近一小时学习调用上限，0 表示不发起调用 |
-| `learn_max_per_day` | `100` | 服务端本地日期内的学习调用上限，0 表示不发起调用 |
-| `learn_max_consecutive_failures` | `5` | 连续学习失败的熔断门槛，至少为 1 |
+| `learn_max_per_hour` | `30` | 最近一小时学习调用上限，0 表示不发起调用。控制台手动「重新学习 / 全部重学」的批次**不受**此上限约束（队列排空后恢复） |
+| `learn_max_per_day` | `100` | 服务端本地日期内的学习调用上限，0 表示不发起调用。手动重学批次同样豁免 |
+| `learn_max_consecutive_failures` | `5` | 连续学习失败的熔断门槛，至少为 1。手动批次也照此熔断：那是坏结果保护，不放宽 |
 | `send_enabled` | `true` | 发送开关。关闭时不注入候选，也不随回复发送表情 |
 | `send_inject_top_k` | `12` | 每次注入的候选条数上限，0 表示不生成菜单 |
 | `send_inject_ttl_s` | `600` | 单群菜单缓存秒数，0 表示不缓存 |
@@ -549,8 +549,8 @@ profiles:
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `bot.prefix` | 空 | 非空时三类场景都必须以该前缀开头（前缀会被剥离） |
-| `bot.reply_on_error` | `true` | `false` 时异常只记日志不说话 |
-| `bot.ignore_bots` | `true` | 忽略其它机器人发的消息 |
+| `bot.ignore_bots` | `true` | 忽略其它机器人发的消息（靠事件体的 `author.bot`） |
+| `bot.loop_guard_limit` | `4` | 同一人连续点名几次后静默，`0` = 关闭。`author.bot` 标不出第三方框架接入的机器人，靠「连续点名且无人插话」兜住互刷；有人插话或闲置 15 分钟即重置 |
 | `logging.level` / `file` | `INFO` / `logs/stellar.log` | |
 
 ## webui
@@ -596,6 +596,12 @@ npm --prefix frontend run build
 - 字段控件由 `schema.py` 的 `kind` 决定：`bool`→开关、`int/float`→数字框、≤4 个选项→分段按钮、
   更多选项→下拉、`tags`→标签编辑器、`lines`→多行、`json`→带校验的多行、`secret`→密码框 +
   「已设置 · 尾号」+ 清除。
+- 选项不在配置枚举里、而来自运行时数据的字段写 `options_from`（目前只有 `profiles`：
+  `stickers.learn_profile` 从 `profiles.items` 取候选，控制台在 `/api/config` 的
+  `profileChoices` 里给）。这类字段恒用下拉，不因选项少而退化成分段按钮。
+- 两列网格里同一行的两个控件要同类型：字段顺序按「开关成对、输入框成对」排，
+  再用 `.field-grid .n-form-item-blank { min-height: 34px; align-items: center }`
+  把开关和输入框的基线拉平。混排会让整页看着左一个右一个。
 - 字段的默认值、上下界和说明文字都取自 `config/models.py`，`schema.py` 只声明标签和控件类型。
 - **加一个配置字段**：在 `config/models.py` 对应段加字段并用 `Field(description=...)` 写说明，
   再在 `webui/schema.py` 对应段加一行 `Field(...)`。出现新的 `kind` 时在 `core.js` 的 `StField` 里加一个分支。

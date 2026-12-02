@@ -52,6 +52,8 @@ class Field:
     options: tuple[str, ...] = ()
     # 与 options 一一对应的显示名；缺省时原样显示值
     option_labels: tuple[str, ...] = ()
+    # 选项来自运行时数据而不是配置枚举：目前只有 ``profiles``（模型配置 ID 列表）
+    options_from: str = ""
     # 仅当同段某字段等于给定值时才显示：("provider", "deepseek")
     show_if: tuple[str, str] | None = None
     advanced: bool = False
@@ -149,10 +151,17 @@ BOT = Section(
     title="触发",
     fields=(
         Field("prefix", "统一前缀", kind="str", mono=True),
-        Field("reply_on_error", "出错时回一句"),
         Field(
             "ignore_bots",
             "忽略其它机器人",
+            advanced=True,
+        ),
+        Field(
+            "loop_guard_limit",
+            "连续点名熔断",
+            kind="int",
+            min=0,
+            unit="次",
             advanced=True,
         ),
     ),
@@ -795,39 +804,41 @@ GROUPKB = Section(
 STICKERS = Section(
     id="stickers",
     title="表情包",
+    # 顺序按「控件类型」排：开关成对、输入框成对。两列网格里一行两个同类型控件，
+    # 才不会出现「左输入框右开关」的参差；开关之间夹一行数字会让整页看着错位。
     fields=(
         Field("enabled", "启用表情包"),
-        Field("dir", "存储目录", mono=True, wide=True),
-        Field("max_items", "库存上限", min=1, unit="张"),
         Field("collect_enabled", "自动收集"),
         Field("collect_faces", "收集 QQ 动画表情"),
-        Field("collect_concurrency", "收集并发上限", min=1, advanced=True),
+        Field("learn_enabled", "自动学习"),
+        Field("send_enabled", "允许发送"),
+        Field("send_allow_sticker_only", "允许仅发表情"),
+        Field("send_allow_in_ambient", "主动接话可发表情"),
+        Field("send_still", "发送静态首帧"),
+        Field("max_items", "库存上限", min=1, unit="张"),
         Field("collect_max_per_group_hour", "每群每小时收集上限", min=0, unit="张"),
         Field("collect_max_per_day", "每天收集上限", min=0, unit="张"),
+        Field("learn_max_per_hour", "每小时学习上限", min=0, unit="张"),
+        Field("learn_max_per_day", "每天学习上限", min=0, unit="张"),
+        Field("send_max_per_group_hour", "每群每小时发送上限", min=0, unit="张"),
+        Field("send_min_gap_s", "同群发送间隔", min=0, unit="秒"),
+        Field("learn_profile", "学习模型配置", kind="select", options_from="profiles"),
+        Field("dir", "存储目录", mono=True, wide=True),
+        Field("collect_exclude_groups", "不收集的群", kind="lines", wide=True),
+        Field("collect_concurrency", "收集并发上限", min=1, advanced=True),
         Field("collect_affinity", "统计群内使用频率", advanced=True),
         Field("collect_affinity_max", "每群每小时频率统计上限", min=0, unit="张", advanced=True),
-        Field("collect_exclude_groups", "不收集的群", kind="lines", wide=True),
         Field("collect_dup_phash", "pHash 最大距离", min=0, max=256, advanced=True),
         Field("collect_dup_dhash", "dHash 最大距离", min=0, max=256, advanced=True),
         Field("collect_dup_color", "最大平均色差", min=0, max=255, advanced=True),
         Field("collect_dup_aspect", "最大相对宽高比差", min=0, max=1, step=0.01, advanced=True),
-        Field("learn_enabled", "自动学习"),
-        Field("learn_profile", "学习模型配置 ID", mono=True),
         Field("learn_timeout_s", "单张学习超时", min=1, unit="秒", advanced=True),
         Field("learn_queue_limit", "学习队列上限", min=1, unit="张", advanced=True),
-        Field("learn_max_per_hour", "每小时学习上限", min=0, unit="张"),
-        Field("learn_max_per_day", "每天学习上限", min=0, unit="张"),
         Field("learn_max_consecutive_failures", "学习暂停前连续失败次数", min=1, advanced=True),
-        Field("send_enabled", "允许发送"),
         Field("send_inject_top_k", "候选表情上限", min=0, unit="张", advanced=True),
         Field("send_inject_ttl_s", "候选菜单缓存", min=0, unit="秒", advanced=True),
         Field("send_pin_slots", "候选置顶位数", min=0, advanced=True),
-        Field("send_max_per_group_hour", "每群每小时发送上限", min=0, unit="张"),
-        Field("send_min_gap_s", "同群发送间隔", min=0, unit="秒"),
         Field("send_same_cooldown_s", "同图发送冷却", min=0, unit="秒", advanced=True),
-        Field("send_allow_sticker_only", "允许仅发表情"),
-        Field("send_allow_in_ambient", "主动接话可发表情"),
-        Field("send_still", "发送静态首帧"),
         Field("blocked_words", "追加标签过滤词", kind="lines", advanced=True),
     ),
 )
@@ -1148,6 +1159,7 @@ def _field_payload(
         "step": item.step,
         "options": list(item.options),
         "option_labels": list(item.option_labels),
+        "options_from": item.options_from,
         "show_if": (
             {"path": f"{path.rsplit('.', 1)[0]}.{item.show_if[0]}", "value": item.show_if[1]}
             if item.show_if

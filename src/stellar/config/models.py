@@ -500,8 +500,12 @@ class ReplyConfig(BaseModel):
 
 class BotConfig(BaseModel):
     prefix: str = Field("", description="非空时群/频道/私聊都必须以它开头，前缀会被剥离。")
-    reply_on_error: bool = Field(True, description="关掉只记日志，群里不出现兜底文案。")
     ignore_bots: bool = Field(True, description="防止播报机器人污染旁听，也防止两个机器人互相回复烧钱。")
+    loop_guard_limit: int = Field(
+        4,
+        ge=0,
+        description="同一人连续点名几次后静默，0 = 关闭。平台标不出所有机器人，靠对话形状兜。",
+    )
 
 
 def _is_hhmm(value: str) -> bool:
@@ -738,7 +742,7 @@ class StickerConfig(BaseModel):
     collect_dup_aspect: float = Field(0.05, ge=0.0, le=1.0)
 
     learn_enabled: bool = True
-    learn_profile: str = Field("", description="留空使用顶层模型。")
+    learn_profile: str = Field("", description="学习用哪套模型配置。")
     learn_timeout_s: float = Field(40.0, gt=0.0)
     learn_queue_limit: int = Field(200, ge=1)
     learn_max_per_hour: int = Field(30, ge=0)

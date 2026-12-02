@@ -104,6 +104,8 @@ class StickerLearner:
         self._pause = ""
         self._last_error = ""
         self._failures = 0
+        # 手动重学批次免掉每小时/每天配额：只在当前批次有效，队列排空即恢复
+        self._exempt = False
 
     def start(self) -> None:
         wake = asyncio.Event()
@@ -135,6 +137,19 @@ class StickerLearner:
         with self.store.lock:
             self._pause = self._last_error = ""
             self._failures = 0
+            self.refresh()
+
+    def release_budget(self) -> None:
+        """手动触发的重学批次不再受每小时/每天配额约束。
+
+        用户点了「重新学习」就是要把这批跑完，按默认 30/小时卡着要拖一整天。
+        串行执行与「连续失败暂停」照旧——那两条防的是坏结果和费用失控，
+        而配额防的是「无人看管时慢慢学」，手动批次本来就不是那个场景。
+
+        队列排空后自动恢复常态限流，不会永久绕过成本保护。
+        """
+        with self.store.lock:
+            self._exempt = True
             self.refresh()
 
     def set_llm(self, llm: LLMClient | None) -> None:
@@ -214,9 +229,12 @@ class StickerLearner:
                 self._queue.clear()
                 return None
             self._refill(cfg)
-            if self._pause or not self._queue or not cfg.learn_max_per_hour or not cfg.learn_max_per_day:
+            if not self._queue:
+                self._exempt = False
                 return None
-            if wait := self._wait_budget(cfg, time.time()):
+            if self._pause or not cfg.learn_max_per_hour or not cfg.learn_max_per_day:
+                return None
+            if not self._exempt and (wait := self._wait_budget(cfg, time.time())):
                 return wait
             sid = next(iter(self._queue))
             del self._queue[sid]
@@ -276,8 +294,13 @@ class StickerLearner:
         with self.store.lock:
             cfg = self.get_config()
             now = time.time()
+            # 配额为 0 表示「不学」，必须在算预算之前短路：``_wait_budget``
+            # 取 ``hourly[-0]`` 就是 ``hourly[0]``，空列表时直接 IndexError
             if (not cfg.enabled or not cfg.learn_enabled or generation != self._generation
-                    or not cfg.learn_max_per_hour or not cfg.learn_max_per_day or self._wait_budget(cfg, now)):
+                    or not cfg.learn_max_per_hour or not cfg.learn_max_per_day):
+                self.store.finish_learning(sid, token, PENDING, {})
+                return None
+            if not self._exempt and self._wait_budget(cfg, now):
                 self.store.finish_learning(sid, token, PENDING, {})
                 return None
             if not self.store.is_learning(sid, token):

@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import time
+
 from amiyabot import AmiyaBot
 from amiyabot.adapters.tencent.qqGlobal import qq_global
 from amiyabot.adapters.tencent.qqGroup.builder import QQGroupChainBuilderOptions
@@ -25,6 +27,7 @@ from stellar.conversation.interaction import (
     interaction_session_key,
     parse_interaction,
 )
+from stellar.conversation.loopguard import LoopGuard
 from stellar.conversation.payload import parse_quoted
 from stellar.conversation.pipeline import Pipeline
 from stellar.conversation.style import StyleLearner
@@ -82,6 +85,8 @@ class QQBotGateway:
         # 群知识库：与风格共用「接收群消息」这条通路，但存的是「说过什么」而不是「怎么说」
         self._groupkb = groupkb
         self._stickers = stickers
+        # 机器人互刷熔断：平台标不出所有机器人，只能靠「同一人连续点名」认
+        self._loop_guard = LoopGuard(settings.behavior.bot.loop_guard_limit)
         self._bot: AmiyaBot | None = None
 
     @classmethod
@@ -196,6 +201,24 @@ class QQBotGateway:
                         f"user={getattr(data, 'user_id', '')} msg={getattr(data, 'message_id', '')}"
                     )
                 trigger = resolved
+
+            # 机器人互刷熔断：另一个 AI 机器人每轮都用「引用你」说话，`author.bot`
+            # 却可能根本没被平台标上，只能靠「同一人连续点名且无人插话」认出来。
+            # 自己的消息不参与：否则每次回复都会把计数重置掉，熔断等于没有。
+            if not bool(getattr(data, "is_self", False)):
+                blocked = self._loop_guard.check(
+                    str(getattr(data, "channel_id", "") or ""),
+                    str(getattr(data, "user_id", "") or ""),
+                    str(getattr(data, "message_id", "") or ""),
+                    addressed=trigger == TRIGGER_MENTION,
+                    now=time.monotonic(),
+                )
+                if blocked:
+                    _log.warning(
+                        f"loop guard tripped, staying silent channel={getattr(data, 'channel_id', '') or '-'} "
+                        f"user={getattr(data, 'user_id', '')} msg={getattr(data, 'message_id', '')}"
+                    )
+                    return TRIGGER_IGNORE
 
             return trigger
 

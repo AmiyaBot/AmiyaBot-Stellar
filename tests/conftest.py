@@ -353,7 +353,7 @@ def reply_cfg() -> ReplyConfig:
 
 @pytest.fixture
 def bot_cfg() -> BotConfig:
-    return BotConfig(prefix="", reply_on_error=True)
+    return BotConfig(prefix="")
 
 
 @pytest.fixture

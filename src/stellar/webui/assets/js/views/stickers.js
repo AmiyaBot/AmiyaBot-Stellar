@@ -103,6 +103,7 @@
             S.toast("操作失败", "error", data.message || "");
             return false;
           }
+          if (name === "relearn-all") S.toast(`已排队 ${data.queued || 0} 张`, "success");
           await load();
           return true;
         } catch (err) {
@@ -194,6 +195,10 @@
               <input ref="input" type="file" multiple accept="image/gif,image/png,image/webp,image/jpeg" hidden @change="upload" />
               <n-button type="primary" size="small" :loading="busy" @click="input.click()">批量导入</n-button>
               <n-button size="small" :disabled="busy" @click="exportLibrary">整库导出</n-button>
+              <n-popconfirm :disabled="busy" @positive-click="action('relearn-all', { confirm: true })">
+                <template #trigger><n-button size="small" :disabled="busy">全部重学</n-button></template>
+                用当前模型重新学习库里全部表情？逐张调用，耗时取决于每小时学习上限。
+              </n-popconfirm>
               <n-popconfirm :disabled="busy" @positive-click="action('clear', { confirm: true })">
                 <template #trigger><n-button size="small" type="error" quaternary :disabled="busy">清空</n-button></template>
                 清空表情库？不可撤销。

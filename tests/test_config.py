@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from stellar.config import REQUIRED_FIELD_HINTS, ServerConfig, Settings, StickerConfig, load_settings, provider_profile
-from stellar.core.errors import ConfigError, render_config_error, user_message
+from stellar.core.errors import ConfigError, render_config_error
 
 # 必填凭据的 YAML 路径（与 config.yaml 的 secrets 段一致）
 REQUIRED_KEYS = tuple(REQUIRED_FIELD_HINTS)
@@ -540,9 +540,10 @@ def test_config_error_str_mentions_counts(paths: dict[str, str]) -> None:
     assert "secrets.qq_client_secret" in message
 
 
-def test_config_error_has_no_user_facing_message() -> None:
-    """配置错误属于「启动期」问题，不映射用户聊天文案（走兜底）。"""
-    assert user_message(ConfigError(["X"], [])) == user_message(RuntimeError("x"))
+def test_config_error_is_explained_by_its_own_renderer() -> None:
+    """配置错误只在启动期由 ``render_config_error`` 说明，不进聊天。"""
+    message = render_config_error(ConfigError(["llm.api_key"], []))
+    assert "llm.api_key" in message
 
 
 def test_qq_token_is_optional(paths: dict[str, str]) -> None:

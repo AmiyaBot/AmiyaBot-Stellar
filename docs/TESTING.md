@@ -35,6 +35,7 @@
 | 保存后的热重载 | `OPERATIONS.md` §配置控制台 | `test_reload.py` |
 | 多套模型与群绑定 | `CONFIGURATION.md` §模型配置 | `test_profiles.py` |
 | 触发判定、叫名字、@ 别的机器人 | `BEHAVIOR.md` §1–4 | `test_summon.py`、`test_bot_filter.py` |
+| 机器人互刷熔断 | `BEHAVIOR.md` §4 | `test_loopguard.py` |
 | 旁听与主动接话 | `BEHAVIOR.md` §5 | `test_ambient.py` |
 | 单条消息的编排与内置命令 | `BEHAVIOR.md` §5–6 | `test_pipeline.py` |
 | 并发与排队 | `ARCHITECTURE.md` §一次群消息的处理 | `test_concurrency.py` |

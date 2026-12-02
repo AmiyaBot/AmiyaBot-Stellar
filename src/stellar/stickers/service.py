@@ -32,6 +32,12 @@ _FLUSH_SECONDS = 60
 # 这三种格式能按图片直传；其余（WebP 等）直传失败会被平台当文件发，宁可退回静态帧
 _DIRECT_EXTS = ("gif", "png", "jpg")
 
+# 更新标签的结果。分三态是为了让控制台说清原因：记录没了和清洗后空了
+# 是两回事，混成一句「这条记录不在了」会让人以为自己的改动弄丢了记录。
+UPDATE_OK = "ok"
+UPDATE_MISSING = "missing"
+UPDATE_EMPTY = "empty"
+
 
 class StickerService:
     def __init__(self, cfg: StickerConfig, *, llm: LLMClient | None,
@@ -162,10 +168,11 @@ class StickerService:
         result, _ = self._collector.add(data, source=source, group_id=group_id)
         return result
 
-    def update_tags(self, sticker_id: str, payload: dict[str, Any]) -> bool:
+    def update_tags(self, sticker_id: str, payload: dict[str, Any]) -> str:
         with self._store.lock:
-            if (record := self._store.get(sticker_id)) is None:
-                return False
+            record = self._store.get(sticker_id)
+            if record is None:
+                return UPDATE_MISSING
             current = {key: getattr(record, key) for key in normalize_tags({})}
             for key in current.keys() & payload.keys():
                 current[key] = payload[key]
@@ -174,16 +181,18 @@ class StickerService:
             tags = normalize_tags(current, self._cfg.blocked_words)
             edits_labels = bool(current.keys() & payload.keys()) or "text" in payload
             if edits_labels and not has_tags(tags):
-                return False
+                return UPDATE_EMPTY
             updates = dict(tags) if edits_labels else {}
             if type(payload.get("pinned")) is bool:
                 updates["pinned"] = payload["pinned"]
             if not updates:
-                return False
+                return UPDATE_EMPTY
             if edits_labels and record.status != BLOCKED:
                 updates.update(error="", learned_at=time.time())
-                return self._store.update(sticker_id, updates, status=READY)
-            return self._store.update(sticker_id, updates)
+                changed = self._store.update(sticker_id, updates, status=READY)
+            else:
+                changed = self._store.update(sticker_id, updates)
+            return UPDATE_OK if changed else UPDATE_MISSING
 
     def set_blocked(self, sticker_id: str, reason: str) -> bool:
         return self._store.block(sticker_id, reason)
@@ -203,8 +212,30 @@ class StickerService:
                 return False
             self._store.update(sticker_id, {"error": ""}, status=PENDING)
             self._learner.resume()
+            self._learner.release_budget()
             self.enqueue(sticker_id)
-            return True
+        return True
+
+    def relearn_all(self) -> int:
+        """把未拉黑的表情全部重新排队学习，返回入队数量。
+
+        换模型后旧标签是旧模型写的，只有重学才有意义。队列上限 ``learn_queue_limit``
+        只是并发窗口：分批消费，学完一张就补下一张。本批次免掉每小时/每天配额
+        （见 ``StickerLearner.release_budget``），否则默认 30/小时要拖一整天。
+
+        跳过 ``blocked``：那是人工或学习判定为违规的记录，重学会把它们再学回来。
+        """
+        with self._store.lock:
+            targets = [
+                sticker_id
+                for sticker_id in self._store.ids()
+                if (record := self._store.get(sticker_id)) is not None and record.status != BLOCKED
+            ]
+            for sticker_id in targets:
+                self._store.update(sticker_id, {"error": ""}, status=PENDING)
+            self._learner.resume()
+            self._learner.release_budget()
+        return len(targets)
 
     def export(self) -> bytes:
         return self._store.export()

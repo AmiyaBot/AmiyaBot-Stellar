@@ -1,9 +1,9 @@
-"""异常体系与「异常 → 用户可读文案」映射。
+"""异常体系。
 
 约束：
 - 不依赖任何第三方库，是整棵依赖树的最底层。
-- 用户可见文案的唯一来源是 ``USER_MESSAGES``，其它模块不得自造兜底文案
-  （Agent 的 FALLBACK 常量除外，它们描述的是「降级结果」而非「异常」）。
+- 异常**不进对话**：出问题只落日志与回复记录，不向群里回「我出错了」之类的兜底句。
+  兜底句会被另一个机器人接话形成循环，对真人也只是噪音。
 """
 
 from __future__ import annotations
@@ -86,19 +86,7 @@ class ServiceBusy(StellarError):
         super().__init__(f"{message}（wait_s={wait_s}）")
 
 
-# 异常 → 用户可见文案。键为异常类型，取值时按 MRO 向上查找。
-USER_MESSAGES: dict[type[BaseException], str] = {
-    SessionBusy: "我还在忙上一个问题，等我说完这句再问好不好～",
-    ServiceBusy: "现在找我的博士有点多，我一件一件来……稍等一下再问我好吗？",
-    AgentTimeout: "我想得太久了，脑袋有点转不过来……博士，稍后再问我一次好吗？",
-    LLMTimeout: "我想得太久了，脑袋有点转不过来……博士，稍后再问我一次好吗？",
-    MCPUnavailable: "知识库现在连不上，等运维修好了我马上告诉你～",
-    MCPToolError: "知识库查询出了点问题，稍后再问一次？",
-    LLMError: "我这边有点故障（调用模型失败），已经记日志了",
-}
-
-FALLBACK_MESSAGE = "出了点意外，已经记下来了，稍后再试一次？"
-
+# 表情学习的状态说明（控制台与日志用，不是群回复）
 STICKER_LEARN_UNAVAILABLE = "学习已暂停：学习模型不可用"
 STICKER_LEARN_MULTIMODAL = "学习已暂停：模型不支持图片"
 STICKER_LEARN_FAILURE_LIMIT = "学习已暂停：连续失败次数达到上限"
@@ -107,15 +95,6 @@ STICKER_LEARN_MISSING_FILE = "表情原图缺失"
 STICKER_LEARN_TIMEOUT = "表情学习超时"
 STICKER_LEARN_FAILED = "表情学习调用失败"
 STICKER_LEARN_TAGS_EMPTY = "学习结果没有有效标签"
-
-
-def user_message(exc: BaseException) -> str:
-    """返回给用户看的一句话文案（永不抛异常）。"""
-    for klass in type(exc).__mro__:
-        message = USER_MESSAGES.get(klass)
-        if message is not None:
-            return message
-    return FALLBACK_MESSAGE
 
 
 _ALIGN_WIDTH = 20
@@ -161,7 +140,6 @@ def render_config_error(exc: ConfigError) -> str:
 
 
 __all__ = [
-    "FALLBACK_MESSAGE",
     "STICKER_LEARN_BAD_RESPONSE",
     "STICKER_LEARN_FAILED",
     "STICKER_LEARN_FAILURE_LIMIT",
@@ -170,7 +148,6 @@ __all__ = [
     "STICKER_LEARN_TAGS_EMPTY",
     "STICKER_LEARN_TIMEOUT",
     "STICKER_LEARN_UNAVAILABLE",
-    "USER_MESSAGES",
     "AgentTimeout",
     "ConfigError",
     "LLMError",
@@ -181,5 +158,4 @@ __all__ = [
     "SessionBusy",
     "StellarError",
     "render_config_error",
-    "user_message",
 ]

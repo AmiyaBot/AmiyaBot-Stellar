@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from stellar.agent.agent import FALLBACK_IMAGE_EMPTY, AgentResult
+from stellar.agent.agent import AgentResult
 from stellar.config import ImageConfig
 from stellar.core.contracts import ChatMessage, RequestContext
 from stellar.integrations.llm import OpenAICompatibleClient, to_openai_messages
@@ -295,8 +295,8 @@ async def test_pipeline_respects_disabled_images(make_pipeline) -> None:
 
 
 @pytest.mark.asyncio
-async def test_agent_empty_reply_with_image_uses_image_fallback(make_agent, behavior) -> None:
-    """模型对图片返回空文本时，兜底文案要指向「看不清图」而不是「没查到信息」。"""
+async def test_agent_empty_reply_with_image_stays_silent(make_agent, behavior) -> None:
+    """模型对图片返回空文本 → 保持空，由上层静默，不再补「我看不清这张图」。"""
     from tests.conftest import FakeLLMClient, text_response
 
     agent = make_agent(FakeLLMClient([text_response("")]))
@@ -304,5 +304,4 @@ async def test_agent_empty_reply_with_image_uses_image_fallback(make_agent, beha
         session_key="group:g1:u1", user_text="", history=[], images=[PNG_DATA_URL]
     )
 
-    # 无工具时降级路径会在文案后追加「信息可能不完整」，这里只断言前缀
-    assert result.text.startswith(FALLBACK_IMAGE_EMPTY)
+    assert result.text == ""

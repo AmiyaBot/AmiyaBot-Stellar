@@ -30,17 +30,9 @@ from stellar.core.contracts import (
     ToolCall,
     ToolProvider,
 )
-from stellar.core.errors import LLMError, LLMTimeout, MCPUnavailable, user_message
+from stellar.core.errors import LLMError, LLMTimeout, MCPUnavailable
 from stellar.core.journal import RESULT_LIMIT, clip
 from stellar.core.logging import get_logger
-
-# 用户可见的兜底文案（异常类之外的「结果型」文案）
-FALLBACK_EMPTY = "我这边没查到有用的信息……博士，能换个说法再问一次吗？"
-# 带图却返回空文本：可能是模型不支持图像、图片被内容策略拦下，或请求本身被服务端拒绝。
-# 用这句比「没查到信息」准确，也更方便定位配置问题。
-FALLBACK_IMAGE_EMPTY = "这张图我好像看不清……博士能再发一次，或者直接用文字和我说说吗？"
-FALLBACK_INCOMPLETE = "查到一些线索，但还没能整理出完整的答案。"
-INCOMPLETE_NOTICE = "\n\n（以上信息可能不完整，我再帮你确认一下）"
 
 # 工具结果回填时的占位文本
 UNKNOWN_TOOL_TEMPLATE = "[未知工具: {name}]"
@@ -306,7 +298,7 @@ class Agent:
                     log.warning(f"agent budget exhausted round={current_round} remaining={remaining:.2f}s")
                     return self._degrade(
                         state,
-                        text=user_message(LLMTimeout("整轮超时")),
+                        text="",
                         rounds=rounds,
                         records=records,
                         reason="agent_timeout",
@@ -324,7 +316,7 @@ class Agent:
                     log.warning(f"llm timeout round={current_round} budget={budget:.1f}s err={type(exc).__name__}")
                     return self._degrade(
                         state,
-                        text=user_message(LLMTimeout("单次调用超时")),
+                        text="",
                         rounds=rounds,
                         records=records,
                         reason="llm_timeout",
@@ -333,7 +325,7 @@ class Agent:
                     log.error(f"llm error round={current_round} err={type(exc).__name__}: {exc}")
                     return self._degrade(
                         state,
-                        text=user_message(exc),
+                        text="",
                         rounds=rounds,
                         records=records,
                         reason="llm_error",
@@ -342,7 +334,7 @@ class Agent:
                     log.error(f"llm unexpected error round={current_round} err={type(exc).__name__}: {exc}")
                     return self._degrade(
                         state,
-                        text=user_message(exc),
+                        text="",
                         rounds=rounds,
                         records=records,
                         reason=f"llm_error:{type(exc).__name__}",
@@ -372,19 +364,18 @@ class Agent:
                                 reason=None if kb_ok else "kb_unavailable",
                             ),
                         )
-                    fallback = FALLBACK_IMAGE_EMPTY if images else FALLBACK_EMPTY
-                    text = raw_text or fallback
+                    # 模型没说话就是没话说：不补「我没查到」这类兜底句，
+                    # 空文本由上层直接静默（连图都没有就不发消息）。
                     if kb_ok:
                         return self._finalize(
                             state,
-                            AgentResult(text=text, rounds=rounds, tool_calls=records),
+                            AgentResult(text=raw_text, rounds=rounds, tool_calls=records),
                         )
-                    # 只有联网工具时仍记 degraded（排障/指标要看得出知识库断了），
-                    # 但**不往回复里加**「信息可能不完整」——用户手上有能用的搜索工具，
-                    # 每条都挂这句只会显得机器人一直在道歉。
+                    # 知识库断了只记 degraded（排障/指标要看得出），回复内容照旧，
+                    # 不追加「信息可能不完整」——那只是让机器人一直在抱歉。
                     return self._degrade(
                         state,
-                        text=f"{text}{'' if web_ok else INCOMPLETE_NOTICE}",
+                        text=raw_text,
                         rounds=rounds,
                         records=records,
                         reason="kb_unavailable",
@@ -461,14 +452,14 @@ class Agent:
                         stage="summary",
                     )
                 )
-                text = (final.text or "").strip() or FALLBACK_INCOMPLETE
-            except Exception as exc:  # 汇总失败也要回话
+                text = (final.text or "").strip()
+            except Exception as exc:  # 汇总失败就沉默，不补「没整理完」的道歉句
                 log.warning(f"summary failed err={type(exc).__name__}: {exc}")
-                text = FALLBACK_INCOMPLETE
+                text = ""
 
             return self._degrade(
                 state,
-                text=f"{text}{INCOMPLETE_NOTICE}",
+                text=text,
                 rounds=rounds,
                 records=records,
                 reason="rounds_exhausted",
@@ -688,10 +679,6 @@ class Agent:
 
 
 __all__ = [
-    "FALLBACK_EMPTY",
-    "FALLBACK_IMAGE_EMPTY",
-    "FALLBACK_INCOMPLETE",
-    "INCOMPLETE_NOTICE",
     "SUMMARY_HINT",
     "TOOL_ERROR_PREFIX",
     "TOOL_TIMEOUT_TEXT",

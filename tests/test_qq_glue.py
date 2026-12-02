@@ -791,3 +791,44 @@ async def test_quote_of_someone_else_stays_ambient() -> None:
     await _dispatch(gateway, data)
 
     assert pipeline.seen == []
+
+
+# ---------------------------------------------------------------------------
+# 机器人互刷：连续点名同一人 → 网关静默
+# ---------------------------------------------------------------------------
+
+
+async def test_loop_guard_stops_runaway_bot() -> None:
+    """另一个机器人每轮都 @ 我：到阈值后网关直接丢弃，不再进 Pipeline。"""
+    pipeline = _StubPipeline()
+    gateway = QQBotGateway.build(_settings(), pipeline)
+    item = gateway.bot.message_handlers[0]
+
+    for index in range(4):
+        data = _fake_message(text=f"第{index}句", is_at=True, user_id="OTHERBOT", message_id=f"m{index}")
+        if await item.custom_verify(data):
+            await item.function(data)
+
+    assert len(pipeline.seen) == 3, "第 4 次点名该被熔断挡在 Pipeline 之前"
+
+
+async def test_loop_guard_releases_when_someone_else_speaks() -> None:
+    """群里有人插话就恢复：真人追问不该被永久静音。"""
+    pipeline = _StubPipeline()
+    gateway = QQBotGateway.build(_settings(), pipeline)
+    item = gateway.bot.message_handlers[0]
+
+    async def dispatch(data: Any) -> bool:
+        if await item.custom_verify(data):
+            await item.function(data)
+            return True
+        return False
+
+    for index in range(4):
+        await dispatch(_fake_message(text=f"第{index}句", is_at=True, user_id="OTHERBOT", message_id=f"m{index}"))
+    assert len(pipeline.seen) == 3
+
+    await dispatch(_fake_message(text="我也问一句", is_at=True, user_id="HUMAN", message_id="h1"))
+    # 换人说话即重置，原来的 OTHERBOT 又能触发一次
+    assert await dispatch(_fake_message(text="再说一句", is_at=True, user_id="OTHERBOT", message_id="m9")) is True
+    assert len(pipeline.seen) == 5

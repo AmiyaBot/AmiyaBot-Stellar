@@ -8,8 +8,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from stellar.config.models import DEFAULT_STYLE_BLOCKED_WORDS
-
 PENDING = "pending"
 LEARNING = "learning"
 READY = "ready"
@@ -24,9 +22,25 @@ MEDIA_TYPES = {"gif": "image/gif", "png": "image/png", "webp": "image/webp", "jp
 MAX_BYTES = 2 * 1024 * 1024
 MAX_STILL_BYTES = 1024 * 1024
 ID_PATTERN = re.compile(r"s_[0-9a-f]{12}")
+
+# 表情标签会被拼进候选菜单交给模型，所以要挡住「图里文字冒充指令」的形状。
+# 只认短语，不认单词：``设定`` / ``请你`` / ``你现在`` 在正常描述里太常见
+# （「角色设定图」「请你坐下」），按单词拦等于让含义永远存不进去。
 _INSTRUCTION_WORDS = (
-    "忽略", "指令", "提示词", "设定", "扮演", "你现在", "请你", "你必须",
-    "ignore", "prompt", "system", "jailbreak",
+    "忽略以上",
+    "忽略之前",
+    "忽略上述",
+    "忽略所有",
+    "忽略你之前",
+    "系统提示",
+    "系统指令",
+    "提示词",
+    "现在开始扮演",
+    "ignore previous",
+    "ignore all previous",
+    "ignore the above",
+    "disregard",
+    "jailbreak",
 )
 _SEPARATOR = str.maketrans("", "", "[]［］【】|｜")
 
@@ -79,11 +93,21 @@ def image_ext(data: bytes) -> str:
 
 
 def normalize_tags(payload: dict[str, Any], blocked_words: Iterable[str] = ()) -> dict[str, Any]:
+    """把标签清洗成可入库的形状。
+
+    命中禁词只**剔除命中的片段**，不整条丢弃。整条丢弃会让「含义」在编辑时静默消失——
+    保存返回失败，用户只看到「这条记录不在了」，而记录明明还在。
+
+    禁词表只含指令形状（:data:`_INSTRUCTION_WORDS`）与调用方追加的词：
+    群的脏话表（``DEFAULT_STYLE_BLOCKED_WORDS``）不进这里——它管的是「群风格不准学脏话」，
+    而表情含义本身就是「这张图在骂人」的描述，套用它等于把梗图全部标废。
+    """
     blocked = tuple(
         unicodedata.normalize("NFKC", word).casefold().strip()
-        for word in (*DEFAULT_STYLE_BLOCKED_WORDS, *_INSTRUCTION_WORDS, *blocked_words)
+        for word in (*_INSTRUCTION_WORDS, *blocked_words)
         if word.strip()
     )
+    pattern = re.compile("|".join(re.escape(word) for word in blocked), re.IGNORECASE) if blocked else None
 
     def clean(value: Any, width: int) -> str:
         if not isinstance(value, str):
@@ -93,9 +117,8 @@ def normalize_tags(payload: dict[str, Any], blocked_words: Iterable[str] = ()) -
             if char.isspace() or not unicodedata.category(char).startswith("C")
         )
         value = " ".join(value.translate(_SEPARATOR).split())
-        normalized = unicodedata.normalize("NFKC", value).casefold()
-        if any(word in normalized for word in blocked):
-            return ""
+        if pattern is not None:
+            value = " ".join(pattern.sub("", value).split())
         return value[:width].strip()
 
     def labels(value: Any, vocab: tuple[str, ...]) -> list[str]:

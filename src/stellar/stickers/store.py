@@ -336,6 +336,11 @@ class StickerStore:
         with self.lock:
             return [record.id for record in self._items.values() if record.status == PENDING]
 
+    def ids(self) -> list[str]:
+        """库里的全部 id（含各状态）：批量操作要先拿快照再逐条改，不能边遍历边改。"""
+        with self.lock:
+            return list(self._items)
+
     def get(self, sticker_id: str) -> Sticker | None:
         with self.lock:
             return copy.deepcopy(self._items.get(sticker_id))

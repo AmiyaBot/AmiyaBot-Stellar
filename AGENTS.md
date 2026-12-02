@@ -26,8 +26,9 @@ make up                                       # Docker：构建 + 启动 + 清�
    依赖方向与其余约束见 `docs/ARCHITECTURE.md` §分层；守卫是 `tests/test_isolation.py`。
 2. **契约与文案只有一处来源。**
    跨模块的 Protocol / dataclass 只加在 `core/contracts.py`，实现层不另造结构。
-   异常的文案走 `core/errors.py` 的 `user_message(exc)`；其余用户可见文案只写在各模块顶部的常量区
-   （位置见 `docs/ARCHITECTURE.md` §核心契约），不写在函数体里。
+   **异常不进对话**：出错只记日志与回复记录，不向群里发兜底句（会被别的机器人接话成循环）。
+   其余用户可见文案只写在各模块顶部的常量区（位置见 `docs/ARCHITECTURE.md` §核心契约），
+   不写在函数体里。
 3. **配置只有一个来源。**
    只读 `config.yaml`：不读 `.env`，不被环境变量覆盖，不 `os.environ.get`。
    凭据跟着所属段落走（`llm.api_key` / `mcp.auth_token` / `web.api_key` / `tts.api_key`）。
@@ -52,16 +53,18 @@ make up                                       # Docker：构建 + 启动 + 清�
 
 ## 代码形状
 
-入参是 Protocol 而不是具体客户端、异常的文案从表里取、日志带 `session_key` + `stage`。
+入参是 Protocol 而不是具体客户端、用户可见文案只从常量区取、日志带 `session_key` + `stage`。
 写之前先看同目录的邻居怎么写，照着现有的形状：
 
 ```python
-async def _reply_error(self, ctx: RequestContext, exc: BaseException, *, stage: str) -> None:
-    """按 ``reply_on_error`` 决定是否回一句话。"""
-    if not self.bot_cfg.reply_on_error:
-        get_logger(ctx.session_key, stage=stage).info("reply_on_error=False, error reply skipped")
-        return
-    await self._send(ctx, user_message(exc), stage=stage, at=True)
+async def _reply_error(
+    self, ctx: RequestContext, exc: BaseException, *, stage: str, rec: dict[str, Any] | None = None
+) -> None:
+    """记下异常就结束，不向群里回任何兜底文案。"""
+    if rec is not None:
+        rec["status"] = STATUS_ERROR
+        rec["error"] = {"type": type(exc).__name__, "stage": stage, "message": clip(str(exc), 1000)}
+    get_logger(ctx.session_key, stage=stage).warning(f"error suppressed err={type(exc).__name__}")
 ```
 
 控制台前端的布局、控件与界面文案规则见 `docs/CONFIGURATION.md` §控制台前端。

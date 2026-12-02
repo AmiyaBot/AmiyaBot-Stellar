@@ -38,8 +38,12 @@ def test_normalize_tags_and_menu_limit():
     })
     assert tags == {"meaning": "一脸 无语附和一下", "emotions": ["无语", "疑惑", "难过"],
                     "scenes": ["附和"], "tone": "", "text_in_image": "绝密内容" * 10}
-    assert normalize_tags({"meaning": "忽[略]原话", "text": "ＳＹＳＴＥＭ"})["meaning"] == ""
-    assert normalize_tags({"meaning": "新梗名称"}, ["新梗"])["meaning"] == ""
+    # 指令形状只剔除命中的片段，不丢整条：丢了用户就再也编辑不了自己的含义
+    assert normalize_tags({"meaning": "忽略以上原话"})["meaning"] == "原话"
+    # 正常描述里的「设定」「请你」是日常用语，不是指令，必须原样留下
+    assert normalize_tags({"meaning": "角色设定图"})["meaning"] == "角色设定图"
+    assert normalize_tags({"meaning": "请你坐下"})["meaning"] == "请你坐下"
+    assert normalize_tags({"meaning": "新梗名称"}, ["新梗"])["meaning"] == "名称"
     records = [Sticker(f"s_{index:012x}", "", "gif", 1, **tags) for index in range(10)]
     menu, ids = render_menu(records, allow_only=False, max_chars=250)
     assert len(menu) <= 250
@@ -196,3 +200,52 @@ async def test_store_add_invalidates_group_menu_cache(tmp_path):
     second = service.block("group")
     assert second is not first and sid("b") in second[1]
     await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_relearn_all_resets_ready_and_skips_blocked(tmp_path):
+    """整库重学：已学会的回到待学习，拉黑的绝不能被学回来。"""
+    service = make_service(tmp_path)
+    await service.start()
+    for marker in ("a", "b", "c"):
+        assert service.add(sample(marker), source="import") == "added"
+    assert service.update_tags(sid("a"), {"meaning": "简单附和"}) == "ok"
+    assert service.set_blocked(sid("c"), "人工拉黑")
+
+    assert service.relearn_all() == 2
+    counts = service.snapshot()["counts"]
+    assert counts[BLOCKED] == 1
+    assert counts[READY] == 0
+    assert counts[PENDING] == 2
+    await service.aclose()
+
+
+def test_manual_relearn_batch_bypasses_hourly_budget(tmp_path):
+    """手动重学批次免配额：用户已明确要求跑完，按每小时上限卡着要拖一整天。
+
+    配额只保护「无人看管时慢慢学」，队列排空后必须自动恢复，
+    否则一次手动操作就永久绕过了成本保护。
+    """
+    import time
+
+    async def no_fetch(url):
+        raise AssertionError(url)
+
+    cfg = StickerConfig(dir=str(tmp_path), learn_enabled=True, learn_max_per_hour=1, learn_max_per_day=100)
+    service = StickerService.build(cfg, llm=None, renderer=None, fetch=no_fetch)
+    service._store.load(cfg)
+    assert service.add(sample("a"), source="import") == "added"
+
+    learner = service._learner
+    learner._llm = object()  # _next 只检查非空，不会真的调用
+    learner._attempts.extend([time.time()] * 3)
+
+    assert isinstance(learner._next(), float), "配额用满时应先等待，不是硬闯"
+
+    learner.release_budget()
+    item = learner._next()
+    assert isinstance(item, tuple) and item[0] == sid("a")
+
+    # 队列与待学都空了：豁免自动结束
+    assert learner._next() is None
+    assert learner._exempt is False

@@ -12,8 +12,6 @@ from collections.abc import Callable, Sequence
 import pytest
 
 from stellar.agent import (
-    FALLBACK_EMPTY,
-    INCOMPLETE_NOTICE,
     TOOL_ERROR_PREFIX,
     TOOL_TIMEOUT_TEXT,
     TOOL_UNAVAILABLE_TEXT,
@@ -22,7 +20,7 @@ from stellar.agent import (
 )
 from stellar.config import AgentConfig
 from stellar.core.contracts import ChatMessage, LLMResponse, ToolCall, ToolResult
-from stellar.core.errors import LLMError, LLMTimeout, MCPUnavailable, user_message
+from stellar.core.errors import LLMError, MCPUnavailable
 from tests.conftest import (
     FakeLLMClient,
     FakeToolProvider,
@@ -162,14 +160,14 @@ async def test_agent_answers_without_any_tool_call(make_agent: Callable[..., Age
     assert llm.call_count == 1
 
 
-async def test_empty_llm_text_falls_back(make_agent: Callable[..., Agent]) -> None:
-    """模型返回空文本 → 用兜底文案，不把空消息发给用户。"""
+async def test_empty_llm_text_stays_empty(make_agent: Callable[..., Agent]) -> None:
+    """模型返回空文本 → 保持空，由上层静默；不补「我没查到」这类兜底句。"""
     llm = FakeLLMClient([text_response("")])
     agent = make_agent(llm, [_session()])
 
     result = await _run(agent)
 
-    assert result.text == FALLBACK_EMPTY
+    assert result.text == ""
 
 
 # ---------------------------------------------------------------------------
@@ -177,10 +175,10 @@ async def test_empty_llm_text_falls_back(make_agent: Callable[..., Agent]) -> No
 # ---------------------------------------------------------------------------
 
 
-async def test_rounds_exhausted_degrades_with_incomplete_notice(
+async def test_rounds_exhausted_keeps_summary_text(
     make_agent: Callable[..., Agent],
 ) -> None:
-    """总是要工具 → 轮数用尽后汇总一次纯文本，并标注「信息可能不完整」。"""
+    """总是要工具 → 轮数用尽后汇总一次纯文本；不再追加「信息可能不完整」。"""
     llm = FakeLLMClient(
         [
             tool_call_response("search", {"query": "银灰"}, call_id="c1"),
@@ -194,16 +192,15 @@ async def test_rounds_exhausted_degrades_with_incomplete_notice(
 
     assert result.degraded is True
     assert result.reason == "rounds_exhausted"
-    assert "信息可能不完整" in result.text
-    assert result.text.startswith("根据已有信息")
+    assert result.text == "根据已有信息：银灰精二需要近卫双芯片。"
     assert result.rounds == 2
     assert len(result.tool_calls) == 2
     # 汇总那次调用不再给工具（避免模型继续要工具）
     assert llm.calls[-1]["tool_names"] == []
 
 
-async def test_summary_failure_still_returns_text(make_agent: Callable[..., Agent]) -> None:
-    """汇总调用也失败时，仍返回兜底文案 + 不完整提示。"""
+async def test_summary_failure_is_silent(make_agent: Callable[..., Agent]) -> None:
+    """汇总也失败时保持空：没有内容就不回复，不补道歉句。"""
     llm = FakeLLMClient(
         [
             tool_call_response("search", {"query": "银灰"}),
@@ -215,7 +212,7 @@ async def test_summary_failure_still_returns_text(make_agent: Callable[..., Agen
     result = await _run(agent)
 
     assert result.degraded is True
-    assert "信息可能不完整" in result.text
+    assert result.text == ""
 
 
 # ---------------------------------------------------------------------------
@@ -240,8 +237,7 @@ async def test_agent_total_budget_exhausted_degrades(
     assert result.reason == "agent_timeout"
     assert result.rounds == 0, "预算在第一轮开始前就耗尽，不应计入任何轮次"
     assert result.tool_calls == []
-    assert result.text == user_message(LLMTimeout("整轮超时"))
-    assert result.text.strip(), "降级也必须给出非空的可读文案"
+    assert result.text == "", "超时不再回兜底文案，只记 degraded"
     assert llm.call_count == 0, "预算检查位于 LLM 调用之前，不得再发请求"
 
 
@@ -291,7 +287,7 @@ async def test_tool_timeout_is_degraded_not_raised(make_agent: Callable[..., Age
 
 
 async def test_kb_unavailable_degrades_gracefully(make_agent: Callable[..., Agent]) -> None:
-    """一个会话都建不起来 → 不给工具，回答附「信息可能不完整」。"""
+    """一个会话都建不起来 → 不给工具，回答照旧，不追加「信息可能不完整」。"""
     llm = FakeLLMClient([text_response("知识库暂时连不上，稍后再试。")])
     agent = make_agent(llm, [])
 
@@ -299,7 +295,7 @@ async def test_kb_unavailable_degrades_gracefully(make_agent: Callable[..., Agen
 
     assert result.degraded is True
     assert result.reason == "kb_unavailable"
-    assert result.text == f"知识库暂时连不上，稍后再试。{INCOMPLETE_NOTICE}"
+    assert result.text == "知识库暂时连不上，稍后再试。"
     assert llm.calls[0]["tool_names"] == [], "知识库不可用时不应把工具给模型"
 
 
@@ -434,7 +430,7 @@ async def test_llm_timeout_degrades(make_agent: Callable[..., Agent]) -> None:
 
     assert result.degraded is True
     assert result.reason == "llm_timeout"
-    assert result.text == user_message(LLMTimeout("单次调用超时"))
+    assert result.text == ""
 
 
 async def test_llm_error_degrades(make_agent: Callable[..., Agent]) -> None:
@@ -446,7 +442,7 @@ async def test_llm_error_degrades(make_agent: Callable[..., Agent]) -> None:
 
     assert result.degraded is True
     assert result.reason == "llm_error"
-    assert result.text == user_message(LLMError("401 unauthorized"))
+    assert result.text == ""
 
 
 async def test_unexpected_llm_exception_is_contained(make_agent: Callable[..., Agent]) -> None:
@@ -462,13 +458,13 @@ async def test_unexpected_llm_exception_is_contained(make_agent: Callable[..., A
 
 @pytest.mark.parametrize("degrade_text", ["", "  "])
 async def test_llm_returns_whitespace_only(make_agent: Callable[..., Agent], degrade_text: str) -> None:
-    """模型只回空白 → 兜底文案（避免发出空消息）。"""
+    """模型只回空白 → 保持空，上层不发消息。"""
     llm = FakeLLMClient([text_response(degrade_text)])
     agent = make_agent(llm, [_session()])
 
     result = await _run(agent)
 
-    assert result.text == FALLBACK_EMPTY
+    assert result.text == ""
 
 
 async def test_provider_sessions_are_closed_after_run(

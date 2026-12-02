@@ -19,7 +19,7 @@ from stellar.config import ConcurrencyConfig
 from stellar.conversation.pipeline import ConcurrencyLimiter
 from stellar.conversation.reply import ListReplyChannel
 from stellar.core.contracts import ToolResult
-from stellar.core.errors import ServiceBusy, SessionBusy, user_message
+from stellar.core.errors import ServiceBusy, SessionBusy
 from tests.conftest import (
     FakeLLMClient,
     FakeToolSession,
@@ -27,9 +27,6 @@ from tests.conftest import (
     make_tool,
     text_response,
 )
-
-BUSY_HINT = "博士有点多"
-
 
 # ---------------------------------------------------------------------------
 # ConcurrencyLimiter 单元
@@ -83,12 +80,9 @@ async def test_limiter_releases_slot_on_exception() -> None:
         assert limiter.active == 1
 
 
-def test_service_busy_has_user_facing_message() -> None:
-    """ServiceBusy 必须有自己的文案，不能退化成 FALLBACK_MESSAGE。"""
-    message = user_message(ServiceBusy())
-
-    assert BUSY_HINT in message
-    assert message != user_message(SessionBusy()), "两种忙的文案必须能区分"
+def test_busy_errors_carry_no_reply_text() -> None:
+    """繁忙不是「要回一句」的理由：异常本身没有用户文案，出错一律静默。"""
+    assert str(ServiceBusy()) != str(SessionBusy()), "两个异常的说明要能区分（只在日志里看）"
 
 
 def test_service_busy_and_session_busy_are_distinct() -> None:
@@ -124,7 +118,7 @@ async def test_pipeline_replies_busy_when_slots_full(
     make_pipeline: Callable[..., Any],
     channel: ListReplyChannel,
 ) -> None:
-    """全局槽位被占满时，另一条消息收到「人多」而不是「我在忙上一个」。"""
+    """全局槽位被占满时，后来那条直接静默：队伍满不是用户的问题，不占群消息。"""
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -143,7 +137,7 @@ async def test_pipeline_replies_busy_when_slots_full(
     # 不同用户 = 不同会话键，只可能撞全局闸门
     await pipeline.handle(make_ctx(user_id="u2", text="另一个人的问题"))
 
-    assert any(BUSY_HINT in sent for sent in channel.sent), f"期望繁忙文案，实际 {channel.sent}"
+    assert channel.sent == [], "闸门拒绝时不该往群里发任何兜底文案"
 
     release.set()
     await asyncio.wait_for(first, timeout=2.0)

@@ -9,11 +9,11 @@ from typing import Any
 import pytest
 
 from stellar.agent import Agent
-from stellar.config import BotConfig, ReplyConfig
+from stellar.config import ReplyConfig
 from stellar.conversation.pipeline import CMD_HELP, CMD_RESET, HELP_REPLY, IMAGE_REPLY, RESET_REPLY
 from stellar.conversation.reply import ListReplyChannel
 from stellar.core.contracts import AT_ONLY_TEXT, ChatMessage, ToolResult
-from stellar.core.errors import LLMError, LLMTimeout, MCPUnavailable, SessionBusy, user_message
+from stellar.core.errors import LLMError, LLMTimeout, MCPUnavailable
 from tests.conftest import (
     FakeLLMClient,
     FakeToolSession,
@@ -273,7 +273,7 @@ async def test_second_concurrent_request_gets_session_busy(
 
     await pipeline.handle(make_ctx(text="那专三呢"))
 
-    assert user_message(SessionBusy()) in channel.sent
+    assert channel.sent == [], "排队被拒时静默，不发「我还在忙」"
 
     release.set()
     await asyncio.wait_for(first, timeout=2.0)
@@ -330,36 +330,32 @@ async def test_mcp_unavailable_gets_friendly_reply(
     make_pipeline: Callable[..., Any],
     channel: ListReplyChannel,
 ) -> None:
-    """知识库连不上 → 回「知识库现在连不上」，进程不崩。"""
+    """知识库连不上 → 静默（只记日志），进程不崩。"""
     pipeline = make_pipeline(_FailingAgent(MCPUnavailable("连不上")))
 
     await pipeline.handle(make_ctx())
 
-    assert channel.sent == [user_message(MCPUnavailable("连不上"))]
+    assert channel.sent == []
 
 
-async def test_unexpected_error_gets_fallback_reply(
+async def test_unexpected_error_is_silent(
     make_pipeline: Callable[..., Any],
     channel: ListReplyChannel,
 ) -> None:
-    """未知异常 → 兜底文案（handle 永不向上抛）。"""
+    """未知异常 → 静默（handle 永不向上抛，也不往群里发兜底句）。"""
     pipeline = make_pipeline(_FailingAgent(ValueError("炸了")))
 
     await pipeline.handle(make_ctx())
 
-    assert len(channel.sent) == 1
-    assert "出了点意外" in channel.sent[0]
+    assert channel.sent == []
 
 
-async def test_reply_on_error_false_is_silent(
+async def test_error_is_recorded_without_user_text(
     make_pipeline: Callable[..., Any],
     channel: ListReplyChannel,
 ) -> None:
-    """``reply_on_error=False`` → 只记日志不回话。"""
-    pipeline = make_pipeline(
-        _FailingAgent(MCPUnavailable("连不上")),
-        bot_cfg=BotConfig(prefix="", reply_on_error=False),
-    )
+    """出错只落记录：``user_text`` 恒为空，群里一条都不发。"""
+    pipeline = make_pipeline(_FailingAgent(MCPUnavailable("连不上")))
 
     await pipeline.handle(make_ctx())
 
@@ -592,8 +588,7 @@ async def test_all_slots_failing_replies_error(
 
     await pipeline.handle(make_ctx())
 
-    assert channel.sent
-    assert user_message(LLMError()) in channel.sent[0]
+    assert channel.sent == [], "兜底链全挂时也静默，不补文案"
 
 
 async def test_private_chat_ignores_binding_chain(

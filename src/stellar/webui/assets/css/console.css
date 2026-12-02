@@ -367,6 +367,9 @@ body {
 
 /* 单列时控件别拉满整行；同一列里所有控件用同一个上限，宽度才不会参差 -------- */
 .field-grid > .field-item:not(.field-wide) .n-form-item-blank > * { max-width: 520px; }
+/* 开关比输入框矮一截：只按内容高度排，同一行的两列会各自贴着 label 浮在上面，
+   看上去左一个右一个。给控件区一个统一高度并垂直居中，同一行的控件才对齐。 */
+.field-grid .n-form-item-blank { min-height: 34px; align-items: center; }
 .server-card .field-grid { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 0 18px; }
 .field-label { display: inline-flex; align-items: baseline; gap: 6px; }
 .field-key { font-size: 10px; color: var(--ink-3); font-weight: 400; }

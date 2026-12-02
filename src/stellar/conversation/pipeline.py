@@ -1,7 +1,7 @@
-"""单条消息编排：命令 → 排队 → 记忆 → Agent → 分片 → 发送 → 落记忆 → 错误兜底。
+"""单条消息编排：命令 → 排队 → 记忆 → Agent → 分片 → 发送 → 落记忆 → 记异常。
 
-这是**唯一** catch-all 的位置：任何异常都会转成一句用户可读文案并记录带
-``session_key`` / ``stage`` 的日志；``bot.reply_on_error=False`` 时只记日志不回话。
+这是**唯一** catch-all 的位置：任何异常都只落一条带 ``session_key`` / ``stage`` 的日志，
+**不向群里回任何兜底文案**——兜底句会被另一个机器人接话，也可能让用户以为问题已解决。
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
-from stellar.agent.agent import FALLBACK_EMPTY, Agent, AgentResult
+from stellar.agent.agent import Agent, AgentResult
 from stellar.agent.pool import AgentPool, AgentRoute
 from stellar.agent.prompt import SILENT_TOKEN, build_group_context, build_join_prompt
 from stellar.config import AmbientConfig, BotConfig, ImageConfig, ReplyConfig
@@ -56,7 +56,6 @@ from stellar.core.errors import (
     MCPUnavailable,
     ServiceBusy,
     SessionBusy,
-    user_message,
 )
 from stellar.core.journal import (
     ANSWER_LIMIT,
@@ -814,7 +813,7 @@ class Pipeline:
                     self._stage(rec, "Agent", agent_started)
                     self._fill_agent(rec, result)
 
-                    raw_answer = (result.text or "").strip() or FALLBACK_EMPTY
+                    raw_answer = (result.text or "").strip()
                     if rec is not None:
                         rec["outbound"]["raw"] = clip(raw_answer, ANSWER_LIMIT)
                     # 回复里的插图（MCP 常直接返回图片链接）：文字走文本分片，图走富媒体
@@ -841,11 +840,9 @@ class Pipeline:
                     can_sticker = bool(sticker_menu and sticker_token and not reply_images and not want_voice)
                     sticker: dict[str, Any] | None = None
                     send_started = time.monotonic()
-                    if not chunks and not reply_images:
-                        if can_sticker:
-                            sticker = await self._send_sticker(ctx, sticker_token, result, only=True)
-                        if sticker is None:
-                            chunks = [FALLBACK_EMPTY]
+                    # 没内容就不发：模型空回复、清洗后为空都直接沉默，不补一句"我不知道"
+                    if not chunks and not reply_images and can_sticker:
+                        sticker = await self._send_sticker(ctx, sticker_token, result, only=True)
                     # 诊断用：清洗后仍以空白/控制字符开头的分片，会在 QQ 里表现成「开头多一行」
                     for chunk in chunks:
                         if chunk and (chunk[0].isspace() or ord(chunk[0]) < 0x20):
@@ -1382,21 +1379,23 @@ class Pipeline:
         stage: str,
         rec: dict[str, Any] | None = None,
     ) -> None:
-        """按 ``reply_on_error`` 决定是否回一句话（同时把异常写进回复记录）。"""
-        text = user_message(exc)
+        """记下异常就结束，不向群里回任何兜底文案。
+
+        为什么连「我出错了」都不说：这类兜底句本身就是死循环的燃料——
+        另一个机器人会引用它继续接话，两条自动流水线能刷一整天；
+        而真人看到「稍后再试」也拿不到任何有效信息，日志里有完整原因就够。
+        """
         if rec is not None:
             rec["status"] = STATUS_ERROR
             rec["error"] = {
                 "type": type(exc).__name__,
                 "stage": stage,
                 "message": clip(str(exc), 1000),
-                "user_text": text if self.bot_cfg.reply_on_error else "",
+                "user_text": "",
             }
-        if not self.bot_cfg.reply_on_error:
-            get_logger(ctx.session_key, stage=stage).info("reply_on_error=False, error reply skipped")
-            return
-        await self._send_text_reply(ctx, text, stage=stage, at=True)
-        self._out(rec, text, at=True)
+        get_logger(ctx.session_key, stage=stage).warning(
+            f"error reply suppressed err={type(exc).__name__}: {clip(str(exc), 200)}"
+        )
 
     async def _prepare_images(self, ctx: RequestContext, log) -> list[str]:
         """按配置抓取本轮图片；任何失败都退化为「没有图片」。

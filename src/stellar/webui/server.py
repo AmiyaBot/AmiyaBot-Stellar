@@ -46,6 +46,7 @@ from stellar.config.models import TTS_DEFAULT_BASE_URLS, ServerConfig, WebUIConf
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger
 from stellar.integrations.tts import ModelVerseVoiceAdmin, ModelVerseVoiceError
+from stellar.stickers import UPDATE_EMPTY
 from stellar.webui.probe import chat_probe
 from stellar.webui.schema import SECTIONS, describe, describe_profile_fields, describe_servers, field_defaults
 from stellar.webui.yamlpatch import (
@@ -104,6 +105,7 @@ _POST_ROUTES = (
     "/api/stickers/import",
     "/api/stickers/update",
     "/api/stickers/relearn",
+    "/api/stickers/relearn-all",
     "/api/stickers/block",
     "/api/stickers/unblock",
     "/api/stickers/delete",
@@ -192,6 +194,26 @@ def _parse_raw(text: str) -> tuple[dict[str, Any], str]:
     if not isinstance(loaded, dict):
         return {}, "顶层不是映射（key: value）结构"
     return loaded, ""
+
+
+def _profile_choices(raw: dict[str, Any]) -> list[dict[str, str]]:
+    """「学习模型配置」下拉的候选：留空 = 顶层模型，其余是 ``profiles.items`` 的 id。
+
+    从原始 yaml 读而不是从运行中的 settings：控制台看到的是文件里的现状，
+    刚加进去、还没重载的模型配置也要能选中。
+    """
+    choices = [{"value": "", "label": "顶层模型"}]
+    block = raw.get("profiles")
+    items = block.get("items") if isinstance(block, dict) else None
+    for entry in items if isinstance(items, list) else ():
+        if not isinstance(entry, dict):
+            continue
+        profile_id = str(entry.get("id") or "").strip()
+        if not profile_id:
+            continue
+        name = str(entry.get("name") or "").strip()
+        choices.append({"value": profile_id, "label": f"{name}（{profile_id}）" if name else profile_id})
+    return choices
 
 
 def _merge_servers(raw: dict[str, Any], servers: list[Any]) -> list[dict[str, Any]]:
@@ -338,7 +360,8 @@ class StickerSource:
     page: Callable[..., dict[str, Any]]
     file: Callable[[str], tuple[bytes, str] | None]
     add: Callable[..., str]
-    update_tags: Callable[[str, dict[str, Any]], bool]
+    update_tags: Callable[[str, dict[str, Any]], str]
+    relearn_all: Callable[[], int]
     set_blocked: Callable[[str, str], bool]
     unblock: Callable[[str], bool]
     delete: Callable[[str], bool]
@@ -469,6 +492,8 @@ class _State:
             "serverFields": describe_servers(),
             # 新增服务端时的完整默认值：前端不必猜哪些字段必填
             "serverDefaults": ServerConfig().model_dump(),
+            # 「学习模型配置」这类字段的候选来自 profiles 段，不是静态枚举
+            "profileChoices": _profile_choices(raw),
             "values": values,
             "servers": servers,
             "secrets": masks,
@@ -664,13 +689,20 @@ class _State:
         if source is None:
             return HTTPStatus.NOT_FOUND, {"ok": False, "message": "没有装配这个组件"}
         sticker_id = payload.get("id")
-        if action != "clear" and (not isinstance(sticker_id, str) or not _STICKER_ID.fullmatch(sticker_id)):
+        # 整库操作不需要单条 id
+        if action not in ("clear", "relearn-all") and (
+            not isinstance(sticker_id, str) or not _STICKER_ID.fullmatch(sticker_id)
+        ):
             return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "表情 ID 无效"}
         try:
             if action == "clear":
                 if payload.get("confirm") is not True:
                     return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "请确认清空"}
                 return HTTPStatus.OK, {"ok": True, "removed": source.clear()}
+            if action == "relearn-all":
+                if payload.get("confirm") is not True:
+                    return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "请确认全部重新学习"}
+                return HTTPStatus.OK, {"ok": True, "queued": source.relearn_all()}
             if action == "update":
                 for key in ("meaning", "tone", "text_in_image"):
                     if key in payload and not isinstance(payload[key], str):
@@ -682,7 +714,12 @@ class _State:
                         return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "标签格式无效"}
                 if "pinned" in payload and not isinstance(payload["pinned"], bool):
                     return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "标签格式无效"}
-                changed = source.update_tags(sticker_id, payload)
+                verdict = source.update_tags(sticker_id, payload)
+                if verdict == UPDATE_EMPTY:
+                    return HTTPStatus.BAD_REQUEST, {
+                        "ok": False, "message": "含义、情绪、场景不能同时为空（全被过滤也一样）",
+                    }
+                changed = verdict == "ok"
             elif action == "block":
                 changed = source.set_blocked(sticker_id, "人工拉黑")
             elif action in ("unblock", "delete", "relearn"):
@@ -1786,6 +1823,7 @@ class ConsoleHandle:
             unblock=service.unblock,
             delete=service.delete,
             relearn=service.relearn,
+            relearn_all=service.relearn_all,
             export=service.export,
             clear=service.clear,
         )

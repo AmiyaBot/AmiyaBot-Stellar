@@ -203,10 +203,12 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 
 | 文案 | 位置 |
 |---|---|
-| 异常 → 文案映射、通用兜底 | `core/errors.py` 的 `USER_MESSAGES`，通过 `user_message(exc)` 取 |
 | 顶替空正文的占位文本 | `core/contracts.py`（`AT_ONLY_TEXT` 等） |
-| 结果型兜底（空回答、工具不可用等） | `agent/agent.py` 顶部的常量区 |
-| 内置命令的回执 | `conversation/pipeline.py` 顶部的常量区 |
+| 通知类反馈（命令回执、按钮过期） | `conversation/pipeline.py` 顶部的常量区 |
+| 表情学习状态 | `core/errors.py` 的 `STICKER_LEARN_*` |
+
+**异常不进对话**：`_reply_error` 只记日志与回复记录，不向群里发任何兜底句。
+兜底句会被另一个机器人接话形成循环，对真人也只是噪音；模型没给出内容时同样保持沉默。
 
 ## 关键决策
 

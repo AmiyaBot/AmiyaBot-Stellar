@@ -782,7 +782,7 @@ def test_tts_form_shows_fields_per_provider() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _sticker_source(calls: list) -> console.StickerSource:
+def _sticker_source(calls: list, *, empty_update: bool = False) -> console.StickerSource:
     sticker_id = "s_0123456789ab"
 
     def add(data: bytes, *, source: str) -> str:
@@ -793,16 +793,23 @@ def _sticker_source(calls: list) -> console.StickerSource:
         calls.append((action, target, payload))
         return target == sticker_id
 
+    def update_tags(target: str, payload: dict) -> str:
+        change("update", target, payload)
+        if target != sticker_id:
+            return "missing"
+        return "empty" if empty_update else "ok"
+
     return console.StickerSource(
         snapshot=lambda: {"counts": {"ready": 1}, "queue": 2, "pause_reason": "模型不支持图片"},
         page=lambda **kwargs: calls.append(("page", kwargs)) or {"items": [{"id": sticker_id}], "total": 1},
         file=lambda target: (b"GIF89a", "gif") if target == sticker_id else None,
         add=add,
-        update_tags=lambda target, payload: change("update", target, payload),
+        update_tags=update_tags,
         set_blocked=lambda target, reason: change("block", target, reason),
         unblock=lambda target: change("unblock", target),
         delete=lambda target: change("delete", target),
         relearn=lambda target: change("relearn", target),
+        relearn_all=lambda: calls.append(("relearn-all",)) or 3,
         export=lambda: b"PK archive",
         clear=lambda: calls.append(("clear",)) or 1,
     )
@@ -893,6 +900,11 @@ def test_sticker_actions_validate_and_delegate(work_dir: Path) -> None:
         assert state.sticker_action("update", {"id": sticker_id, **payload})[0] == 400
     assert state.sticker_action("clear", {})[0] == 400
     assert state.sticker_action("clear", {"confirm": True}) == (200, {"ok": True, "removed": 1})
+
+    state.stickers = _sticker_source(calls, empty_update=True)
+    code, body = state.sticker_action("update", {"id": sticker_id, "meaning": "", "emotions": [], "scenes": []})
+    assert code == 400, "清洗后什么都不剩要报 400，不能谎报记录不存在"
+    assert "不能同时为空" in body["message"]
 
 
 def test_sticker_http_auth_file_traversal_and_export(work_dir: Path) -> None:
@@ -1013,3 +1025,52 @@ def test_console_serves_frontend_assets(work_dir: Path) -> None:
             assert status == 404, probe
     finally:
         handle.close()
+
+
+def test_learn_profile_uses_dropdown_and_profile_choices(work_dir: Path) -> None:
+    """「学习模型配置」是下拉：候选来自 profiles 段，不是手输 id。
+
+    手输 id 会写出「未知 ID」这种只在学习时才报错的配置，而候选本来就在配置文件里。
+    """
+    body = SAMPLE + """
+profiles:
+  default: ""
+  items:
+    - id: p1
+      name: "Google官方"
+    - id: p2
+  bindings: []
+"""
+    snapshot = _state(_write(work_dir, body)).snapshot()
+
+    assert snapshot["profileChoices"] == [
+        {"value": "", "label": "顶层模型"},
+        {"value": "p1", "label": "Google官方（p1）"},
+        {"value": "p2", "label": "p2"},
+    ]
+    field = next(
+        item
+        for section in snapshot["sections"]
+        for item in section["fields"]
+        if item["path"] == "stickers.learn_profile"
+    )
+    assert field["kind"] == "select"
+    assert field["options_from"] == "profiles", "有 options_from 才不会因为选项少退化成分段按钮"
+
+
+def test_profile_choices_survive_missing_section(work_dir: Path) -> None:
+    """没有 profiles 段时只留「顶层模型」，下拉不能变成空列表。"""
+    snapshot = _state(_write(work_dir)).snapshot()
+    assert snapshot["profileChoices"] == [{"value": "", "label": "顶层模型"}]
+
+
+def test_relearn_all_requires_confirm_and_reports_count(work_dir: Path) -> None:
+    """整库重学：不确认不动手，确认后返回排队数。"""
+    calls: list = []
+    state = _state(_write(work_dir))
+    state.stickers = _sticker_source(calls)
+
+    assert state.sticker_action("relearn-all", {})[0] == 400
+    assert not [item for item in calls if item[0] == "relearn-all"]
+    assert state.sticker_action("relearn-all", {"confirm": True}) == (200, {"ok": True, "queued": 3})
+    assert ("relearn-all",) in calls

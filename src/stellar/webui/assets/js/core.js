@@ -492,6 +492,11 @@
   }
 
   function optionList(field) {
+    // options_from 表示候选来自运行时数据（模型配置 ID），不是配置里写死的枚举
+    if (field.options_from === "profiles") {
+      const choices = (store.data && store.data.profileChoices) || [];
+      return choices.map((item) => ({ value: item.value, label: item.label }));
+    }
     return (field.options || []).map((option, index) => ({
       value: option,
       label:
@@ -612,7 +617,7 @@
         </div>
 
         <n-radio-group
-          v-else-if="field.kind === 'select' && optionList(field).length <= 4"
+          v-else-if="field.kind === 'select' && !field.options_from && optionList(field).length <= 4"
           :value="text"
           @update:value="set"
         >
