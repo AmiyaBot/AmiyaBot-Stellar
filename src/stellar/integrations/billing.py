@@ -9,7 +9,7 @@ from datetime import date
 from typing import Any
 
 from stellar.core.billing import BillingStore, day_of, scope_now
-from stellar.core.contracts import MCPToolInfo, ToolResult
+from stellar.core.contracts import SYSTEM_TOOL_SERVER, MCPToolInfo, ToolResult
 
 _NAME = "query_expenses"
 _DESCRIPTION = "查询当前群或当前私聊在指定日期范围内的已统计总费用（人民币）。不能查询其他会话。"
@@ -26,7 +26,7 @@ _BAD_DATE = "日期格式错误，或开始日期晚于结束日期。"
 
 
 class BillingToolSession:
-    server = "stellar_system"
+    server = SYSTEM_TOOL_SERVER
 
     def __init__(self, store: BillingStore, enabled: Callable[[], bool]) -> None:
         self._store = store

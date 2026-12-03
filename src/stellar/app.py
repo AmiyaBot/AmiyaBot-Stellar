@@ -30,11 +30,13 @@ from stellar.conversation.memory import SessionMemory, SessionStore
 from stellar.conversation.pipeline import ConcurrencyLimiter, Pipeline, SessionGate
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import ButtonTicketStore
+from stellar.core.billing import BillingStore
 from stellar.core.contracts import WEB_TOOL_SERVER, ProbeReport
 from stellar.core.errors import ConfigError
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger, setup_logging
 from stellar.gateway import QQBotGateway
+from stellar.integrations.billing import BillingToolSession
 from stellar.integrations.composite import CompositeToolProvider
 from stellar.integrations.gemini import GeminiClient
 from stellar.integrations.llm import OpenAICompatibleClient
@@ -82,6 +84,7 @@ class AppContext:
     retired: list[ModelClient] = field(default_factory=list)
     stickers: StickerService | None = None
     sticker_llm: ModelClient | None = None
+    billing: BillingStore | None = None
 
     async def aclose(self) -> None:
         """按「先停外部接入，再关内部资源」的顺序优雅释放。"""
@@ -117,7 +120,7 @@ def _pick_instructions(report: ProbeReport) -> str | None:
     return None
 
 
-def _build_llm(cfg: LLMConfig) -> ModelClient:
+def _build_llm(cfg: LLMConfig, billing: BillingStore | None = None) -> ModelClient:
     """按一套模型参数建客户端（``base_url`` 留空时跟随 provider）。
 
     ``astraflow_gemini`` 是 Gemini 原生协议，请求体结构完全不同，走另一个客户端；
@@ -132,6 +135,7 @@ def _build_llm(cfg: LLMConfig) -> ModelClient:
             cfg=cfg,
             vision_model=cfg.vision_model,
             proxy=cfg.effective_proxy,
+            billing=billing,
         )
     return OpenAICompatibleClient(
         api_key=cfg.api_key,
@@ -140,10 +144,11 @@ def _build_llm(cfg: LLMConfig) -> ModelClient:
         cfg=cfg,
         vision_model=cfg.vision_model,
         proxy=cfg.effective_proxy,
+        billing=billing,
     )
 
 
-def _build_sticker_llm(settings: Settings) -> ModelClient | None:
+def _build_sticker_llm(settings: Settings, billing: BillingStore | None = None) -> ModelClient | None:
     cfg = settings.behavior.stickers
     if not cfg.enabled or not cfg.learn_enabled:
         return None
@@ -151,14 +156,15 @@ def _build_sticker_llm(settings: Settings) -> ModelClient | None:
         get_logger(stage="sticker").warning("sticker learn profile missing, learning paused")
         return None
     base = settings.resolve_llm(cfg.learn_profile) if cfg.learn_profile else settings.behavior.llm
-    return _build_llm(base.model_copy(update={
+    cfg = base.model_copy(update={
         "temperature": 0.0,
         "max_tokens": 300,
         "thinking": "disabled",
         "reasoning_effort": None,
         "max_retries": 0,
         "timeout_s": cfg.learn_timeout_s,
-    }))
+    })
+    return _build_llm(cfg, billing=billing) if billing is not None else _build_llm(cfg)
 
 
 def _build_tts(cfg: TTSConfig) -> AmiyaTTS | ModelVerseTTS | DeepSeekTTS | None:
@@ -203,7 +209,9 @@ def _server_timeouts(settings: Settings, *, web: bool) -> dict[str, float]:
     return timeouts
 
 
-async def assemble(settings: Settings, journal: ReplyJournal | None = None) -> AppContext:
+async def assemble(
+    settings: Settings, journal: ReplyJournal | None = None, billing: BillingStore | None = None,
+) -> AppContext:
     """按依赖方向装配全部组件（probe 先于装配执行）。"""
     behavior = settings.behavior
     mcp_provider = StreamableHTTPToolProvider(
@@ -231,6 +239,7 @@ async def assemble(settings: Settings, journal: ReplyJournal | None = None) -> A
         web_session = WebToolSession(
             behavior.web,
             behavior.web.api_key or "",
+            billing=billing,
         )
         if not web_session.configured:
             log.warning("web enabled but no api key, web tools disabled")
@@ -252,10 +261,14 @@ async def assemble(settings: Settings, journal: ReplyJournal | None = None) -> A
         log.info("web tools off (web.enabled=false)")
 
     provider = CompositeToolProvider(mcp_provider, [web_session] if web_session else [])
+    if billing is not None:
+        provider.replace_extras([
+            *provider.extras, BillingToolSession(billing, lambda: behavior.system.allow_expense_query),
+        ])
 
     # 默认模型来自「模型配置」的默认选择；没配模型配置时就是顶层 llm。
     default_llm_cfg = settings.default_llm()
-    llm = _build_llm(default_llm_cfg)
+    llm = _build_llm(default_llm_cfg, billing=billing) if billing is not None else _build_llm(default_llm_cfg)
     # 只打开关不打地址：代理 URL 里常带 user:password
     log.info(
         f"llm profile={settings.profile_name(settings.profiles.default)} "
@@ -315,7 +328,7 @@ async def assemble(settings: Settings, journal: ReplyJournal | None = None) -> A
         if item.id not in wanted:
             continue
         cfg = settings.resolve_llm(item.id)
-        client = _build_llm(cfg)
+        client = _build_llm(cfg, billing=billing) if billing is not None else _build_llm(cfg)
         llm_clients.append(client)
         profile_agents[item.id] = Agent(
             llm=client,
@@ -332,7 +345,7 @@ async def assemble(settings: Settings, journal: ReplyJournal | None = None) -> A
             f"model={cfg.model} base={client.base_url_label} key={'own' if item.llm.api_key else 'inherit'}"
         )
     stickers = None
-    sticker_llm = _build_sticker_llm(settings)
+    sticker_llm = _build_sticker_llm(settings, billing=billing) if billing is not None else _build_sticker_llm(settings)
     if sticker_llm is not None:
         llm_clients.append(sticker_llm)
     if behavior.stickers.enabled:
@@ -499,6 +512,7 @@ async def assemble(settings: Settings, journal: ReplyJournal | None = None) -> A
         prefetcher=prefetcher,
         stickers=stickers,
         sticker_llm=sticker_llm,
+        billing=billing,
     )
 
 
@@ -585,7 +599,8 @@ async def hot_reload(context: AppContext, fresh: Settings) -> ReloadResult:
 
 
 def _new_client(context: AppContext, cfg: LLMConfig) -> ModelClient:
-    client = _build_llm(cfg)
+    billing = getattr(context, "billing", None)
+    client = _build_llm(cfg, billing=billing) if billing is not None else _build_llm(cfg)
     context.llms.append(client)
     return client
 
@@ -617,7 +632,7 @@ async def _rebuild_models(context: AppContext, *, force_default: bool) -> None:
     settings = context.settings
     behavior = settings.behavior
     default_cfg = settings.default_llm()
-    timeouts = _server_timeouts(settings, web=bool(context.provider.extras))
+    timeouts = _server_timeouts(settings, web=any(isinstance(item, WebToolSession) for item in context.provider.extras))
 
     if force_default or context.agent.llm_cfg != default_cfg:
         _swap_client(context, context.agent, default_cfg)
@@ -667,7 +682,10 @@ async def _rebuild_models(context: AppContext, *, force_default: bool) -> None:
 
 
 async def _rebuild_stickers(context: AppContext) -> None:
-    client = _build_sticker_llm(context.settings)
+    billing = getattr(context, "billing", None)
+    client = (
+        _build_sticker_llm(context.settings, billing=billing) if billing is not None else _build_sticker_llm(context.settings)
+    )
     previous = context.sticker_llm
     context.sticker_llm = client
     if client is not None:
@@ -696,9 +714,12 @@ async def _rebuild_web(context: AppContext) -> None:
     """替换内置搜索会话；MCP 侧不动，所以不需要重新探测。"""
     cfg = context.settings.behavior.web
     configured = cfg.enabled and bool((cfg.api_key or "").strip())
-    session = WebToolSession(cfg, cfg.api_key or "") if configured else None
-    for item in context.provider.replace_extras([session] if session else []):
-        await _close_if_possible(item)
+    billing = getattr(context, "billing", None)
+    session = WebToolSession(cfg, cfg.api_key or "", billing=billing) if configured else None
+    kept = [item for item in context.provider.extras if isinstance(item, BillingToolSession)]
+    for item in context.provider.replace_extras(([session] if session else []) + kept):
+        if item not in kept:
+            await _close_if_possible(item)
 
     timeouts = _server_timeouts(context.settings, web=session is not None)
     for agent in (context.agent, *context.agents.agents.values()):
