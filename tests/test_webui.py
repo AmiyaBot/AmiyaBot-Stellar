@@ -270,6 +270,15 @@ def test_llm_is_managed_by_model_page() -> None:
     assert {"provider", "api_key", "base_url", "model", "temperature", "thinking", "reasoning_effort"} <= keys
 
 
+def test_search_key_is_a_visible_secret_field() -> None:
+    section = next(item for item in describe() if item["id"] == "web")
+    field = next(item for item in section["fields"] if item["key"] == "api_key")
+    assert field["kind"] == "secret"
+    assert field["advanced"] is False
+    assert field["show_if"] is None
+    assert "DeepSeek" in field["label"]
+
+
 def test_schema_defaults_are_valid() -> None:
     """字段表里声明的 key 必须都能在模型上取到默认值。"""
     defaults = field_defaults()
