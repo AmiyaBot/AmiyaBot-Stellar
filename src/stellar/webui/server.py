@@ -1038,6 +1038,14 @@ class _State:
             "max_retries": llm.get("max_retries", 2),
             "proxy_enabled": bool(llm.get("proxy_enabled", False)),
             "proxy": str(llm.get("proxy") or ""),
+            "billing_cache_hit": llm.get("billing_cache_hit"),
+            "billing_cache_miss": llm.get("billing_cache_miss"),
+            "billing_output": llm.get("billing_output"),
+            "billing_offpeak_cache_hit": llm.get("billing_offpeak_cache_hit"),
+            "billing_offpeak_cache_miss": llm.get("billing_offpeak_cache_miss"),
+            "billing_offpeak_output": llm.get("billing_offpeak_output"),
+            "billing_peak_hours": llm.get("billing_peak_hours", ""),
+            "billing_peak_days": llm.get("billing_peak_days", ""),
             "api_key": _mask(str(llm.get("api_key") or "")),
         }
 
