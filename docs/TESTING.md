@@ -62,6 +62,7 @@
 | 群记忆 | `BEHAVIOR.md` §13 | `test_groupkb.py` |
 | 表情包 | `STICKER.md` | `test_stickers.py`、`test_sticker_collect.py`、`test_sticker_dedup.py`、`test_sticker_learn.py`、`test_sticker_send.py`、`test_sticker_pipeline.py` |
 | 联网搜索 | `BEHAVIOR.md` §12 | `test_websearch.py` |
+| API 费用账本 | `OPERATIONS.md` §费用 | `test_billing.py` |
 | 回复记录 | `OPERATIONS.md` §配置控制台 | `test_journal.py` |
 | HTTP 报文采集（URL / 状态 / 头 / 体、打码与截断） | `ARCHITECTURE.md` §核心契约 | `test_wire.py` |
 | 控制台 | `OPERATIONS.md` §配置控制台、`CONFIGURATION.md` §控制台前端 | `test_webui.py` |

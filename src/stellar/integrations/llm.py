@@ -24,6 +24,7 @@ from openai import AsyncOpenAI
 
 from stellar.config import LLMConfig, provider_profile
 from stellar.core import wire
+from stellar.core.billing import BillingMeter, BillingStore
 from stellar.core.contracts import ChatMessage, EffortProfile, LLMResponse, ToolCall, ToolSpec
 from stellar.core.errors import LLMError, LLMTimeout
 from stellar.core.logging import get_logger
@@ -332,6 +333,9 @@ def _parse_usage(raw: Any) -> dict[str, int]:
             miss = max(0, usage["prompt_tokens"] - hit)
         if miss is not None:
             usage["cache_miss_tokens"] = miss
+    reasoning = _int_field(getattr(raw, "completion_tokens_details", None), "reasoning_tokens")
+    if reasoning is not None:
+        usage["reasoning_tokens"] = reasoning
     return usage
 
 
@@ -389,6 +393,7 @@ class OpenAICompatibleClient:
         cfg: LLMConfig | None = None,
         vision_model: str | None = None,
         proxy: str | None = None,
+        billing: BillingStore | None = None,
     ) -> None:
         self._model = model
         # 带图的消息优先用视觉模型；未配置则沿用主模型
@@ -396,6 +401,9 @@ class OpenAICompatibleClient:
         self._cfg = cfg or LLMConfig()
         # 记录端点用构造参数：测试会替换 _client，读 SDK 的 base_url 会当场炸
         self._base_url = str(base_url or "")
+        self._billing = BillingMeter(
+            billing, self._cfg.provider, api_key, self._base_url or "https://api.openai.com", self._cfg.model_dump(),
+        )
         # 自建 HTTP 客户端并挂报文钩子：SDK 自己建的那份拿不到原始请求/响应，
         # 而排障时「发给谁、返回了什么」比解析后的字段有用。
         http_client = httpx2.AsyncClient(
@@ -493,9 +501,16 @@ class OpenAICompatibleClient:
                 wire.begin_attempt()
                 attempt_started = time.monotonic()
                 try:
-                    response = await asyncio.wait_for(
-                        self._client.chat.completions.create(**request), timeout=remaining
-                    )
+                    with self._billing.attempt(model, attempt, vision=has_image) as charge:
+                        try:
+                            response = await asyncio.wait_for(
+                                self._client.chat.completions.create(**request), timeout=remaining
+                            )
+                        except openai.APIStatusError as exc:
+                            if 400 <= exc.status_code < 500 and exc.status_code != 408:
+                                charge.finish(status="rejected")
+                            raise
+                        charge.finish(usage=_parse_usage(getattr(response, "usage", None)))
                     parsed = parse_chat_response(response)
                     parsed.model = model
                     parsed.endpoint = self.base_url_label

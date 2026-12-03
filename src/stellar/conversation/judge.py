@@ -25,6 +25,7 @@ from stellar.conversation.ambient import (
     ParticipationDecision,
     format_transcript,
 )
+from stellar.core.billing import billing_scope
 from stellar.core.contracts import ChatMessage, LLMClient, TraceSink
 from stellar.core.journal import ANSWER_LIMIT, TEXT_LIMIT, clip, emit
 from stellar.core.logging import get_logger
@@ -161,13 +162,14 @@ class LLMJudge:
         )
         started = time.monotonic()
         try:
-            response = await self._llm.complete(
-                [ChatMessage(role="user", content=prompt)],
-                [],
-                # 不传 effort：判官只需要一个词，思考档位留给服务端默认，
-                # 避免在不支持该字段的兼容实现上多一个 400。
-                timeout_s=timeout_s,
-            )
+            with billing_scope("group", group_id, "judge"):
+                response = await self._llm.complete(
+                    [ChatMessage(role="user", content=prompt)],
+                    [],
+                    # 不传 effort：判官只需要一个词，思考档位留给服务端默认，
+                    # 避免在不支持该字段的兼容实现上多一个 400。
+                    timeout_s=timeout_s,
+                )
         except Exception as exc:  # 判官失败必须降级放行
             log.warning(f"judge call failed err={type(exc).__name__}: {exc}")
             emit(

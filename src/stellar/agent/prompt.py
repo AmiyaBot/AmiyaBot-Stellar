@@ -288,6 +288,7 @@ def build_prompt_parts(
     group_memory: str | None = None,
     group_context: str | None = None,
     web_ok: bool = False,
+    expense_ok: bool = False,
     voice_ok: bool = False,
     speak: bool = False,
     sticker_block: str | None = None,
@@ -353,6 +354,7 @@ def build_prompt_parts(
         group_memory=group_memory,
         group_context=group_context,
         web_ok=web_ok,
+        expense_ok=expense_ok,
         voice_ok=voice_ok,
         speak=speak,
         sticker_block=sticker_block,
@@ -369,6 +371,7 @@ def _turn_blocks(
     group_memory: str | None,
     group_context: str | None,
     web_ok: bool,
+    expense_ok: bool,
     voice_ok: bool,
     speak: bool,
     sticker_block: str | None,
@@ -403,8 +406,16 @@ def _turn_blocks(
         blocks.append(_KB_READY_BLOCK)
     elif web_ok:
         blocks.append(_KB_DEGRADED_BLOCK)
+    elif expense_ok:
+        blocks.append("# 当前知识库状态（知识库不可用）\n游戏知识库暂时连不上，不要猜测游戏数据。")
     else:
         blocks.append(_KB_UNAVAILABLE_BLOCK)
+    if expense_ok:
+        blocks.append(
+            "# 系统能力：费用查询\n"
+            "用户询问本群或当前私聊的花销时，调用可用的费用查询工具，按其返回的金额回答；"
+            "不要猜测金额、其他会话的费用、API Key 或调用用途。"
+        )
 
     # 「只 @ 不说话」只属于被点名的场景：接话那轮的用户消息是旁听记录，不是召唤，
     # 留着这段假前提会让模型按「有人只 @ 了我」来答。
@@ -444,6 +455,7 @@ def build_system_prompt(
     group_memory: str | None = None,
     group_context: str | None = None,
     web_ok: bool = False,
+    expense_ok: bool = False,
     voice_ok: bool = False,
     speak: bool = False,
     sticker_block: str | None = None,
@@ -462,6 +474,7 @@ def build_system_prompt(
         group_memory=group_memory,
         group_context=group_context,
         web_ok=web_ok,
+        expense_ok=expense_ok,
         voice_ok=voice_ok,
         speak=speak,
         sticker_block=sticker_block,
@@ -588,6 +601,7 @@ class PromptBuilder:
         group_memory: str | None = None,
         group_context: str | None = None,
         web_ok: bool = False,
+        expense_ok: bool = False,
         speak: bool = False,
         sticker_block: str | None = None,
     ) -> PromptParts:
@@ -601,6 +615,7 @@ class PromptBuilder:
             group_memory=group_memory,
             group_context=group_context,
             web_ok=web_ok,
+            expense_ok=expense_ok,
             voice_ok=self._voice_ok,
             speak=speak,
             sticker_block=sticker_block,

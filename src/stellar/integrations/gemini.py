@@ -28,6 +28,7 @@ import httpx2
 
 from stellar.config import LLMConfig
 from stellar.core import wire
+from stellar.core.billing import BillingMeter, BillingStore
 from stellar.core.contracts import ChatMessage, EffortProfile, LLMResponse, ToolCall, ToolSpec
 from stellar.core.errors import LLMError, LLMTimeout
 from stellar.core.logging import get_logger
@@ -300,6 +301,10 @@ def _parse_usage(raw: Any) -> dict[str, int]:
         prompt = usage.get("prompt_tokens")
         if prompt is not None:
             usage["cache_miss_tokens"] = max(0, prompt - hit)
+    # 思考 token 不计入 candidatesTokenCount，但按输出计费，必须并进去
+    if isinstance(thoughts := raw.get("thoughtsTokenCount"), int):
+        usage["reasoning_tokens"] = thoughts
+        usage["completion_tokens"] = usage.get("completion_tokens", 0) + thoughts
     return usage
 
 
@@ -393,11 +398,13 @@ class GeminiClient:
         vision_model: str | None = None,
         proxy: str | None = None,
         cache_store: str | Path | None = None,
+        billing: BillingStore | None = None,
     ) -> None:
         self._model = model
         self._vision_model = (vision_model or "").strip() or None
         self._cfg = cfg or LLMConfig()
         self._base = (base_url or "").rstrip("/")
+        self._billing = BillingMeter(billing, self._cfg.provider, api_key, self._base, self._cfg.model_dump())
         headers = {
             "Content-Type": "application/json",
             # 两家都要：AstraFlow 认 Bearer，官方 Gemini 认 x-goog-api-key
@@ -510,10 +517,21 @@ class GeminiClient:
                 wire.begin_attempt()
                 attempt_started = time.monotonic()
                 try:
-                    response = await asyncio.wait_for(
-                        self._client.post(url, json=request, timeout=remaining),
-                        timeout=remaining,
-                    )
+                    with self._billing.attempt(model, attempt, vision=has_image) as charge:
+                        response = await asyncio.wait_for(
+                            self._client.post(url, json=request, timeout=remaining),
+                            timeout=remaining,
+                        )
+                        if response.status_code == 200:
+                            try:
+                                data = response.json()
+                            except ValueError:
+                                data = None
+                            charge.finish(
+                                usage=_parse_usage(data.get("usageMetadata") if isinstance(data, dict) else None)
+                            )
+                        elif 400 <= response.status_code < 500 and response.status_code != 408:
+                            charge.finish(status="rejected")
                 except (TimeoutError, httpx2.TimeoutException):
                     last_error = LLMTimeout(f"Gemini 调用超时（timeout_s={timeout_s}）")
                     reason = "timeout"

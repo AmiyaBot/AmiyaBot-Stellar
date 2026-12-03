@@ -1203,3 +1203,26 @@ def test_relearn_all_requires_confirm_and_reports_count(work_dir: Path) -> None:
     assert not [item for item in calls if item[0] == "relearn-all"]
     assert state.sticker_action("relearn-all", {"confirm": True}) == (200, {"ok": True, "queued": 3})
     assert ("relearn-all",) in calls
+
+
+def test_expense_query_defaults_to_disabled_for_legacy_config() -> None:
+    raw = yaml.safe_load(SAMPLE)
+    assert "system" not in raw
+
+    missing, invalid, settings = check_config(raw, quiet=True)
+
+    assert not missing and not invalid
+    assert settings is not None and settings.behavior.system.allow_expense_query is False
+
+
+def test_save_expense_query_setting(work_dir: Path) -> None:
+    original = SAMPLE + "\nsystem: # 系统能力\n"
+    path = _write(work_dir, original)
+    state = _state(path)
+
+    for enabled in (True, False):
+        status, body = state.save({"system.allow_expense_query": enabled}, None, force=False)
+        assert status == 200 and body["ok"] and body["changed"], body
+        updated = path.read_text(encoding="utf-8")
+        assert updated.startswith(original)
+        assert yaml.safe_load(updated)["system"] == {"allow_expense_query": enabled}

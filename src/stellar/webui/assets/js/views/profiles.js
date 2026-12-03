@@ -116,6 +116,14 @@
     proxy: "",
     cache: false,
     cache_ttl_s: 3600,
+    billing_cache_hit: null,
+    billing_cache_miss: null,
+    billing_output: null,
+    billing_offpeak_cache_hit: null,
+    billing_offpeak_cache_miss: null,
+    billing_offpeak_output: null,
+    billing_peak_hours: "",
+    billing_peak_days: "",
   };
 
   function llmDraft(item) {
@@ -273,6 +281,14 @@
             proxy: item.proxy || "",
             cache: Boolean(item.cache),
             cache_ttl_s: Number(item.cache_ttl_s ?? 3600),
+            billing_cache_hit: item.billing_cache_hit ?? null,
+            billing_cache_miss: item.billing_cache_miss ?? null,
+            billing_output: item.billing_output ?? null,
+            billing_offpeak_cache_hit: item.billing_offpeak_cache_hit ?? null,
+            billing_offpeak_cache_miss: item.billing_offpeak_cache_miss ?? null,
+            billing_offpeak_output: item.billing_offpeak_output ?? null,
+            billing_peak_hours: item.billing_peak_hours ?? "",
+            billing_peak_days: item.billing_peak_days ?? "",
           },
         }));
         if (extra) list.push(extra);
@@ -667,8 +683,24 @@
               <n-input v-model:value="modelModal.name" placeholder="例如：AstraFlow / 便宜模型" maxlength="40" />
             </n-form-item>
             <div class="field-grid">
-              <st-profile-field v-for="field in fields" :key="field.key" :field="field" :llm="modelModal.llm" />
+              <st-profile-field
+                v-for="field in fields.filter((item) => !item.key.startsWith('billing_'))"
+                :key="field.key"
+                :field="field"
+                :llm="modelModal.llm"
+              />
             </div>
+            <details style="margin-bottom: 12px">
+              <summary>高级设置 · 费用计价</summary>
+              <div class="field-grid">
+                <st-profile-field
+                  v-for="field in fields.filter((item) => item.key.startsWith('billing_'))"
+                  :key="field.key"
+                  :field="field"
+                  :llm="modelModal.llm"
+                />
+              </div>
+            </details>
             <div class="stack" style="gap: 6px; margin-top: 4px">
               <div class="row">
                 <n-input

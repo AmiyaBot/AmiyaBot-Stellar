@@ -49,6 +49,7 @@ from stellar.conversation.reply import (
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import ButtonTicketStore
 from stellar.core import wire
+from stellar.core.billing import billing_scope, session_scope
 from stellar.core.contracts import STICKER_ONLY_TEXT, ImageFetcher, ReplyChannel, RequestContext, TTSClient
 from stellar.core.errors import (
     AgentTimeout,
@@ -830,6 +831,7 @@ class Pipeline:
         self,
         routes: Sequence[AgentRoute],
         *,
+        billing_ctx: RequestContext | None = None,
         sticker_group: str = "",
         sticker_menu: tuple[str, tuple[str, ...]] | None = None,
         **kwargs: Any,
@@ -845,8 +847,18 @@ class Pipeline:
             kwargs["sticker_block"] = sticker_menu[0]
             # 一次注入只记一次；兜底换模型时菜单没变，不能重复计 offered。
             await asyncio.to_thread(self.stickers.mark_offered, sticker_group, sticker_menu[1])
+        channel, channel_id = session_scope(session_key)
+        if billing_ctx is not None:
+            channel = billing_ctx.channel
+            channel_id = billing_ctx.user_id if channel == "direct" else billing_ctx.channel_id
+            if channel == "channel" and channel_id:
+                channel_id = f"{billing_ctx.guild_id}:{channel_id}"
+            if not channel_id or (channel == "direct" and channel_id == "unknown"):
+                channel, channel_id = "public", ""
         for index, route in enumerate(routes):
-            result = await route.agent.run(**kwargs)
+            purpose = "join" if kwargs.get("mode") == "join" else "answer"
+            with billing_scope(channel, channel_id, purpose, route.profile):
+                result = await route.agent.run(**kwargs)
             reason = str(result.reason or "")
             if not reason.startswith("llm_") or index == len(routes) - 1:
                 return result, route
@@ -1054,6 +1066,7 @@ class Pipeline:
                     agent_started = time.monotonic()
                     result, route = await self._run_agent(
                         routes,
+                        billing_ctx=ctx,
                         sticker_group=ctx.channel_id,
                         sticker_menu=sticker_menu,
                         session_key=key,
@@ -1516,6 +1529,7 @@ class Pipeline:
             result, route = await asyncio.wait_for(
                 self._run_agent(
                     routes,
+                    billing_ctx=ctx,
                     sticker_group=ctx.channel_id,
                     sticker_menu=sticker_menu,
                     session_key=key,
@@ -2101,7 +2115,12 @@ class Pipeline:
             return False
 
         started = time.monotonic()
-        audio = await self.tts.synthesize(spoken)
+        channel_id = ctx.user_id if ctx.channel == "direct" else ctx.channel_id
+        if ctx.channel == "channel":
+            channel_id = f"{ctx.guild_id}:{ctx.channel_id}"
+        channel = ctx.channel if channel_id and channel_id != "unknown" else "public"
+        with billing_scope(channel, channel_id if channel != "public" else "", "tts"):
+            audio = await self.tts.synthesize(spoken)
         if not audio:
             log.info(f"voice skipped reason=tts_empty chars={len(spoken)}")
             if rec is not None:
