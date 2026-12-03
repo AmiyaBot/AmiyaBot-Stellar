@@ -183,6 +183,32 @@ def model_price(provider: str, endpoint: str, model: str, config: Mapping[str, A
     return prices
 
 
+def json_usage(data: Mapping[str, Any], *, gemini: bool = False) -> dict[str, Any]:
+    raw = data.get("usageMetadata" if gemini else "usage") or {}
+    if not isinstance(raw, dict):
+        return {}
+    if gemini:
+        usage = {}
+        for key, target in (
+            ("promptTokenCount", "prompt_tokens"), ("candidatesTokenCount", "completion_tokens"),
+            ("totalTokenCount", "total_tokens"), ("cachedContentTokenCount", "cache_hit_tokens"),
+            ("thoughtsTokenCount", "reasoning_tokens"),
+        ):
+            if isinstance(raw.get(key), int):
+                usage[target] = raw[key]
+        if "reasoning_tokens" in usage:
+            usage["completion_tokens"] = usage.get("completion_tokens", 0) + usage["reasoning_tokens"]
+        return usage
+    usage = dict(raw)
+    details = raw.get("prompt_tokens_details")
+    usage["cache_hit_tokens"] = raw.get(
+        "prompt_cache_hit_tokens", details.get("cached_tokens", 0) if isinstance(details, dict) else 0,
+    )
+    if "prompt_cache_miss_tokens" in raw:
+        usage["cache_miss_tokens"] = raw["prompt_cache_miss_tokens"]
+    return usage
+
+
 def unit_price(provider: str, endpoint: str, purpose: str, manual: Any = None) -> dict:
     if purpose == "tts":
         official = provider == "deepseek" and endpoint_host(endpoint) == "api.deepseek.com"

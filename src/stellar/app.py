@@ -167,7 +167,7 @@ def _build_sticker_llm(settings: Settings, billing: BillingStore | None = None) 
     return _build_llm(cfg, billing=billing) if billing is not None else _build_llm(cfg)
 
 
-def _build_tts(cfg: TTSConfig) -> AmiyaTTS | ModelVerseTTS | DeepSeekTTS | None:
+def _build_tts(cfg: TTSConfig, billing: BillingStore | None = None) -> AmiyaTTS | ModelVerseTTS | DeepSeekTTS | None:
     """建合成客户端；``tts.enabled=false`` 时返回 ``None``（装配与热重载共用）。"""
     if not cfg.enabled:
         return None
@@ -178,6 +178,8 @@ def _build_tts(cfg: TTSConfig) -> AmiyaTTS | ModelVerseTTS | DeepSeekTTS | None:
             prompt_text=cfg.prompt_text,
             max_chars=cfg.max_chars,
             timeout_s=cfg.timeout_s,
+            billing=billing,
+            price=cfg.billing_per_10k_chars,
         )
     if cfg.provider == "modelverse":
         return ModelVerseTTS(
@@ -189,6 +191,8 @@ def _build_tts(cfg: TTSConfig) -> AmiyaTTS | ModelVerseTTS | DeepSeekTTS | None:
             speed=cfg.speed,
             max_chars=cfg.max_chars,
             timeout_s=cfg.timeout_s,
+            billing=billing,
+            price=cfg.billing_per_10k_chars,
         )
     return DeepSeekTTS(
         cfg.api_key or "",
@@ -196,6 +200,8 @@ def _build_tts(cfg: TTSConfig) -> AmiyaTTS | ModelVerseTTS | DeepSeekTTS | None:
         voice_id=cfg.voice_id,
         max_chars=cfg.max_chars,
         timeout_s=cfg.timeout_s,
+        billing=billing,
+        price=cfg.billing_per_10k_chars,
     )
 
 
@@ -282,7 +288,7 @@ async def assemble(
         log.info("images enabled, main model handles vision")
     # 语音合成：默认关。开启后模型才知道 `[[语音]]` 的写法，否则那条标记没人解析。
     tts_cfg = behavior.tts
-    tts = _build_tts(tts_cfg)
+    tts = _build_tts(tts_cfg, billing=billing) if billing is not None else _build_tts(tts_cfg)
     if tts:
         if tts_cfg.provider == "amiya":
             voice = f"ref={tts_cfg.ref_audio_path}"
@@ -702,7 +708,8 @@ async def _rebuild_stickers(context: AppContext) -> None:
 async def _rebuild_tts(context: AppContext) -> None:
     """替换合成客户端，并同步提示词里的 ``[[语音]]`` 开关与主动语音概率。"""
     cfg = context.settings.behavior.tts
-    tts = _build_tts(cfg)
+    billing = getattr(context, "billing", None)
+    tts = _build_tts(cfg, billing=billing) if billing is not None else _build_tts(cfg)
     previous = context.pipeline.tts
     context.pipeline.tts = tts
     context.pipeline.voice_prob = max(0.0, min(1.0, float(cfg.proactive_voice_prob)))
@@ -798,9 +805,10 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
         f"effort={default_llm.reasoning_effort or 'default'}"
     )
     journal = _build_journal(settings)
-    console = start_console(settings, config_path, journal=journal)
+    billing = BillingStore()
+    console = start_console(settings, config_path, journal=journal, billing=billing)
     try:
-        context = await assemble(settings, journal)
+        context = await assemble(settings, journal, billing=billing)
         if console is not None:
             # 实时读数与两个数据页也只能在装配完成后注入：控制台先于 MCP 探测启动，
             # 那时还没有组件可读。
