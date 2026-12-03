@@ -365,7 +365,12 @@
           modelModal.noteType = "err";
           return false;
         }
-        S.toast(data.changed ? "默认模型配置已更新" : "没有需要写入的改动", data.changed ? "success" : "info");
+        const pendingIssues = (data.issues || []).length;
+        if (data.changed && pendingIssues) {
+          S.toast("默认模型配置已更新", "warning", `还有 ${pendingIssues} 项配置待修正`);
+        } else {
+          S.toast(data.changed ? "默认模型配置已更新" : "没有需要写入的改动", data.changed ? "success" : "info");
+        }
         return true;
       }
 
