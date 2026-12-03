@@ -200,7 +200,6 @@ def test_profiles_change_requests_rebuild() -> None:
     fresh = _settings(
         {
             "profiles": {
-                "default": "p1",
                 "items": [
                     {
                         "id": "p1",
@@ -208,12 +207,15 @@ def test_profiles_change_requests_rebuild() -> None:
                         "llm": {"provider": "deepseek", "model": "deepseek-pro"},
                     }
                 ],
+                "role_presets": [{"id": "main", "name": "主力", "roles": {"chat": "p1"}}],
+                "active": "main",
             }
         }
     )
     plan = apply_hot(current, fresh)
 
-    assert current.profiles.default == "p1"
+    assert current.active_preset_name() == "主力"
+    assert current.profiles.chat_profile() == "p1"
     assert plan.rebuild == ("profiles",)
 
 
@@ -516,7 +518,6 @@ def test_sticker_learning_uses_top_level_or_selected_profile(monkeypatch) -> Non
     built = []
     monkeypatch.setattr(app, "_build_llm", lambda cfg: built.append(cfg) or object())
     profiles = {
-        "default": "vision",
         "items": [{"id": "vision", "llm": {"provider": "openai", "model": "vision-model"}}],
     }
     settings = _settings({"profiles": profiles})

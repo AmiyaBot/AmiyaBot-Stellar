@@ -513,6 +513,22 @@ LLM = Section(
             mono=True,
             advanced=True,
         ),
+        Field(
+            "cache",
+            "复用提示词缓存",
+            show_if=("provider", "astraflow_gemini"),
+            advanced=True,
+        ),
+        Field(
+            "cache_ttl_s",
+            "缓存有效期",
+            kind="float",
+            min=60,
+            step=600,
+            unit="秒",
+            show_if=("provider", "astraflow_gemini"),
+            advanced=True,
+        ),
     ),
 )
 
@@ -532,6 +548,8 @@ PROFILE_FIELD_KEYS: tuple[str, ...] = (
     "max_retries",
     "proxy_enabled",
     "proxy",
+    "cache",
+    "cache_ttl_s",
 )
 
 PROFILE_FIELDS: tuple[Field, ...] = tuple(item for item in LLM.fields if item.key in PROFILE_FIELD_KEYS)
@@ -822,7 +840,7 @@ STICKERS = Section(
         Field("learn_max_per_day", "每天学习上限", min=0, unit="张"),
         Field("send_max_per_group_hour", "每群每小时发送上限", min=0, unit="张"),
         Field("send_min_gap_s", "同群发送间隔", min=0, unit="秒"),
-        Field("learn_profile", "学习模型配置", kind="select", options_from="profiles"),
+        Field("learn_profile", "学习（打标）模型", kind="select", options_from="profiles"),
         Field("dir", "存储目录", mono=True, wide=True),
         Field("collect_exclude_groups", "不收集的群", kind="lines", wide=True),
         Field("collect_concurrency", "收集并发上限", min=1, advanced=True),

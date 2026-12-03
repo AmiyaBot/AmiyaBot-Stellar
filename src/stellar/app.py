@@ -15,6 +15,8 @@ from stellar.agent.pool import AgentPool
 from stellar.agent.prompt import PromptBuilder
 from stellar.config import (
     DEFAULT_CONFIG_PATH,
+    LLM_ROLES,
+    ROLE_CHAT,
     LLMConfig,
     Settings,
     TTSConfig,
@@ -37,6 +39,7 @@ from stellar.core.logging import get_logger, setup_logging
 from stellar.gateway import QQBotGateway
 from stellar.integrations.composite import CompositeToolProvider
 from stellar.integrations.gemini import GeminiClient
+from stellar.integrations.gemini_cache import DEFAULT_CACHE_PATH
 from stellar.integrations.llm import OpenAICompatibleClient
 from stellar.integrations.mcp import StreamableHTTPToolProvider, proxy_label
 from stellar.integrations.media import HttpImageFetcher, HttpImagePrefetcher
@@ -132,6 +135,8 @@ def _build_llm(cfg: LLMConfig) -> ModelClient:
             cfg=cfg,
             vision_model=cfg.vision_model,
             proxy=cfg.effective_proxy,
+            # 缓存记账要跨重启复用，关掉时传 None（不碰磁盘）
+            cache_store=DEFAULT_CACHE_PATH if cfg.cache else None,
         )
     return OpenAICompatibleClient(
         api_key=cfg.api_key,
@@ -147,10 +152,12 @@ def _build_sticker_llm(settings: Settings) -> ModelClient | None:
     cfg = settings.behavior.stickers
     if not cfg.enabled or not cfg.learn_enabled:
         return None
-    if cfg.learn_profile and settings.profile_of(cfg.learn_profile) is None:
+    # 打标是全局唯一的业务配置：固定读 stickers.learn_profile，不跟组合或群走。
+    profile_id = (cfg.learn_profile or "").strip()
+    if profile_id and settings.profile_of(profile_id) is None:
         get_logger(stage="sticker").warning("sticker learn profile missing, learning paused")
         return None
-    base = settings.resolve_llm(cfg.learn_profile) if cfg.learn_profile else settings.behavior.llm
+    base = settings.resolve_llm(profile_id)
     return _build_llm(base.model_copy(update={
         "temperature": 0.0,
         "max_tokens": 300,
@@ -253,17 +260,19 @@ async def assemble(settings: Settings, journal: ReplyJournal | None = None) -> A
 
     provider = CompositeToolProvider(mcp_provider, [web_session] if web_session else [])
 
-    # 默认模型来自「模型配置」的默认选择；没配模型配置时就是顶层 llm。
+    # 对话模型来自「生效组合」的 chat；默认模型（llm 段）不跟着变，它是所有链的最后一档。
     default_llm_cfg = settings.default_llm()
     llm = _build_llm(default_llm_cfg)
+    chat_profile = settings.profile_for_role(ROLE_CHAT)
+    chat_cfg = settings.resolve_llm(chat_profile)
     # 只打开关不打地址：代理 URL 里常带 user:password
     log.info(
-        f"llm profile={settings.profile_name(settings.profiles.default)} "
-        f"provider={default_llm_cfg.provider} base={llm.base_url_label} "
-        f"proxy={'on' if default_llm_cfg.effective_proxy else 'off'}"
+        f"llm chat={settings.profile_name(chat_profile)} preset={settings.active_preset_name()} "
+        f"provider={chat_cfg.provider} model={chat_cfg.model} "
+        f"proxy={'on' if chat_cfg.effective_proxy else 'off'} default={default_llm_cfg.model}"
     )
-    if behavior.images.enabled and default_llm_cfg.vision_model:
-        log.info(f"vision model override model={default_llm_cfg.vision_model}")
+    if behavior.images.enabled and chat_cfg.vision_model:
+        log.info(f"vision model override model={chat_cfg.vision_model}")
     elif behavior.images.enabled:
         # 主模型原生支持图像，不另配视觉模型
         log.info("images enabled, main model handles vision")
@@ -299,18 +308,18 @@ async def assemble(settings: Settings, journal: ReplyJournal | None = None) -> A
         prefetcher=prefetcher,
     )
 
-    # 模型配置：只给「真被某个群绑定」的组建客户端——没绑定的组只存在于配置里，
-    # 不占连接池。默认组已经由上面的 ``llm``/``agent`` 承担。
-    bindings = {item.group: tuple(item.profiles) for item in settings.profiles.bindings if item.group}
-    wanted = {
-        profile
-        for chain in bindings.values()
-        for profile in chain
-        if profile != settings.profiles.default
+    # 模型预设：为「被生效组合或群绑定组合引用到」的那几套建客户端——没被引用的
+    # 只存在于配置里，不占连接池。默认组已经由上面的 ``llm``/``agent`` 承担。
+    bindings = {
+        item.group: tuple(settings.profiles.chat_chain_for_group(item.group))
+        for item in settings.profiles.bindings
+        if item.group
     }
+    role_profiles = {role: settings.profile_for_role(role) for role in LLM_ROLES}
+    wanted = set(settings.profiles.presets_in_use())
     profile_agents: dict[str, Agent] = {}
     llm_clients: list[ModelClient] = [llm]
-    profile_names: dict[str, str] = {"": settings.profile_name(settings.profiles.default)}
+    profile_names: dict[str, str] = {"": settings.profile_name("")}
     for item in settings.profiles.items:
         if item.id not in wanted:
             continue
@@ -348,7 +357,24 @@ async def assemble(settings: Settings, journal: ReplyJournal | None = None) -> A
         f"collect={behavior.stickers.collect_enabled} learn={behavior.stickers.learn_enabled} "
         f"send={behavior.stickers.send_enabled} dir={behavior.stickers.dir}"
     )
-    agent_pool = AgentPool(default=agent, agents=profile_agents, bindings=bindings, names=profile_names)
+    agent_pool = AgentPool(
+        default=agent,
+        agents=profile_agents,
+        bindings=bindings,
+        names=profile_names,
+        roles=role_profiles,
+        # 未绑定群用生效组合的对话模型；链尾仍是上面的顶层 llm
+        active=settings.profile_for_role(ROLE_CHAT),
+    )
+    if any(role_profiles.values()):
+        log.info(
+            "role models="
+            + ", ".join(
+                f"{role}->{profile_names.get(profile, profile)}"
+                for role, profile in role_profiles.items()
+                if profile
+            )
+        )
     if bindings:
         log.info(
             "group ai bindings="
@@ -441,6 +467,8 @@ async def assemble(settings: Settings, journal: ReplyJournal | None = None) -> A
         gate=participation,
         cfg=behavior.ambient,
         on_join=pipeline.handle_ambient,
+        # 没开口的判定也要落记录：否则「为什么没接话」只能翻日志
+        on_decision=pipeline.note_ambient_skip,
         judge=judge,
         control=control,
     )
@@ -624,14 +652,14 @@ async def _rebuild_models(context: AppContext, *, force_default: bool) -> None:
         context.llm = context.agent.llm
 
     pool = context.agents
-    bindings = {item.group: tuple(item.profiles) for item in settings.profiles.bindings if item.group}
-    wanted = {
-        profile
-        for chain in bindings.values()
-        for profile in chain
-        if profile != settings.profiles.default
+    bindings = {
+        item.group: tuple(settings.profiles.chat_chain_for_group(item.group))
+        for item in settings.profiles.bindings
+        if item.group
     }
-    names = {"": settings.profile_name(settings.profiles.default)}
+    role_profiles = {role: settings.profile_for_role(role) for role in LLM_ROLES}
+    wanted = set(settings.profiles.presets_in_use())
+    names = {"": settings.profile_name("")}
 
     # 解绑或删掉的套不再占连接：从路由表里摘掉，客户端随进程退出释放
     for profile_id in list(pool.agents):
@@ -663,6 +691,8 @@ async def _rebuild_models(context: AppContext, *, force_default: bool) -> None:
     pool.default = context.agent
     pool.bindings = bindings
     pool.names = names
+    pool.active = settings.profile_for_role(ROLE_CHAT)
+    pool.roles = {role: profile for role, profile in role_profiles.items() if profile}
     await _drain_retired(context)
 
 
@@ -768,13 +798,14 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
     这期间用户就能把浏览器打开；``assemble`` 失败时也仍然能改配置。
     """
     setup_logging(settings.behavior.logging.level, log_file=settings.behavior.logging.file or None)
-    default_llm = settings.default_llm()
+    chat_llm = settings.llm_for_role(ROLE_CHAT)
     get_logger(stage="config").info(
         f"config loaded servers={[s.name for s in settings.enabled_servers()]} "
-        f"model={default_llm.model} profile={settings.profile_name(settings.profiles.default)} "
+        f"model={chat_llm.model} profile={settings.profile_name(settings.profile_for_role(ROLE_CHAT))} "
+        f"preset={settings.active_preset_name()} "
         f"prefix={settings.behavior.bot.prefix!r} "
-        f"thinking={default_llm.thinking or 'default'} "
-        f"effort={default_llm.reasoning_effort or 'default'}"
+        f"thinking={chat_llm.thinking or 'default'} "
+        f"effort={chat_llm.reasoning_effort or 'default'}"
     )
     journal = _build_journal(settings)
     console = start_console(settings, config_path, journal=journal)

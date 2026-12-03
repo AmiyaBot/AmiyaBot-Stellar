@@ -23,11 +23,11 @@ import re
 import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from datetime import time as dt_time
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from stellar.config import AmbientConfig
 from stellar.conversation.trigger import looks_like_summon
@@ -274,6 +274,9 @@ class ParticipationDecision:
     reply_chain: int = 0
     # 本地分已放行，但落在灰区、值得让判官再看一眼（只有判官开启时才可能为 True）
     needs_judge: bool = False
+    # 判定过程的完整证据：分项得分、阈值、配额/冷却/参与率快照、判官输出。
+    # 只给回复记录用——线上「为什么没接」靠它回答，而不是再翻一遍日志。
+    detail: dict[str, Any] = field(default_factory=dict)
 
     @property
     def should_speak(self) -> bool:
@@ -301,13 +304,37 @@ def _silent(
     )
 
 
-def format_transcript(entries: Sequence[AmbientEntry], *, max_chars: int = 1500) -> str:
-    """把旁听窗口拼成「昵称：内容」的多行文本（超出预算时从最旧的开始丢）。"""
+def _age_label(age_s: float) -> str:
+    """行首的相对时间；不到一分钟返回空串。
+
+    短间隔标时间是噪声，超过一分钟才说明「这已经翻篇了」——模型看不出
+    三十行流水账里哪几行是十分钟前的，就只能挑最显眼的那件事接。
+    """
+    minutes = int(max(0.0, age_s) // 60)
+    if minutes < 1:
+        return ""
+    if minutes < 60:
+        return f"{minutes}分钟前"
+    return f"{minutes // 60}小时前"
+
+
+def format_transcript(
+    entries: Sequence[AmbientEntry], *, max_chars: int = 1500, now: float | None = None
+) -> str:
+    """把旁听窗口拼成「昵称：内容」的多行文本（超出预算时从最旧的开始丢）。
+
+    ``now`` 非空时给老于一分钟的行加「（N分钟前）」前缀，只给需要看时距的调用方用：
+    接话提示词要它，群聊背景块与判官不需要——那两处加前缀只是白花字数。
+    """
     budget = max(200, int(max_chars))
     kept: list[str] = []
     total = 0
     for entry in reversed(list(entries)):
         line = entry.render()
+        if now is not None:
+            label = _age_label(now - entry.ts)
+            if label:
+                line = f"（{label}）{line}"
         if total + len(line) + 1 > budget:
             break
         kept.append(line)
@@ -720,57 +747,107 @@ class ParticipationGate:
 
         # 同一张图只评论一次：图的分数恒定（_IMAGE_BONUS），不拦就会每个话轮都调一次模型。
         # 被点名（addressed）已在上面 return，所以「阿米娅这图是什么」照常能答。
+        #
+        # 分数先算：被配额/参与率/冷却挡下的话轮也要带着分数进记录，否则调参时分不清
+        # 挡掉的是高分问题还是低分闲聊。计算是纯正则；顺序仍是被点名优先、频率闸其次。
+        breakdown: dict[str, float] = {}
+        score, score_reason = self.score_join(focus, messages[:start], details=breakdown)
+        effective = score * state.willingness
+        # 阈值分两档：提到名字（但不像在叫它）时门槛放低一点，
+        # 纯旁观时门槛最高——插话是加进去的，不是被要求的。
+        mentioned = self._name_mentioned(focus)
+        threshold = self._cfg.addressed_confidence if mentioned else self._cfg.join_confidence
+        detail: dict[str, Any] = {
+            "window": len(messages),
+            "focus_index": [start, end],
+            "focus_merged": end - start + 1,
+            "focus_text": focus_text,
+            "focus_chars": len(focus.ctx.text or ""),
+            "focus_images": len(focus.ctx.image_urls),
+            "score": round(score, 3),
+            "score_reason": score_reason,
+            "breakdown": breakdown,
+            "willingness": round(state.willingness, 3),
+            "effective": round(effective, 3),
+            "threshold": float(threshold),
+            "threshold_kind": "addressed" if mentioned else "join",
+            "reply_chain": chain,
+            "last_spoke_ago_s": (
+                None if state.last_spoke_at is None else round(current - state.last_spoke_at, 1)
+            ),
+            "cooldown_s": float(self._cfg.cooldown_s),
+            "spoke_hour": len(state.speak_log),
+            "spoke_day": len(state.day_log),
+            "quota_hour": int(self._cfg.quota_per_hour),
+            "quota_day": int(self._cfg.quota_per_day),
+            "quiet_hours": self._in_quiet_hours(),
+            "share_blocked": self._share_blocked(state, current),
+            "multi_party": self._multi_party_blocked(messages),
+            "judge_worthy": self._judge_worthy(effective),
+        }
+
+        def with_detail(decision: ParticipationDecision) -> ParticipationDecision:
+            """把这份判定明细挂上去：沉默的回合靠它说明「为什么憋住」。"""
+            return replace(decision, detail=dict(detail))
+
         if focus.ctx.has_image and any(
             url and url in state.spoken_images for url in focus.ctx.image_urls
         ):
-            return _silent(
-                reason="image_seen",
-                willingness=state.willingness,
-                focus_text=focus_text,
-                reply_chain=chain,
+            return with_detail(
+                _silent(
+                    score,
+                    reason="image_seen",
+                    willingness=state.willingness,
+                    focus_text=focus_text,
+                    reply_chain=chain,
+                )
             )
-
-        # 分数先算：被配额/参与率/冷却挡下的话轮也要带着分数进日志，否则调参时分不清
-        # 挡掉的是高分问题还是低分闲聊。计算是纯正则；顺序仍是被点名优先、频率闸其次。
-        score, score_reason = self.score_join(focus, messages[:start])
 
         # 配额与参与率是所有主动开口的公共闸，必须排在「回我」之前：该分支会直接 return，
         # 排在它后面等于对最频繁的通路失效。被点名（addressed）已在上面豁免。
         if not self._quota_ok(state, current):
-            return _silent(
-                score,
-                reason="quota",
-                willingness=state.willingness,
-                focus_text=focus_text,
-                reply_chain=chain,
+            return with_detail(
+                _silent(
+                    score,
+                    reason="quota",
+                    willingness=state.willingness,
+                    focus_text=focus_text,
+                    reply_chain=chain,
+                )
             )
         # 日配额是小时配额的兜底：一小时 4 条本身没错，但摊到一整天仍然太多。
         if not self._day_quota_ok(state, current):
-            return _silent(
-                score,
-                reason="quota_day",
-                willingness=state.willingness,
-                focus_text=focus_text,
-                reply_chain=chain,
+            return with_detail(
+                _silent(
+                    score,
+                    reason="quota_day",
+                    willingness=state.willingness,
+                    focus_text=focus_text,
+                    reply_chain=chain,
+                )
             )
         # 免打扰时段只拦主动开口：半夜有人 @ 问正事，装死比出声更糟。
         if self._in_quiet_hours():
-            return _silent(
-                score,
-                reason="quiet_hours",
-                willingness=state.willingness,
-                focus_text=focus_text,
-                reply_chain=chain,
+            return with_detail(
+                _silent(
+                    score,
+                    reason="quiet_hours",
+                    willingness=state.willingness,
+                    focus_text=focus_text,
+                    reply_chain=chain,
+                )
             )
         if self._share_blocked(state, current):
             # 参与率超了：群里已经热闹到「它再说一句就成了主角」。
             # 只有这道闸会随着群活跃度自动变严，其余都是固定值。
-            return _silent(
-                score,
-                reason="share",
-                willingness=state.willingness,
-                focus_text=focus_text,
-                reply_chain=chain,
+            return with_detail(
+                _silent(
+                    score,
+                    reason="share",
+                    willingness=state.willingness,
+                    focus_text=focus_text,
+                    reply_chain=chain,
+                )
             )
 
         if self._is_reply_to_me(messages, start):
@@ -785,86 +862,97 @@ class ParticipationGate:
                 and current - state.last_spoke_at < float(self._cfg.reply_min_gap_s)
             )
             if not chain_full and not gap_blocked:
-                return ParticipationDecision(
-                    action="answer",
-                    confidence=1.0,
-                    score=1.0,
-                    reason="reply_to_me",
-                    willingness=state.willingness,
-                    focus_text=focus_text,
-                    reply_chain=chain + 1,
+                detail["forced"] = "reply_to_me"
+                return with_detail(
+                    ParticipationDecision(
+                        action="answer",
+                        confidence=1.0,
+                        score=1.0,
+                        reason="reply_to_me",
+                        willingness=state.willingness,
+                        focus_text=focus_text,
+                        reply_chain=chain + 1,
+                    )
                 )
             if gap_blocked and not chain_full:
-                return _silent(
-                    score,
-                    reason="reply_gap",
-                    willingness=state.willingness,
-                    focus_text=focus_text,
-                    reply_chain=chain,
+                return with_detail(
+                    _silent(
+                        score,
+                        reason="reply_gap",
+                        willingness=state.willingness,
+                        focus_text=focus_text,
+                        reply_chain=chain,
+                    )
                 )
             # 链满：不直接答，落到下面的普通闸门——真想接就还得过阈值与冷却
 
         # 几个人正在快速互相接话时插进去，打断感最强。排在「回我」之后：
         # 明确在回机器人的那句不算打断。默认关闭，见 suppress_multi_party。
         if self._multi_party_blocked(messages):
-            return _silent(
-                score,
-                reason="multi_party",
-                willingness=state.willingness,
-                focus_text=focus_text,
-                reply_chain=chain,
+            return with_detail(
+                _silent(
+                    score,
+                    reason="multi_party",
+                    willingness=state.willingness,
+                    focus_text=focus_text,
+                    reply_chain=chain,
+                )
             )
 
-        effective = score * state.willingness
-        # 阈值分两档：提到名字（但不像在叫它）时门槛放低一点，
-        # 纯旁观时门槛最高——插话是加进去的，不是被要求的。
-        threshold = (
-            self._cfg.addressed_confidence if self._name_mentioned(focus) else self._cfg.join_confidence
-        )
         if effective < threshold:
-            return _silent(
-                score,
-                reason=f"low_confidence:{score_reason}",
-                willingness=state.willingness,
-                focus_text=focus_text,
-                reply_chain=chain,
+            return with_detail(
+                _silent(
+                    score,
+                    reason=f"low_confidence:{score_reason}",
+                    willingness=state.willingness,
+                    focus_text=focus_text,
+                    reply_chain=chain,
+                )
             )
 
         if state.last_spoke_at is not None and current - state.last_spoke_at < self._cfg.cooldown_s:
-            return _silent(
-                score,
-                reason="cooldown",
-                willingness=state.willingness,
-                focus_text=focus_text,
-                reply_chain=chain,
+            return with_detail(
+                _silent(
+                    score,
+                    reason="cooldown",
+                    willingness=state.willingness,
+                    focus_text=focus_text,
+                    reply_chain=chain,
+                )
             )
 
         # 概率门：只给「刚过线」的候选留一点随机，不按分数等比拒绝。
         # 真正的节流交给冷却与配额，那两条可控。
         if self._rng() > min(1.0, _DICE_FLOOR + effective):
-            return _silent(
-                score,
-                reason="dice",
+            return with_detail(
+                _silent(
+                    score,
+                    reason="dice",
+                    willingness=state.willingness,
+                    focus_text=focus_text,
+                    reply_chain=chain,
+                )
+            )
+
+        return with_detail(
+            ParticipationDecision(
+                action="join",
+                confidence=effective,
+                score=score,
+                reason=score_reason,
                 willingness=state.willingness,
                 focus_text=focus_text,
                 reply_chain=chain,
+                needs_judge=self._judge_worthy(effective),
             )
-
-        return ParticipationDecision(
-            action="join",
-            confidence=effective,
-            score=score,
-            reason=score_reason,
-            willingness=state.willingness,
-            focus_text=focus_text,
-            reply_chain=chain,
-            needs_judge=self._judge_worthy(effective),
         )
 
     def score_join(
         self,
         entry: AmbientEntry,
         context: Sequence[AmbientEntry] = (),
+        *,
+        details: dict[str, float] | None = None,
     ) -> tuple[float, str]:
         """给「主动接话」打分（0–0.95）并给出理由标签。
 
@@ -872,46 +960,63 @@ class ParticipationGate:
         「指代式追问」完全瞎——「还差多少个」「那精二呢」既没有实体也没有完整语义，
         只有结合上文才知道在问什么。前文在聊游戏内容时，这类句子才该被接。
 
+        ``details`` 非空时把每一项的贡献写进去：调阈值时要能看出「是话题相关加分
+        还是问句加分把它推过线的」，只给一个总分等于让人猜。
+
         纯规则、可解释：出了误插能指着某一条规则改，而不是对着黑盒调阈值。
         """
         text = (entry.ctx.text or "").strip()
         if not text and not entry.ctx.has_image:
+            if details is not None:
+                details.clear()
+                details["empty"] = 0.0
             return 0.0, "empty"
+
+        if details is not None:
+            details.clear()
+
+        def add(name: str, value: float) -> None:
+            nonlocal score
+            score += value
+            if details is not None:
+                details[name] = round(value, 3)
 
         lowered = text.lower()
         has_question = any(mark in text for mark in _QUESTION_MARKS)
         has_domain = any(word in lowered for word in _DOMAIN_WORDS)
 
         score = _BASE_BONUS
+        if details is not None:
+            details["base"] = round(score, 3)
         if has_question:
-            score += _QUESTION_BONUS
+            add("question", _QUESTION_BONUS)
         if has_domain:
-            score += _DOMAIN_BONUS
+            add("domain", _DOMAIN_BONUS)
         if _ENTITY_RE.search(text):
-            score += _ENTITY_BONUS
+            add("entity", _ENTITY_BONUS)
         if entry.ctx.has_image:
             # 只有图没有字也算「有内容」：图本身就是可评论的对象，
             # 所以下面「太短」的惩罚不再适用（否则一张图永远接不上）。
-            score += _IMAGE_BONUS
+            add("image", _IMAGE_BONUS)
         elif len(text) >= 8:
-            score += _LONG_BONUS
+            add("long", _LONG_BONUS)
         elif len(text) <= 3:
-            score += _SHORT_PENALTY
+            add("short", _SHORT_PENALTY)
         if entry.ctx.at_target:
             # @ 了别人不能一刀切。群里「@A 阿米娅刚才说的对吗」很常见——表面在找 A，
             # 实际在问机器人。按「这句是不是在说机器人」分三档：
             #   点了名 → 轻压（几乎照常接）；机器人刚开过口 → 减半；确实无关 → 全额压。
             if self._name_mentioned(entry):
-                score += _AT_OTHER_PENALTY * _AT_OTHER_NAME_RATIO
+                add("at_other_name", _AT_OTHER_PENALTY * _AT_OTHER_NAME_RATIO)
             elif self._self_spoke_within(entry, context):
-                score += _AT_OTHER_PENALTY * _AT_OTHER_SELF_RATIO
+                add("at_other_self", _AT_OTHER_PENALTY * _AT_OTHER_SELF_RATIO)
             else:
-                score += _AT_OTHER_PENALTY
+                add("at_other", _AT_OTHER_PENALTY)
         if text in {"?", "？", "??", "？？"}:
-            score += _BARE_QUESTION_PENALTY
+            add("bare_question", _BARE_QUESTION_PENALTY)
 
         bonus, context_reason = self._context_bonus(entry, context)
-        score += bonus
+        add(f"context:{context_reason}" if context_reason else "context", bonus)
 
         if has_domain and has_question:
             reason = "factual_question"
@@ -925,7 +1030,10 @@ class ParticipationGate:
             reason = "chime_in"
         if context_reason:
             reason = f"{reason}+{context_reason}"
-        return min(_MAX_JOIN_SCORE, max(0.0, score)), reason
+        total = min(_MAX_JOIN_SCORE, max(0.0, score))
+        if details is not None:
+            details["total"] = round(total, 3)
+        return total, reason
 
     def _merge(self, entries: Sequence[AmbientEntry]) -> AmbientEntry:
         """把一个人的一段连续发言合成一条虚拟消息。
@@ -1275,6 +1383,10 @@ JoinHandler = Callable[
     Awaitable["str | None"],
 ]
 
+# 判定出口：不发言、被闸门拦下、被判官否决、observe_only 都走它。
+# 与 ``JoinHandler`` 的区别是同步、不等待结果——它只负责把判定包交出去（记记录）。
+DecisionHandler = Callable[[RequestContext, ParticipationDecision, Sequence[AmbientEntry]], None]
+
 
 class AmbientWatcher:
     """旁听调度器：收消息 → 入缓冲 → debounce → 判定 → （可选）交给 Agent。
@@ -1292,6 +1404,7 @@ class AmbientWatcher:
         on_join: JoinHandler | None = None,
         judge: Judge | None = None,
         control: GroupControl | None = None,
+        on_decision: DecisionHandler | None = None,
     ) -> None:
         self._buffer = buffer
         self._gate = gate
@@ -1299,6 +1412,7 @@ class AmbientWatcher:
         self._on_join = on_join
         self._judge = judge
         self._control = control
+        self._on_decision = on_decision
         self._tasks: dict[str, asyncio.Task[None]] = {}
         # 每个群最多一次接话在生成。新消息会取消 debounce，但**不能**取消已经
         # 开始的那次生成：它的话可能已经发出去了，中断后缓冲里就没有「我说过」，
@@ -1397,6 +1511,7 @@ class AmbientWatcher:
     async def _evaluate(self, group_id: str) -> None:
         """跑一次判定；命中后按 ``observe_only`` 决定只记录还是真的发言。"""
         log = get_logger(f"ambient:{group_id}", stage="ambient")
+        started = time.monotonic()
         # 被要求闭嘴期间一次都不评估：连打分都不做。日志里留一行 muted，
         # 排查「为什么一句话都没接」时能直接排除这一层。
         if self._control is not None and self._control.silenced(group_id):
@@ -1429,46 +1544,93 @@ class AmbientWatcher:
                 f"chain={decision.reply_chain} window={len(messages)} "
                 f"focus={decision.focus_text[:30]!r} tail={tail[:30]!r}"
             )
+            self._publish(messages[-1].ctx, decision, messages, started)
             return
 
         if self._cfg.observe_only or self._on_join is None:
             self.would_join_count += 1
+            decision.detail["observe_only"] = True
             log.info(
                 f"would_join action={decision.action} reason={decision.reason} "
                 f"confidence={decision.confidence:.2f} score={decision.score:.2f} "
                 f"chain={decision.reply_chain} window={len(messages)} observe_only=true"
             )
+            self._publish(messages[-1].ctx, decision, messages, started)
             return
 
         # 灰区判官：本地分刚过线、拿不准「这句是不是在跟别人说话」时，再花一次小模型调用。
         # **只有明确的否才改判**：超时、异常、返回格式不认识一律按放行——
         # 判官是锦上添花，它挂了不能让机器人变成哑巴。
         if decision.needs_judge and self._judge is not None:
+            judge_started = time.monotonic()
+            events: list[dict[str, Any]] = []
+
+            def collect(
+                stage: str,
+                name: str,
+                *,
+                summary: str = "",
+                level: str = "info",
+                data: dict[str, Any] | None = None,
+            ) -> None:
+                """判官的事件先收在这里，判定包一起交给回复记录。"""
+                events.append(
+                    {"stage": stage, "name": name, "summary": summary, "level": level, "data": data}
+                )
+
             try:
                 verdict = await asyncio.wait_for(
-                    self._judge.confirm(group_id, messages, decision),
+                    self._judge.confirm(group_id, messages, decision, trace=collect),
                     timeout=max(0.5, float(self._cfg.judge_timeout_s) + 0.5),
                 )
             except Exception as exc:  # 判官失败必须降级放行
                 log.warning(f"judge failed err={type(exc).__name__}: {exc}, fallback=pass")
                 verdict = None
+            decision.detail["judge"] = {
+                "verdict": verdict,
+                "label": "接" if verdict is True else "不接" if verdict is False else "无法判断（放行）",
+                "ms": int((time.monotonic() - judge_started) * 1000),
+                "fallback": "pass" if verdict is None else "",
+            }
+            decision.detail["judge_events"] = events
             if verdict is False:
                 log.info(
                     f"judge rejected action={decision.action} reason={decision.reason} "
                     f"score={decision.score:.2f} effective={decision.confidence:.2f} "
                     f"focus={decision.focus_text[:30]!r}"
                 )
+                self._publish(messages[-1].ctx, decision, messages, started)
                 return
 
         log.info(
             f"join attempt action={decision.action} reason={decision.reason} "
             f"confidence={decision.confidence:.2f} chain={decision.reply_chain} window={len(messages)}"
         )
+        # 判定耗时随判定包一起走：开口的那一回合由 Pipeline.handle_ambient 落记录
+        decision.detail["evaluate_ms"] = int((time.monotonic() - started) * 1000)
         # 接话放到独立任务里跑：debounce 会被下一条消息取消，而已经开始的生成
         # 不能跟着丢——结果（含「自己说过的话」入缓冲）必须收尾。
         self._joins[group_id] = asyncio.create_task(
             self._deliver(group_id, messages[-1].ctx, decision, messages)
         )
+
+    def _publish(
+        self,
+        ctx: RequestContext,
+        decision: ParticipationDecision,
+        messages: Sequence[AmbientEntry],
+        started: float,
+    ) -> None:
+        """把「没开口」的判定包交给装配层（回复记录）；回调异常不能影响旁听链路。"""
+        if self._on_decision is None:
+            return
+        decision.detail["evaluate_ms"] = int((time.monotonic() - started) * 1000)
+        try:
+            self._on_decision(ctx, decision, messages)
+        except Exception as exc:  # 记录是旁路
+            get_logger(stage="ambient").debug(
+                f"decision callback skipped err={type(exc).__name__}: {exc}"
+            )
 
     async def _deliver(
         self,

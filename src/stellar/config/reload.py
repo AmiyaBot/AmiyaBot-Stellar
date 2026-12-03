@@ -124,7 +124,7 @@ def _rebuild_target(path: str) -> str:
 
 
 def _assign(settings: Settings, path: str, value: Any) -> None:
-    """把值写到 ``settings`` 上（``ambient.cooldown_s`` / ``profiles.default``）。
+    """把值写到 ``settings`` 上（``ambient.cooldown_s`` / ``profiles.active``）。
 
     行为段都挂在 ``behavior`` 下，而路径按人读的顺序写（``ambient.cooldown_s``
     而不是 ``behavior.ambient.cooldown_s``），所以定位时补这一层。

@@ -25,6 +25,7 @@ from stellar.config.models import (
     Secrets,
     ServerConfig,
     Settings,
+    fold_profiles,
     provider_profile,
 )
 from stellar.core.errors import ConfigError
@@ -180,10 +181,10 @@ def _load_profiles(raw: dict[str, Any], invalid: list[str]) -> ProfilesSection:
     if block is None:
         return ProfilesSection()
     if not isinstance(block, dict):
-        invalid.append("profiles：必须是映射（default / items / bindings）")
+        invalid.append("profiles：必须是映射（items / role_presets / active / bindings）")
         return ProfilesSection()
     try:
-        return ProfilesSection.model_validate(block)
+        return ProfilesSection.model_validate(fold_profiles(block))
     except ValidationError as exc:
         for error in exc.errors():
             location = ".".join(str(part) for part in (error.get("loc") or ()))
@@ -198,21 +199,21 @@ def check_profiles(profiles: ProfilesSection, base: LLMConfig) -> list[str]:
     方便控制台把它挂回对应模型配置。
     """
     invalid: list[str] = []
-    seen: dict[str, int] = {}
+    models: dict[str, int] = {}
 
     for index, item in enumerate(profiles.items):
         label = f"profiles.items[{index}]"
         if not item.id:
-            invalid.append(f"{label}.id：必填（绑定关系与默认选择都靠它）")
-        elif item.id in seen:
-            invalid.append(f"{label}.id：与第 {seen[item.id]} 项重复（绑定会指向不确定的一套）")
+            invalid.append(f"{label}.id：必填（角色组合与群绑定都靠它）")
+        elif item.id in models:
+            invalid.append(f"{label}.id：与第 {models[item.id]} 项重复（组合会指向不确定的一套）")
         else:
-            seen[item.id] = index
+            models[item.id] = index
 
         if not (item.llm.model or "").strip():
             invalid.append(f"{label}.llm.model：必填（必须支持 function calling）")
         if not ((item.llm.api_key or "").strip() or (base.api_key or "").strip()):
-            invalid.append(f"{label}.llm.api_key：必填（或先填顶层 llm.api_key，让模型配置复用它）")
+            invalid.append(f"{label}.llm.api_key：必填（或先填顶层 llm.api_key，让模型预设复用它）")
 
         profile = provider_profile(item.llm.provider)
         if item.llm.reasoning_effort and item.llm.reasoning_effort not in profile.effort_values:
@@ -226,8 +227,24 @@ def check_profiles(profiles: ProfilesSection, base: LLMConfig) -> list[str]:
         if item.llm.proxy and not _URL_PATTERN.match(item.llm.proxy):
             invalid.append(f"{label}.llm.proxy：必须带协议头（http://host:port），留空表示直连")
 
-    if profiles.default and profiles.default not in seen:
-        invalid.append(f"profiles.default：没有 id 为 {profiles.default!r} 的模型配置（留空表示用顶层 llm）")
+    combos: dict[str, int] = {}
+    for index, preset in enumerate(profiles.role_presets):
+        label = f"profiles.role_presets[{index}]"
+        if not preset.id:
+            invalid.append(f"{label}.id：必填（群绑定与生效组合都靠它）")
+        elif preset.id in combos:
+            invalid.append(f"{label}.id：与第 {combos[preset.id]} 项重复（群绑定会指向不确定的一套）")
+        else:
+            combos[preset.id] = index
+
+        for role, profile_id in preset.roles.bound():
+            if profile_id not in models:
+                invalid.append(
+                    f"{label}.roles.{role}：没有 id 为 {profile_id!r} 的模型预设（留空表示沿用生效组合）"
+                )
+
+    if profiles.active and profiles.active not in combos:
+        invalid.append(f"profiles.active：没有 id 为 {profiles.active!r} 的角色预设（留空表示用顶层 llm）")
 
     bound: dict[str, int] = {}
     for index, binding in enumerate(profiles.bindings):
@@ -237,21 +254,15 @@ def check_profiles(profiles: ProfilesSection, base: LLMConfig) -> list[str]:
         elif binding.group in bound:
             invalid.append(
                 f"{label}.group：与第 {bound[binding.group]} 项重复"
-                f"（同一个群只写一条，兜底顺序填进它的 profiles）"
+                f"（同一个群只写一条）"
             )
         else:
             bound[binding.group] = index
 
-        chain = list(binding.profiles)
-        if not chain:
-            invalid.append(f"{label}.profiles：至少填一套模型配置（想用默认模型就别写这条绑定）")
-        seen_in_chain: set[str] = set()
-        for position, profile_id in enumerate(chain):
-            if profile_id in seen_in_chain:
-                invalid.append(f"{label}.profiles[{position}]：{profile_id!r} 在兜底链里重复（同一套不会更可靠）")
-            seen_in_chain.add(profile_id)
-            if profile_id not in seen:
-                invalid.append(f"{label}.profiles[{position}]：没有 id 为 {profile_id!r} 的模型配置")
+        if not binding.preset:
+            invalid.append(f"{label}.preset：必填（想用默认组合就别写这条绑定）")
+        elif binding.preset not in combos:
+            invalid.append(f"{label}.preset：没有 id 为 {binding.preset!r} 的角色预设")
 
     return invalid
 

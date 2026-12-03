@@ -18,9 +18,10 @@ import pytest
 from pydantic import ValidationError
 
 from stellar.agent.agent import AgentResult
-from stellar.agent.prompt import build_group_context, build_system_prompt
+from stellar.agent.prompt import build_group_context, build_join_prompt, build_system_prompt
 from stellar.config import AmbientConfig, BehaviorConfig, BotConfig, MemoryConfig, ReplyConfig
 from stellar.conversation.ambient import (
+    _QUESTION_BONUS,
     AmbientBuffer,
     AmbientEntry,
     AmbientWatcher,
@@ -217,6 +218,27 @@ def test_format_transcript_marks_own_lines() -> None:
     transcript = format_transcript([AmbientEntry(ts=1.0, ctx=ctx, is_self=True)])
 
     assert transcript == "阿米娅（你）：几千轮，我这边聊到几十轮就记不清前面了"
+
+
+def test_format_transcript_marks_age_only_when_asked() -> None:
+    """给了 ``now`` 才标「（N分钟前）」，且只标超过一分钟的行。
+
+    不标的默认路径要给群聊背景块与判官用：那里加前缀只是白花窗口预算。
+    """
+    entries = [entry("老早那句", ts=1000.0), entry("刚说的这句", ts=1590.0)]
+
+    plain = format_transcript(entries)
+    assert "分钟前" not in plain and "小时前" not in plain
+
+    aged = format_transcript(entries, now=1600.0)
+    assert "（10分钟前）" in aged
+    assert "刚说的这句" in aged.splitlines()[-1]
+    assert "分钟前" not in aged.splitlines()[-1]
+
+
+def test_format_transcript_age_rolls_over_to_hours() -> None:
+    transcript = format_transcript([entry("很早的话", ts=1000.0)], now=1000.0 + 7200)
+    assert "（2小时前）" in transcript
 
 
 async def test_join_skips_repeating_itself() -> None:
@@ -874,6 +896,46 @@ async def test_handle_ambient_treats_punctuation_only_as_silent() -> None:
 # ---------------------------------------------------------------------------
 
 
+async def test_join_prompt_anchor_comes_from_the_evaluated_segment() -> None:
+    """判定层评的是哪一段，提示词里的锚点就得是哪一段（两处共用 ``focus_index``）。
+
+    提示词是模型唯一能看到的输入；锚点没传下去，判定再准也只能靠模型自己在
+    三十行流水账里猜「这次该接哪句」。
+    """
+    agent = _StubAgent("接一句")
+    pipeline = build_pipeline(agent)
+    transcript = [
+        entry("银灰精二难刷", ts=1000.0),
+        entry("是新人酱", ts=1001.0),
+        entry("订阅的28是开完就在余额里还是", ts=1002.0),
+    ]
+    decision = ParticipationDecision(
+        action="join", confidence=0.8, reason="chime_in", detail={"focus_index": [2, 2]}
+    )
+
+    await pipeline.handle_ambient(make_ctx(text="订阅的28是开完就在余额里还是"), decision, transcript)
+
+    prompt = agent.calls[0]["user_text"]
+    assert "# 这次开口是为了这里" in prompt
+    assert "「乙：订阅的28是开完就在余额里还是」" in prompt
+
+
+async def test_join_prompt_anchor_falls_back_to_tail() -> None:
+    """没有 ``focus_index``（手工构造的判定、旧调用方）时退回尾条，不能留空锚点。"""
+    agent = _StubAgent("接一句")
+    pipeline = build_pipeline(agent)
+    transcript = [entry("银灰精二难刷", ts=1000.0), entry("那还挺快的", ts=1001.0, user="u3", nickname="丙")]
+
+    await pipeline.handle_ambient(
+        make_ctx(text="那还挺快的"),
+        ParticipationDecision(action="join", confidence=0.8, reason="chime_in"),
+        transcript,
+    )
+
+    assert "「丙：那还挺快的」" in agent.calls[0]["user_text"]
+
+
+
 def test_join_prompt_forbids_explaining_silence() -> None:
     """join 提示词只写「形式」，不写任何示范句。
 
@@ -992,6 +1054,41 @@ def test_join_prompt_requires_an_anchor() -> None:
     assert "抽象成类比或金句" in join_mode
     # 自问自答（机器人接自己上一句往下补）也要在黑名单里
     assert "自问自答" in join_mode
+
+
+def test_join_prompt_points_at_the_focus_line() -> None:
+    """提示词必须把判定层评的那一句单独指出来。
+
+    线上失败形态：锚点明明是最新的那一句，模型却接了三四条之前的旧话题——
+    三十行「昵称：内容」长得一样，它按「哪件事最显眼」挑。所以锚点要排在
+    整段记录之后、收尾那句之前，且写明「之前的都是旧话题」。
+    """
+    transcript = "甲：银灰精二难刷\n乙：是新人酱\n乙：订阅的28是开完就在余额里还是"
+    prompt = build_join_prompt(transcript, focus="乙：订阅的28是开完就在余额里还是")
+
+    assert "# 这次开口是为了这里" in prompt
+    assert prompt.index("订阅的28是开完就在余额里还是", prompt.index("# 这次开口")) > prompt.index(
+        transcript
+    ), "锚点必须排在整段记录之后"
+    assert prompt.index("不要回去接") > prompt.index(transcript)
+    assert prompt.index("接不上就回") > prompt.index("# 这次开口")
+
+
+def test_join_prompt_without_focus_stays_plain() -> None:
+    """没有锚点（比如旧调用方）时退回纯流水账，不能留下空标题或悬空的格式位。"""
+    prompt = build_join_prompt("甲：随便说说")
+
+    assert "# 这次开口是为了这里" not in prompt
+    assert "{" not in prompt
+
+
+def test_join_prompt_explains_trailing_fillers() -> None:
+    """锚点后面还跟着表情/图时要说明白，否则模型会回去找「没被点到的」话题。"""
+    prompt = build_join_prompt("甲：说完了\n乙：〔图片〕", focus="甲：说完了", trailing=True)
+    assert "后面那几条只是表情或图" in prompt
+
+    quiet = build_join_prompt("甲：说完了", focus="甲：说完了")
+    assert "后面那几条只是表情或图" not in quiet
 
 
 def test_join_prompt_adds_constraints() -> None:
@@ -1748,8 +1845,14 @@ class _StubJudge:
         self.error = error
         self.calls = 0
 
-    async def confirm(self, group_id: str, messages: Any, decision: Any) -> bool | None:
+    async def confirm(
+        self, group_id: str, messages: Any, decision: Any, *, trace: Any = None
+    ) -> bool | None:
         self.calls += 1
+        if trace is not None:
+            # 真实判官会写这两条：桩也要写，否则「判定包带判官事件」这条覆盖不到
+            trace("judge", "request", summary="桩判官请求", data={"prompt": "桩提示词"})
+            trace("judge", "response", summary="桩判官返回", data={"verdict": self.verdict})
         if self.error is not None:
             raise self.error
         if self.delay:
@@ -1757,7 +1860,9 @@ class _StubJudge:
         return self.verdict
 
 
-def build_judge_watcher(judge: Any, **overrides: Any) -> tuple[AmbientWatcher, list[Any]]:
+def build_judge_watcher(
+    judge: Any, *, on_decision: Any = None, **overrides: Any
+) -> tuple[AmbientWatcher, list[Any]]:
     cfg = AmbientConfig(
         **{
             "quiet_gap_s": 0.0,
@@ -1779,7 +1884,12 @@ def build_judge_watcher(judge: Any, **overrides: Any) -> tuple[AmbientWatcher, l
         joined.append(decision)
         return "接一句"
 
-    return AmbientWatcher(buffer, gate, cfg, on_join=on_join, judge=judge), joined
+    return (
+        AmbientWatcher(
+            buffer, gate, cfg, on_join=on_join, judge=judge, on_decision=on_decision
+        ),
+        joined,
+    )
 
 
 async def test_judge_reject_keeps_silent() -> None:
@@ -1790,6 +1900,62 @@ async def test_judge_reject_keeps_silent() -> None:
 
     assert judge.calls == 1
     assert joined == [], "判官明确说不接时不能发言"
+    await watcher.aclose()
+
+
+async def test_judge_reject_publishes_decision_package() -> None:
+    """被判官否决也要把判定包交出去：这条链路不记录，等于「为什么没接」查不到。"""
+    seen: list[Any] = []
+    watcher, joined = build_judge_watcher(
+        _StubJudge(False), on_decision=lambda ctx, decision, messages: seen.append(decision)
+    )
+    watcher.observe("g1", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"))
+    await watcher.drain()
+
+    assert joined == []
+    assert len(seen) == 1
+    decision = seen[0]
+    assert decision.action == "join", "本地分已过线，是被判官改判的"
+    assert decision.detail["judge"]["verdict"] is False
+    assert [item["name"] for item in decision.detail["judge_events"]] == ["request", "response"]
+    assert decision.detail["evaluate_ms"] >= 0
+    await watcher.aclose()
+
+
+async def test_watcher_publishes_silent_decision_with_detail() -> None:
+    """闸门拦下的回合也要交出判定包，并且带上打分明细与阈值。"""
+    seen: list[Any] = []
+    watcher, joined = build_judge_watcher(
+        None,
+        on_decision=lambda ctx, decision, messages: seen.append(decision),
+        join_confidence=3.0,
+    )
+    watcher.observe("g1", make_ctx(text="今天天气不错", origin="ambient"))
+    await watcher.drain()
+
+    assert joined == []
+    assert len(seen) == 1
+    decision = seen[0]
+    assert decision.action == "silent"
+    assert "low_confidence" in decision.reason
+    assert decision.detail["threshold"] == pytest.approx(3.0)
+    assert decision.detail["breakdown"]["total"] == pytest.approx(decision.score)
+    await watcher.aclose()
+
+
+async def test_observe_only_publishes_decision() -> None:
+    """observe_only 只判定不发言，但判定本身仍要可见。"""
+    seen: list[Any] = []
+    watcher, joined = build_judge_watcher(
+        _StubJudge(True),
+        on_decision=lambda ctx, decision, messages: seen.append(decision),
+        observe_only=True,
+    )
+    watcher.observe("g1", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"))
+    await watcher.drain()
+
+    assert joined == []
+    assert seen and seen[0].detail["observe_only"] is True
     await watcher.aclose()
 
 
@@ -1917,6 +2083,59 @@ async def test_llm_judge_returns_none_on_error() -> None:
     decision = ParticipationDecision(action="join", focus_text="随便")
 
     assert await judge.confirm("g1", [entry("随便")], decision) is None
+
+
+async def test_llm_judge_records_prompt_and_verdict() -> None:
+    """判官是接话链上唯一一次额外模型调用：提示词与返回必须能回看。"""
+    events: list[dict[str, Any]] = []
+
+    def trace(stage: str, name: str, **kwargs: Any) -> None:
+        events.append({"stage": stage, "name": name, **kwargs})
+
+    judge = LLMJudge(_StubLLM("不接"), AmbientConfig(judge_timeout_s=2.0), names=["阿米娅"])
+    decision = ParticipationDecision(action="join", focus_text="他们在聊别的", score=0.5, confidence=0.5)
+
+    verdict = await judge.confirm("g1", [entry("他们在聊别的")], decision, trace=trace)
+
+    assert verdict is False
+    assert [item["name"] for item in events] == ["request", "response"]
+    assert "他们在聊别的" in events[0]["data"]["prompt"]
+    assert events[1]["data"]["verdict"] is False
+    assert events[1]["data"]["label"] == "不接"
+
+
+async def test_llm_judge_records_error_as_fallback() -> None:
+    """判官失败要留「按放行处理」的证据，否则它会像「什么都没发生」。"""
+    events: list[dict[str, Any]] = []
+
+    def trace(stage: str, name: str, **kwargs: Any) -> None:
+        events.append({"stage": stage, "name": name, **kwargs})
+
+    judge = LLMJudge(_StubLLM(error=RuntimeError("boom")), AmbientConfig(), names=["阿米娅"])
+    decision = ParticipationDecision(action="join", focus_text="随便")
+
+    assert await judge.confirm("g1", [entry("随便")], decision, trace=trace) is None
+
+    assert [item["name"] for item in events] == ["request", "error"]
+    assert events[1]["data"]["fallback"] == "pass"
+    assert events[1]["level"] == "warn"
+
+
+def test_decision_detail_carries_score_breakdown() -> None:
+    """调阈值时要能看出「哪一项把它推过线」，只给总分等于让人猜。"""
+    cfg = AmbientConfig(join_confidence=0.15, cooldown_s=0.0)
+    gate = ParticipationGate(cfg, clock=FakeClock(), rng=lambda: 0.0)
+
+    decision = gate.evaluate("g1", [entry("H12-4 掉什么材料啊")])
+
+    assert decision.action == "join"
+    detail = decision.detail
+    assert detail["breakdown"]["total"] == pytest.approx(decision.score)
+    assert detail["breakdown"]["question"] == pytest.approx(_QUESTION_BONUS)
+    assert detail["threshold"] == pytest.approx(0.15)
+    assert detail["threshold_kind"] == "join"
+    assert detail["effective"] == pytest.approx(decision.score * decision.willingness)
+    assert detail["window"] == 1
 
 
 def test_quiet_hours_rejects_bad_format() -> None:

@@ -141,6 +141,19 @@ async def test_tool_specs_are_passed_to_llm(make_agent: Callable[..., Agent]) ->
     assert llm.calls[0]["tool_names"] == ["search"]
 
 
+async def test_join_mode_gets_no_tool_specs(make_agent: Callable[..., Agent]) -> None:
+    """接话这轮不给函数声明：提示词已写明「这轮你没有工具」，带上只是白撑前缀。"""
+    llm = FakeLLMClient([text_response("-")])
+    agent = make_agent(llm, [_session()])
+
+    result = await agent.run(session_key="ambient:1", user_text="群聊记录", history=[], mode="join")
+
+    assert llm.calls[0]["tool_names"] == []
+    # 可用工具数照常记录：它反映的是「这轮能查到什么」，不是「发了几条声明」
+    assert result.tools == 1
+    assert result.kb_ok is True
+
+
 # ---------------------------------------------------------------------------
 # ② 零工具直答
 # ---------------------------------------------------------------------------

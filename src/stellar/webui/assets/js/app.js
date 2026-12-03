@@ -17,6 +17,7 @@
     dashboard: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.4"/><rect x="13.5" y="3.5" width="7" height="4.5" rx="1.4"/><rect x="13.5" y="11" width="7" height="9.5" rx="1.4"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.4"/>',
     config: '<path d="M4 7h9"/><path d="M17 7h3"/><circle cx="15" cy="7" r="2"/><path d="M4 17h3"/><path d="M11 17h9"/><circle cx="9" cy="17" r="2"/>',
     profiles: '<path d="M12 3.2 20.4 8 12 12.8 3.6 8z"/><path d="M3.6 12.6 12 17.4l8.4-4.8"/><path d="M3.6 16.8 12 21.6l8.4-4.8"/>',
+    groups: '<circle cx="9" cy="8" r="3"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/><circle cx="17" cy="9.5" r="2.2"/><path d="M16 14.4c2.2.2 3.9 1.7 4.5 4.1"/>',
     records: '<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/>',
     kb: '<path d="M5 4.5A1.5 1.5 0 0 1 6.5 3H19v18H6.5A1.5 1.5 0 0 1 5 19.5z"/><path d="M9 3v18"/>',
     stickers: '<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8.5" cy="9" r=".7"/><circle cx="15.5" cy="9" r=".7"/><path d="M8 14c2 3 6 3 8 0"/>',
@@ -40,17 +41,19 @@
     { key: "dashboard", label: "控制台", icon: "dashboard" },
     { key: "config", label: "系统配置", icon: "config" },
     { key: "profiles", label: "模型配置", icon: "profiles" },
+    { key: "groups", label: "群配置", icon: "groups" },
     { key: "records", label: "回复记录", icon: "records" },
     { key: "kb", label: "知识库", icon: "kb" },
     { key: "style", label: "群风格", icon: "style" },
     { key: "stickers", label: "表情包", icon: "stickers" },
   ];
 
-  const TITLES = { dashboard: "控制台", config: "系统配置", profiles: "模型配置", records: "回复记录", kb: "群知识库", style: "群风格", stickers: "表情包" };
+  const TITLES = { dashboard: "控制台", config: "系统配置", profiles: "模型配置", groups: "群配置", records: "回复记录", kb: "群知识库", style: "群风格", stickers: "表情包" };
   const KICKERS = {
     dashboard: "LIVE STATUS",
     config: "SYSTEM CONFIG",
     profiles: "MODEL PROFILES",
+    groups: "GROUP BINDINGS",
     records: "REPLY JOURNAL",
     kb: "GROUP KNOWLEDGE",
     style: "STYLE ADAPTATION",
@@ -227,9 +230,6 @@
               <n-tag v-if="status.config_ok" size="small" type="success" :bordered="false">运行中</n-tag>
               <n-tag v-else size="small" type="warning" :bordered="false">配置待修复</n-tag>
               <n-tag v-if="issues" size="small" type="error" :bordered="false">{{ issues }} 项问题</n-tag>
-              <n-tag v-if="status.model" size="small" :bordered="false" class="hide-sm">
-                <span class="mono">{{ status.model }}</span>
-              </n-tag>
               <n-tooltip>
                 <template #trigger>
                   <n-button quaternary size="small" @click="cycleTheme">{{ schemeIcon }}</n-button>

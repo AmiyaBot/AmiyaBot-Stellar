@@ -48,6 +48,7 @@ from stellar.conversation.reply import (
 )
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import ButtonTicketStore
+from stellar.core import wire
 from stellar.core.contracts import STICKER_ONLY_TEXT, ImageFetcher, ReplyChannel, RequestContext, TTSClient
 from stellar.core.errors import (
     AgentTimeout,
@@ -61,6 +62,10 @@ from stellar.core.journal import (
     ANSWER_LIMIT,
     ARGS_LIMIT,
     BLOCK_LIMIT,
+    LEVEL_DEBUG,
+    LEVEL_ERROR,
+    LEVEL_INFO,
+    LEVEL_WARN,
     MODE_ANSWER,
     MODE_COMMAND,
     MODE_JOIN,
@@ -74,6 +79,8 @@ from stellar.core.journal import (
     TEXT_LIMIT,
     ReplyJournal,
     clip,
+    event,
+    short_urls,
 )
 from stellar.core.logging import get_logger
 
@@ -116,6 +123,184 @@ def _preview(text: str, limit: int = _QUOTED_PREVIEW_CHARS) -> str:
         return "''"
     suffix = "…" if len(flat) > limit else ""
     return repr(flat[:limit] + suffix)
+
+
+def _join_focus(
+    decision: ParticipationDecision, transcript: Sequence[AmbientEntry]
+) -> tuple[str, bool]:
+    """判定层实际评的那一段，渲染成锚点写进接话提示词。
+
+    为什么不能只把整段记录摆给模型：窗口里三十行「昵称：内容」长得一样，模型按
+    「哪件事最显眼」挑，线上表现为接三四条之前的旧话题、对刚落的那句视而不见。
+    锚点取 ``focus_index``（判定与生成用同一段，才谈得上一致），索引失效就退回尾条。
+
+    返回值第二项表示锚点后面还剩几条：那些只是表情/图，得在提示词里说明白，
+    否则模型会以为「最后几条还没被点到」，又回去找别的话题。
+    """
+    items = list(transcript)
+    if not items:
+        return "", False
+    span = (decision.detail or {}).get("focus_index")
+    if isinstance(span, (list, tuple)) and len(span) == 2:
+        start, end = int(span[0]), int(span[1])
+        if 0 <= start <= end < len(items):
+            picked = items[start : end + 1]
+            # 「甲：〔图片〕 / 乙：〔图片〕」当锚点等于没指：图本身就在附件里，
+            # 说清楚「是这几张」比复述一行占位符有用
+            if all(not (item.ctx.text or "").strip() for item in picked):
+                who = "、".join(dict.fromkeys(item.name for item in picked))
+                return f"最后附的图（{who} 刚发的）", False
+            # 一段话常被拆成几条发：锚点压成一行，括号里分行会把「同一句」割开
+            line = format_transcript(picked, max_chars=400).replace("\n", " / ")
+            return line, end < len(items) - 1
+    return items[-1].render(), False
+
+
+def _inbound_payload(ctx: RequestContext) -> dict[str, Any]:
+    """入向的完整快照：平台给了什么、被判成什么，一处看全。
+
+    ``raw_payload`` 是平台原始事件体（``Message.message``）：上游字段改名或某段引用
+    解不出来时，只有它还留着「本来长什么样」。
+    """
+    payload = getattr(ctx.raw, "message", None)
+    return {
+        "origin": ctx.origin,
+        "channel": ctx.channel,
+        "channel_id": ctx.channel_id,
+        "guild_id": ctx.guild_id or "",
+        "message_id": ctx.message_id,
+        "session_key": ctx.session_key,
+        "user": {"id": ctx.user_id, "name": ctx.nickname, "admin": bool(ctx.is_admin)},
+        "text": clip(ctx.text or "", TEXT_LIMIT),
+        "chars": len(ctx.text or ""),
+        "voice": bool(ctx.has_voice),
+        "images": short_urls(list(ctx.image_urls)),
+        "image_count": len(ctx.image_urls),
+        "at_target": list(ctx.at_target),
+        "faces": [str(face) for face in (ctx.faces or [])],
+        "reference_message_id": ctx.reference_message_id or "",
+        "quoted": (
+            {
+                "kind": ctx.quoted_kind or "",
+                "sender": ctx.quoted_sender or "",
+                "text": clip(ctx.quoted_text or "", TEXT_LIMIT),
+                "chars": len(ctx.quoted_text or ""),
+                "images": short_urls(list(ctx.quoted_images)),
+            }
+            if ctx.has_quoted
+            else None
+        ),
+        "raw_payload": (
+            clip(json.dumps(payload, ensure_ascii=False, default=str), BLOCK_LIMIT)
+            if isinstance(payload, dict)
+            else ""
+        ),
+    }
+
+
+def _finish(rec: dict[str, Any] | None, *, mode: str, ms: int) -> None:
+    """链路终点：把最终状态写成一个事件，时间线上才看得出「走到哪一步结束」。"""
+    if rec is None:
+        return
+    status = str(rec.get("status") or STATUS_OK)
+    # 分支里可能已把模式改成 command / skip：以记录上的为准，参数只是兜底
+    actual_mode = str(rec.get("mode") or mode)
+    notes = list(rec.get("notes") or [])
+    level = LEVEL_ERROR if status == STATUS_ERROR else LEVEL_WARN if status == STATUS_DEGRADED else LEVEL_INFO
+    event(
+        rec,
+        "done",
+        "finish",
+        summary=f"结束 · {actual_mode} · {status} · {ms}ms" + (f" · {notes[-1]}" if notes else ""),
+        level=level,
+        data={
+            "mode": actual_mode,
+            "status": status,
+            "ms": ms,
+            "notes": notes,
+            "stages": list(rec.get("stages") or []),
+            "outbound_chars": len(str((rec.get("outbound") or {}).get("text") or "")),
+        },
+    )
+
+
+def _trace_sink(rec: dict[str, Any] | None):
+    """把记录包成 Agent 用的事件回调；``rec`` 为空时返回 ``None``（不打点）。"""
+    if rec is None:
+        return None
+
+    def sink(
+        stage: str,
+        name: str,
+        *,
+        summary: str = "",
+        level: str = LEVEL_INFO,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        event(rec, stage, name, summary=summary, level=level, data=data)
+
+    return sink
+
+
+# 低于这个分的判定不落记录：低分闲聊每个话轮都有，记下来只会淹掉高分回合。
+# 日志里仍有 ``silent reason=...`` 那一行，这里只筛「值得占一条时间线」的。
+_AMBIENT_SKIP_SCORE = 0.35
+
+
+def _worth_ambient_record(decision: ParticipationDecision, detail: dict[str, Any]) -> bool:
+    """这条「没开口」的判定值不值得落记录。"""
+    if detail.get("judge_events"):
+        return True  # 判官执行过：筛选链路必须可回看
+    if decision.action != "silent":
+        return True  # 本地分已过线，是被后置闸门（配额/冷却/参与率/概率）拦下的
+    return float(decision.score or 0) >= _AMBIENT_SKIP_SCORE
+
+
+def _send_listener(rec: dict[str, Any] | None, proactive: bool):
+    """把「第几条发出去了」记成事件；``rec`` 为空时返回 ``None``。"""
+    if rec is None:
+        return None
+
+    def on_sent(index: int, total: int, chunk: str, ok: bool, ms: int) -> None:
+        event(
+            rec,
+            "send",
+            "chunk",
+            summary=f"分片 {index + 1}/{total} {'已发' if ok else '发送失败'} · {ms}ms · {len(chunk)} 字",
+            level=LEVEL_INFO if ok else LEVEL_ERROR,
+            data={
+                "index": index + 1,
+                "total": total,
+                "chars": len(chunk),
+                "ms": ms,
+                "ok": ok,
+                # 第一条带锚点被动回复，之后才可能走主动消息
+                "at": index == 0,
+                "proactive": proactive and index > 0,
+                "text": clip(chunk, TEXT_LIMIT),
+            },
+        )
+
+    return on_sent
+
+
+def _note_step(rec: dict[str, Any] | None, name: str, before: str, after: str, **extra: Any) -> None:
+    """记一步后处理：debug 要看的是「哪一步把内容吃掉了」。"""
+    note = str(extra.get("note") or "")
+    event(
+        rec,
+        "post",
+        name,
+        summary=f"{name}：{len(before)} → {len(after)} 字" + (f" · {note}" if note else ""),
+        level=LEVEL_INFO if before != after else LEVEL_DEBUG,
+        data={
+            "before_chars": len(before),
+            "after_chars": len(after),
+            "removed": len(before) - len(after),
+            "after": clip(after, TEXT_LIMIT),
+            **extra,
+        },
+    )
 
 
 def _soft_trim(text: str, limit: int) -> str:
@@ -625,7 +810,9 @@ class Pipeline:
             await self._dispatch(ctx, key, rec)
         finally:
             if self.journal is not None:
-                self.journal.commit(rec, ms=int((time.monotonic() - started) * 1000))
+                ms = int((time.monotonic() - started) * 1000)
+                _finish(rec, mode=MODE_ANSWER, ms=ms)
+                self.journal.commit(rec, ms=ms)
 
     def _route(self, ctx: RequestContext) -> AgentRoute:
         """这条消息的首选模型：群绑定第一档，未绑定/私聊走默认。"""
@@ -673,6 +860,13 @@ class Pipeline:
         """一条消息的实际处理流程（``rec`` 为空表示这个部署没开记录）。"""
         log = get_logger(key, stage="recv")
         text = (ctx.text or "").strip()
+        event(
+            rec,
+            "recv",
+            "inbound",
+            summary=f"{ctx.channel} · {ctx.origin} · {len(text)} 字 · 用户 {ctx.nickname or ctx.user_id}",
+            data=_inbound_payload(ctx),
+        )
         # 用户发语音就必定回语音：他在用语音，多半不方便看屏，回一段文字等于没回。
         # TTS 没开时不做这个承诺——没能力就别假装。模型写 ``[[语音]]`` 是另一条触发路径。
         speak = bool(ctx.has_voice and self.tts is not None)
@@ -693,6 +887,17 @@ class Pipeline:
         if rec is not None:
             # 模型实际看到的用户侧文本（引用块拼在原文之前），与 ctx.text 分开记
             rec["inbound"]["prompt"] = clip(text, TEXT_LIMIT)
+            event(
+                rec,
+                "recv",
+                "merged",
+                summary=f"模型看到的用户文本 {len(text)} 字" + (f"（引用 {len(quoted)} 字已前置）" if quoted else ""),
+                data={
+                    "chars": len(text),
+                    "quoted_chars": len(quoted),
+                    "text": clip(text, TEXT_LIMIT),
+                },
+            )
 
         if not text and not ctx.has_image:
             log.info("empty text, skipped")
@@ -715,6 +920,13 @@ class Pipeline:
                 log.info(f"silence lifted group={group_id} by_mention={lifted}")
                 if rec is not None:
                     rec["notes"].append("静默期被点名，已自动解除")
+                    event(
+                        rec,
+                        "gate",
+                        "silence_lifted",
+                        summary="静默期内被点名，已自动解除",
+                        data={"group": group_id, "lifted": bool(lifted)},
+                    )
 
         self.memory.prune()
 
@@ -742,7 +954,7 @@ class Pipeline:
             return
 
         images_started = time.monotonic()
-        images = await self._prepare_images(ctx, log)
+        images = await self._prepare_images(ctx, log, rec)
         self._stage(rec, "图片", images_started)
         if rec is not None:
             # 实际喂进模型的张数：与平台侧 URL 数不同（抓取会失败、配置会关闭）
@@ -766,8 +978,28 @@ class Pipeline:
             # 拿着会话锁等槽位只影响同一个人的后续消息；反过来会让一个用户
             # 连发几条就占满全局槽位，把其他所有人挡在门外。
             async with self.gate.enter(key, self.queue_wait_s):
+                session_wait = int((time.monotonic() - gate_started) * 1000)
+                limiter_wait_started = time.monotonic()
                 async with self.limiter.enter():
+                    limiter_wait = int((time.monotonic() - limiter_wait_started) * 1000)
                     self._stage(rec, "排队", gate_started)
+                    event(
+                        rec,
+                        "queue",
+                        "enter",
+                        summary=(
+                            f"拿到槽位 · 会话锁 {session_wait}ms · 全局 {limiter_wait}ms · "
+                            f"占用 {self.limiter.active}/{self.limiter.limit}"
+                        ),
+                        data={
+                            "session_wait_ms": session_wait,
+                            "limiter_wait_ms": limiter_wait,
+                            "active": self.limiter.active,
+                            "waiting": self.limiter.waiting,
+                            "limit": self.limiter.limit,
+                            "queue_wait_s": float(self.queue_wait_s),
+                        },
+                    )
                     history = self.memory.snapshot(key)
                     # 这个群说话的方式：None = 还没学够（或不是群聊）。
                     # 只读内存，不为了拼提示词去读盘。
@@ -795,6 +1027,29 @@ class Pipeline:
                         f"style_chars={len(style_block or '')} memory_chars={len(memory_block or '')} "
                         f"context_chars={len(context_block or '')}"
                     )
+                    event(
+                        rec,
+                        "agent",
+                        "start",
+                        summary=(
+                            f"进入 Agent · profile={route.name} · 候选 {'/'.join(item.name for item in routes)} · "
+                            f"历史 {len(history)} 条"
+                        ),
+                        data={
+                            "profile": route.name,
+                            "chain": [item.name for item in routes],
+                            "model": _agent_model(route.agent),
+                            "history": len(history),
+                            "text_chars": len(text),
+                            "images": len(images),
+                            "slot": f"{self.limiter.active}/{self.limiter.limit}",
+                            "style_chars": len(style_block or ""),
+                            "memory_chars": len(memory_block or ""),
+                            "context_chars": len(context_block or ""),
+                            "speak": speak,
+                            "mode": "answer",
+                        },
+                    )
                     sticker_menu = await self._sticker_menu(ctx) if not speak else None
                     agent_started = time.monotonic()
                     result, route = await self._run_agent(
@@ -809,6 +1064,7 @@ class Pipeline:
                         group_memory=memory_block,
                         group_context=context_block,
                         speak=speak,
+                        trace=_trace_sink(rec),
                     )
                     self._stage(rec, "Agent", agent_started)
                     self._fill_agent(rec, result)
@@ -816,33 +1072,84 @@ class Pipeline:
                     raw_answer = (result.text or "").strip()
                     if rec is not None:
                         rec["outbound"]["raw"] = clip(raw_answer, ANSWER_LIMIT)
+                    event(
+                        rec,
+                        "post",
+                        "raw",
+                        summary=f"模型原文 {len(raw_answer)} 字",
+                        data={"chars": len(raw_answer), "text": clip(raw_answer, ANSWER_LIMIT)},
+                    )
+
                     # 回复里的插图（MCP 常直接返回图片链接）：文字走文本分片，图走富媒体
+                    before = raw_answer
                     if self.reply_cfg.max_images > 0:
                         answer, reply_images = extract_images(raw_answer, self.reply_cfg.max_images)
                     else:
                         # 关闭出图也要剥链接：裸 URL 发进群谁也点不开
                         answer, reply_images = strip_image_urls(raw_answer), []
+                    _note_step(
+                        rec, "剥图片链接", before, answer, images=len(reply_images), urls=short_urls(reply_images)
+                    )
                     # 尾部标记按输出顺序的反向剥离，避免外层标记遮住内层。
+                    before = answer
                     answer, sticker_token = extract_sticker(answer)
+                    if sticker_token:
+                        _note_step(rec, "剥表情标记", before, answer, note=f"token={sticker_token}")
+                    before = answer
                     answer, model_asked = extract_voice_flag(answer)
                     want_voice = want_voice or model_asked
+                    if model_asked:
+                        _note_step(rec, "剥语音标记", before, answer, note="模型要求语音")
+                    before = answer
                     answer, buttons = extract_choices(answer, self.reply_cfg.button_max)
+                    if buttons:
+                        _note_step(rec, "剥按钮", before, answer, buttons=len(buttons))
+                    before = answer
                     answer = _strip_leading_narration(answer)
+                    if before != answer:
+                        _note_step(rec, "剥开头旁白", before, answer)
                     if buttons and not self.reply_cfg.buttons_enabled:
                         log.info(f"buttons disabled by config, dropped count={len(buttons)}")
+                        event(
+                            rec,
+                            "post",
+                            "buttons_dropped",
+                            summary=f"按钮被配置关闭，丢弃 {len(buttons)} 个",
+                            level=LEVEL_WARN,
+                            data={"count": len(buttons)},
+                        )
                         buttons = []
                     if not answer and buttons:
                         # 按钮必须挂在一条有内容的 markdown 消息上
                         answer = CHOICES_PROMPT
+                        event(
+                            rec,
+                            "post",
+                            "choices_prompt",
+                            summary="正文为空但有按钮，补默认提示句",
+                            level=LEVEL_DEBUG,
+                            data={"text": CHOICES_PROMPT},
+                        )
                     button_rows = build_button_rows(buttons, self.reply_cfg.button_columns)
                     # 空行即消息边界：首个空行前一条、其余一条（段内再按长度限额）
                     chunks = split_paragraphs(answer, self.reply_cfg.max_chars)
+                    event(
+                        rec,
+                        "post",
+                        "split",
+                        summary=f"分 {len(chunks)} 条 · 共 {sum(len(chunk) for chunk in chunks)} 字",
+                        data={
+                            "chunks": [{"chars": len(chunk), "preview": clip(chunk, 200)} for chunk in chunks],
+                            "max_chars": int(self.reply_cfg.max_chars),
+                            "interval_s": float(self.reply_cfg.chunk_interval_s),
+                        },
+                    )
                     can_sticker = bool(sticker_menu and sticker_token and not reply_images and not want_voice)
                     sticker: dict[str, Any] | None = None
                     send_started = time.monotonic()
                     # 没内容就不发：模型空回复、清洗后为空都直接沉默，不补一句"我不知道"
                     if not chunks and not reply_images and can_sticker:
-                        sticker = await self._send_sticker(ctx, sticker_token, result, only=True)
+                        sticker = await self._send_sticker(ctx, sticker_token, result, only=True, rec=rec)
                     # 诊断用：清洗后仍以空白/控制字符开头的分片，会在 QQ 里表现成「开头多一行」
                     for chunk in chunks:
                         if chunk and (chunk[0].isspace() or ord(chunk[0]) < 0x20):
@@ -863,9 +1170,10 @@ class Pipeline:
                             at=True,  # 拆成多条时只有第一条 @ 提问者
                             # 第 2 条及之后尝试发成普通消息（群开了主动发言时生效）
                             proactive_followups=self.reply_cfg.proactive_followups,
+                            on_sent=_send_listener(rec, self.reply_cfg.proactive_followups),
                         )
                     if can_sticker and chunks and answer and sent == len(chunks):
-                        sticker = await self._send_sticker(ctx, sticker_token, result, only=False)
+                        sticker = await self._send_sticker(ctx, sticker_token, result, only=False, rec=rec)
                     # 以整轮回复为单位更新连发状态，正文分片不能提前清零。
                     if voice_only or (sent and sticker is None):
                         await self._mark_sticker_text(ctx)
@@ -899,6 +1207,19 @@ class Pipeline:
                         remembered = answer or raw_answer
                     self.memory.append(key, _memory_text(text, len(images)), remembered)
                     self._remember_own_speech(ctx, remembered)
+                    memory_user = _memory_text(text, len(images))
+                    event(
+                        rec,
+                        "memory",
+                        "write",
+                        summary=f"写入会话记忆 · 用户 {len(memory_user)} 字 · 助手 {len(remembered)} 字",
+                        data={
+                            "session": key,
+                            "user": clip(memory_user, TEXT_LIMIT),
+                            "assistant": clip(remembered, TEXT_LIMIT),
+                            "images": len(images),
+                        },
+                    )
                     log.info(
                         f"handled rounds={result.rounds} degraded={result.degraded} "
                         f"profile={route.name} reason={result.reason or '-'} chunks={sent}/{len(chunks)} "
@@ -917,8 +1238,20 @@ class Pipeline:
             # 占着会话锁会堵住同会话的下一条消息。此刻文字已发、记忆已落盘，只差图。
             if reply_images:
                 image_started = time.monotonic()
-                await self._send(ctx, "", stage="reply", images=reply_images)
+                sent_images = await self._send(ctx, "", stage="reply", images=reply_images)
                 self._stage(rec, "出图", image_started)
+                event(
+                    rec,
+                    "send",
+                    "images",
+                    summary=f"出图 {len(reply_images)} 张 · {'成功' if sent_images else '失败'}",
+                    level=LEVEL_INFO if sent_images else LEVEL_ERROR,
+                    data={
+                        "count": len(reply_images),
+                        "urls": short_urls(list(reply_images)),
+                        "ok": bool(sent_images),
+                    },
+                )
                 log.info(
                     f"images done count={len(reply_images)} ms={int((time.monotonic() - image_started) * 1000)}"
                 )
@@ -971,25 +1304,134 @@ class Pipeline:
         started = time.monotonic()
         rec = self.journal.begin(ctx, mode=MODE_JOIN, origin="ambient") if self.journal is not None else None
         if rec is not None:
-            # 旁听侧的判定细节是「为什么这轮开口 / 为什么憋住」的唯一证据
-            rec["trigger"] = {
-                **rec["trigger"],
-                "origin": "ambient",
-                "action": decision.action,
-                "reason": decision.reason,
-                "confidence": round(float(decision.confidence), 3),
-                "score": round(float(decision.score), 3),
-                "willingness": round(float(decision.willingness), 3),
-                "reply_chain": decision.reply_chain,
-                "focus": clip(decision.focus_text, 300),
-                "judge": "needed" if decision.needs_judge else "",
-                "transcript": len(transcript),
-            }
+            self._write_verdict(rec, ctx, decision, transcript)
         try:
             return await self._join(ctx, decision, transcript, rec)
         finally:
             if self.journal is not None:
-                self.journal.commit(rec, ms=int((time.monotonic() - started) * 1000))
+                ms = int((time.monotonic() - started) * 1000)
+                _finish(rec, mode=MODE_JOIN, ms=ms)
+                self.journal.commit(rec, ms=ms)
+
+    def note_ambient_skip(
+        self,
+        ctx: RequestContext,
+        decision: ParticipationDecision,
+        transcript: Sequence[AmbientEntry],
+    ) -> None:
+        """判定为「不开口」也留一条记录：这是「为什么没接话」的唯一证据。
+
+        低分闲聊不落记录——它每个话轮都有，记下来只会把真正的高分回合淹掉；
+        日志里仍有那一行 ``silent reason=...``。值得占一条时间线的是：
+        判官看过的、本地分已过线却被频率闸拦下的、以及分数接近阈值的判定。
+        """
+        journal = self.journal
+        if journal is None or not journal.enabled:
+            return
+        detail = decision.detail or {}
+        if not _worth_ambient_record(decision, detail):
+            return
+        started = time.monotonic()
+        rec = journal.begin(ctx, mode=MODE_SKIP, origin="ambient")
+        if rec is None:
+            return
+        try:
+            self._write_verdict(rec, ctx, decision, transcript)
+            judge = detail.get("judge") or {}
+            # 记录主体是窗口最后一条，判定评的可能是更早的 focus：两处都要写清楚
+            note = f"未开口：{decision.reason} · 评的是「{clip(decision.focus_text, 40)}」"
+            if detail.get("observe_only"):
+                note += "（observe_only：只判定不发言）"
+            if judge:
+                note += f"（判官：{judge.get('label') or '—'}）"
+            self._mark(rec, MODE_SKIP, STATUS_SKIPPED, note)
+        finally:
+            elapsed = int(detail.get("evaluate_ms") or (time.monotonic() - started) * 1000)
+            _finish(rec, mode=MODE_SKIP, ms=elapsed)
+            journal.commit(rec, ms=elapsed)
+
+    def _write_verdict(
+        self,
+        rec: dict[str, Any],
+        ctx: RequestContext,
+        decision: ParticipationDecision,
+        transcript: Sequence[AmbientEntry],
+    ) -> None:
+        """把「这轮为什么开口 / 为什么憋住」写进链路；开口与沉默共用一份形状。"""
+        detail = dict(decision.detail or {})
+        judge_events = detail.pop("judge_events", None) or []
+        rec["trigger"] = {
+            **rec["trigger"],
+            "origin": "ambient",
+            "action": decision.action,
+            "reason": decision.reason,
+            "confidence": round(float(decision.confidence), 3),
+            "score": round(float(decision.score), 3),
+            "willingness": round(float(decision.willingness), 3),
+            "reply_chain": decision.reply_chain,
+            "focus": clip(decision.focus_text, 300),
+            "judge": "needed" if decision.needs_judge else "",
+            "transcript": len(transcript),
+        }
+        event(
+            rec,
+            "recv",
+            "inbound",
+            summary=f"旁听到 · {ctx.channel} · {len(ctx.text or '')} 字 · {ctx.nickname or ctx.user_id}",
+            data=_inbound_payload(ctx),
+        )
+        event(
+            rec,
+            "gate",
+            "decision",
+            summary=(
+                f"参与判定 {decision.action} · {decision.reason} · 分数 {decision.score:.2f} · "
+                f"置信 {decision.confidence:.2f} · 意愿 {decision.willingness:.2f}"
+                + (f" · 判官 {detail['judge'].get('label')}" if detail.get("judge") else "")
+            ),
+            level=LEVEL_INFO if decision.should_speak else LEVEL_DEBUG,
+            data={
+                "action": decision.action,
+                "reason": decision.reason,
+                "score": round(float(decision.score), 3),
+                "confidence": round(float(decision.confidence), 3),
+                "willingness": round(float(decision.willingness), 3),
+                "reply_chain": decision.reply_chain,
+                "needs_judge": bool(decision.needs_judge),
+                "focus": clip(decision.focus_text, TEXT_LIMIT),
+                # 完整判定明细：分项得分、阈值、配额/冷却/参与率快照、evaluate_ms
+                **detail,
+            },
+        )
+        rendered = format_transcript(transcript)
+        event(
+            rec,
+            "recv",
+            "transcript",
+            summary=f"旁听窗口 {len(transcript)} 条 · {len(rendered)} 字",
+            data={
+                "count": len(transcript),
+                "entries": [
+                    {
+                        "is_self": bool(entry.is_self),
+                        "name": entry.name,
+                        "chars": len(entry.ctx.text or ""),
+                        "text": clip(entry.ctx.text or "", 800),
+                    }
+                    for entry in list(transcript)[:40]
+                ],
+                "rendered": clip(rendered, BLOCK_LIMIT),
+            },
+        )
+        for item in judge_events:
+            event(
+                rec,
+                str(item.get("stage") or "judge"),
+                str(item.get("name") or "event"),
+                summary=str(item.get("summary") or ""),
+                level=str(item.get("level") or LEVEL_INFO),
+                data=item.get("data"),
+            )
 
     async def _join(
         self,
@@ -1007,11 +1449,34 @@ class Pipeline:
         # 先看图再说话：群里大半消息是图，不看图就只能接着字面胡说。
         # 抓图也算在接话预算里——超时的图不值得让整句话赶不上时机。
         images = await self._ambient_images(ctx, log)
-        prompt = build_join_prompt(format_transcript(transcript), image_count=len(images))
+        focus, trailing = _join_focus(decision, transcript)
+        prompt = build_join_prompt(
+            format_transcript(transcript, now=time.monotonic()),
+            image_count=len(images),
+            focus=focus,
+            trailing=trailing,
+        )
         remaining = max(1.0, budget - (time.monotonic() - started))
         if rec is not None:
             rec["inbound"]["image_count"] = len(images)
             rec["inbound"]["prompt"] = clip(prompt, TEXT_LIMIT)
+        event(
+            rec,
+            "recv",
+            "join_prompt",
+            summary=(
+                f"接话提示词 {len(prompt)} 字 · 窗口 {len(transcript)} 条 · 图 {len(images)} 张"
+                + (f" · 锚点「{_preview(focus, 20)}」" if focus else "")
+            ),
+            data={
+                "prompt": clip(prompt, TEXT_LIMIT),
+                "transcript": len(transcript),
+                "focus": clip(focus, TEXT_LIMIT),
+                "images": len(images),
+                "images_urls": short_urls(list(images)),
+                "remaining_s": round(remaining, 2),
+            },
+        )
 
         style_block = self.style.block(ctx.channel_id) if self.style else None
         # 接话不带历史与群记忆，只注入风格块：记录里也照实写，别让人以为漏了
@@ -1022,10 +1487,31 @@ class Pipeline:
             f"join start profile={route.name} model={_agent_model(route.agent)} "
             f"chain={'/'.join(item.name for item in routes)} budget={budget:g}s"
         )
+        event(
+            rec,
+            "agent",
+            "start",
+            summary=f"进入接话 Agent · profile={route.name} · 预算 {budget:g}s",
+            data={
+                "profile": route.name,
+                "chain": [item.name for item in routes],
+                "model": _agent_model(route.agent),
+                "budget_s": budget,
+                "mode": "join",
+            },
+        )
         agent_started = time.monotonic()
         try:
             sticker_menu = await asyncio.wait_for(self._sticker_menu(ctx, ambient=True), timeout=remaining)
             remaining -= time.monotonic() - agent_started
+            event(
+                rec,
+                "agent",
+                "sticker_menu",
+                summary=f"表情候选 {len((sticker_menu or ('', ()))[1])} 个",
+                level=LEVEL_DEBUG,
+                data={"candidates": len((sticker_menu or ("", ()))[1]), "remaining_s": round(remaining, 2)},
+            )
             # 整条链共享同一份接话预算：切换档位不该多等一个 budget
             result, route = await asyncio.wait_for(
                 self._run_agent(
@@ -1039,6 +1525,7 @@ class Pipeline:
                     mode="join",
                     # 主动接话比问答更吃「像不像这个群的人」，风格块同样注入
                     style=style_block,
+                    trace=_trace_sink(rec),
                 ),
                 timeout=remaining,
             )
@@ -1059,6 +1546,14 @@ class Pipeline:
                     "message": clip(str(exc), 1000),
                     "user_text": "",
                 }
+                event(
+                    rec,
+                    "error",
+                    "raised",
+                    summary=f"接话失败 {type(exc).__name__}：{clip(str(exc), 200)}",
+                    level=LEVEL_ERROR,
+                    data={"type": type(exc).__name__, "stage": "ambient", "message": clip(str(exc), 1000)},
+                )
             return
         self._stage(rec, "Agent", agent_started)
         self._fill_agent(rec, result)
@@ -1066,18 +1561,42 @@ class Pipeline:
         answer = (result.text or "").strip()
         if rec is not None:
             rec["outbound"]["raw"] = clip(answer, ANSWER_LIMIT)
+        event(
+            rec,
+            "post",
+            "raw",
+            summary=f"模型原文 {len(answer)} 字",
+            data={"chars": len(answer), "text": clip(answer, ANSWER_LIMIT)},
+        )
         # 接话不发工具图或按钮。截断前先剥图和标记，避免破坏末尾协议。
+        before = answer
         answer, reply_images = extract_images(answer, 1)
+        _note_step(rec, "剥图片链接", before, answer, images=len(reply_images), urls=short_urls(reply_images))
+        before = answer
         answer, sticker_token = extract_sticker(answer)
+        if sticker_token:
+            _note_step(rec, "剥表情标记", before, answer, note=f"token={sticker_token}")
+        before = answer
         answer, model_asked = extract_voice_flag(answer)
+        if model_asked:
+            _note_step(rec, "剥语音标记", before, answer, note="模型要求语音")
+        before = answer
         answer, _ = extract_choices(answer, 0)
+        if before != answer:
+            _note_step(rec, "剥按钮", before, answer)
+        before = answer
         answer = strip_role_prefixes(answer).strip()
+        if before != answer:
+            _note_step(rec, "剥角色前缀", before, answer)
         if sticker_menu and sticker_token and not answer and not reply_images and not model_asked:
-            sticker = await self._send_sticker(ctx, sticker_token, result, only=True, ambient=True)
+            sticker = await self._send_sticker(ctx, sticker_token, result, only=True, ambient=True, rec=rec)
             if sticker is not None:
                 self._out(rec, "", sticker=sticker)
                 return STICKER_ONLY_TEXT
+        before = answer
         answer = _drop_silent_lines(answer)
+        if before != answer:
+            _note_step(rec, "删沉默行", before, answer)
         if result.degraded or _is_silent_answer(answer):
             log.info(
                 f"join skipped degraded={result.degraded} reason={result.reason or '-'} "
@@ -1093,10 +1612,16 @@ class Pipeline:
                 rec["outbound"]["text"] = clip(answer, ANSWER_LIMIT)
             return
 
+        before = answer
         answer = _soft_trim(answer, max(1, int(self.ambient_cfg.reply_max_chars)))
+        if before != answer:
+            _note_step(rec, "按字数软截断", before, answer, limit=int(self.ambient_cfg.reply_max_chars))
         # 开头那段旁白不是要说的话：「（不接：他们在聊别的）不过我看过那部」只发后半句。
         # 旁白占满整条时上面已经判成沉默了，这里是「旁白 + 正文」的形态。
+        before = answer
         answer = _strip_leading_narration(answer)
+        if before != answer:
+            _note_step(rec, "剥开头旁白", before, answer)
         if not answer:
             log.info("join skipped empty after narration strip")
             self._mark(rec, MODE_JOIN, STATUS_SKIPPED, "剥掉旁白后没有正文")
@@ -1139,6 +1664,13 @@ class Pipeline:
             self._mark(rec, MODE_JOIN, STATUS_ERROR, "发送接话失败")
             return
         self._out(rec, answer)
+        event(
+            rec,
+            "send",
+            "text",
+            summary=f"接话已发 · {len(answer)} 字 · 不 @",
+            data={"chars": len(answer), "at": False, "text": clip(answer, TEXT_LIMIT)},
+        )
         # 发出去的正文也留一小段：`chars=` 只能说明「说了多少字」，判断不了「该不该说」，
         # 被拦下时记 preview、放行时反而不记，会把最需要回看的那一半藏起来。
         log.info(
@@ -1316,14 +1848,37 @@ class Pipeline:
         *,
         only: bool,
         ambient: bool = False,
+        rec: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         stickers = self.stickers
         group = ctx.channel_id
+        event(
+            rec,
+            "send",
+            "sticker_try",
+            summary=f"尝试发表情 token={token} only={only}" + ("（接话）" if ambient else ""),
+            level=LEVEL_DEBUG,
+            data={"token": token, "only": only, "ambient": ambient, "group": group},
+        )
+
+        def skip(reason: str, *, level: str = LEVEL_DEBUG) -> None:
+            event(
+                rec,
+                "send",
+                "sticker_skip",
+                summary=f"表情未发：{reason}",
+                level=level,
+                data={"token": token, "only": only, "ambient": ambient, "reason": reason},
+            )
+
         if stickers is None or result.degraded or not result.kb_ok:
+            skip(f"sticker={'off' if stickers is None else 'on'} degraded={result.degraded} kb_ok={result.kb_ok}")
             return None
         if any(call.error == "mcp_unavailable" for call in result.tool_calls):
+            skip("本轮有工具连接中断")
             return None
         if only and result.tool_calls:
+            skip("只有表情的回复不能带工具调用")
             return None
 
         # 配额和冷却必须覆盖发送本身。同群的不同会话和接话路径共用这把锁。
@@ -1333,32 +1888,42 @@ class Pipeline:
         log = get_logger(ctx.session_key, stage="sticker.send")
         async with lock:
             if only and not stickers.cfg.send_allow_sticker_only:
+                skip("配置禁止只发表情")
                 return None
             if ambient and not stickers.cfg.send_allow_in_ambient:
+                skip("配置禁止接话发表情")
                 return None
             if not await asyncio.to_thread(stickers.allow, group):
+                skip("群配额或冷却未放行")
                 return None
             sticker = await asyncio.to_thread(stickers.resolve, token, group)
             if sticker is None:
+                skip("token 解析不到表情（可能未学习或已拉黑）")
                 return None
             try:
                 path = await asyncio.to_thread(stickers.send_path, sticker)
             except Exception as exc:  # 表情失败不影响正文
                 log.warning(f"sticker path unavailable id={sticker.id} err={type(exc).__name__}")
+                skip(f"生成发送路径失败 {type(exc).__name__}", level=LEVEL_WARN)
                 return None
             if not path:
+                skip("发送路径为空（文件不在了）", level=LEVEL_WARN)
                 return None
             # 生成路径期间可能热更配置或拉黑表情，最后重查配额和这张图的状态。
             def still_allowed(sticker_id: str) -> bool:
                 return stickers.allow(group) and stickers.resolve(sticker_id, group) is not None
 
             if not await asyncio.to_thread(still_allowed, sticker.id):
+                skip("发送前复核未通过（配额/冷却/已拉黑）")
                 return None
             if only and not stickers.cfg.send_allow_sticker_only:
+                skip("发送前复核：配置禁止只发表情")
                 return None
             if ambient and not stickers.cfg.send_allow_in_ambient:
+                skip("发送前复核：配置禁止接话发表情")
                 return None
             if not await self._send(ctx, "", stage="sticker.send", sticker=path):
+                skip("通道发送失败", level=LEVEL_ERROR)
                 return None
             # 平台已经确认成功，取消时也要等配额记账完成才能释放群锁。
             accounting = asyncio.create_task(asyncio.to_thread(stickers.mark_sent, group, sticker))
@@ -1369,6 +1934,13 @@ class Pipeline:
                 raise
         match = "id" if token == sticker.id else "intent"
         log.info(f"sticker send group={group} id={sticker.id} only={only} match={match}")
+        event(
+            rec,
+            "send",
+            "sticker",
+            summary=f"表情已发 {sticker.id}（{match}）only={only} · {sticker.meaning or '无释义'}",
+            data={"id": sticker.id, "meaning": sticker.meaning, "only": only, "match": match},
+        )
         return {"id": sticker.id, "meaning": sticker.meaning, "only": only}
 
     async def _reply_error(
@@ -1392,12 +1964,29 @@ class Pipeline:
                 "stage": stage,
                 "message": clip(str(exc), 1000),
                 "user_text": "",
+                # 失败的那次外部调用也要能看到请求与响应（401/超时最需要）
+                "wire": wire.wire_of(exc),
             }
+            event(
+                rec,
+                "error",
+                "raised",
+                summary=f"{stage} 阶段异常 {type(exc).__name__}：{clip(str(exc), 200)}",
+                level=LEVEL_ERROR,
+                data={
+                    "type": type(exc).__name__,
+                    "stage": stage,
+                    "message": clip(str(exc), 1000),
+                    "http": wire.wire_of(exc),
+                },
+            )
         get_logger(ctx.session_key, stage=stage).warning(
             f"error reply suppressed err={type(exc).__name__}: {clip(str(exc), 200)}"
         )
 
-    async def _prepare_images(self, ctx: RequestContext, log) -> list[str]:
+    async def _prepare_images(
+        self, ctx: RequestContext, log, rec: dict[str, Any] | None = None
+    ) -> list[str]:
         """按配置抓取本轮图片；任何失败都退化为「没有图片」。
 
         引用图排在前面：用户说「看看这个」时，指的是被引用的那张，
@@ -1408,9 +1997,25 @@ class Pipeline:
             return []
         if not self.image_cfg.enabled:
             log.info("images disabled by config, ignored")
+            event(
+                rec,
+                "media",
+                "images",
+                summary=f"收到 {len(urls)} 张图但配置关闭（images.enabled=false）",
+                level=LEVEL_WARN,
+                data={"urls": short_urls(urls), "fetched": 0},
+            )
             return []
         if self.image_fetcher is None:
             log.warning("image received but no fetcher configured")
+            event(
+                rec,
+                "media",
+                "images",
+                summary=f"收到 {len(urls)} 张图但没有下载器",
+                level=LEVEL_WARN,
+                data={"urls": short_urls(urls), "fetched": 0},
+            )
             return []
 
         images = await self.image_fetcher.fetch_many(urls)
@@ -1418,6 +2023,20 @@ class Pipeline:
             log.info(f"images ready count={len(images)} quoted={len(ctx.quoted_images)}")
         else:
             log.warning(f"image fetch failed count_urls={len(urls)}")
+        event(
+            rec,
+            "media",
+            "images",
+            summary=f"取到 {len(images)}/{len(urls)} 张图"
+            + ("（含引用图）" if ctx.quoted_images else ""),
+            level=LEVEL_INFO if images else LEVEL_WARN,
+            data={
+                "urls": short_urls(urls),
+                "fetched": len(images),
+                "quoted": len(ctx.quoted_images),
+                "max_images": int(self.image_cfg.max_images),
+            },
+        )
         return images
 
     async def _ambient_images(self, ctx: RequestContext, log) -> list[str]:
@@ -1473,10 +2092,12 @@ class Pipeline:
         发送异常都不该让用户觉得「这条回复失败了」。
         """
         if self.tts is None:
+            event(rec, "send", "voice_skip", summary="语音未发：未配置 TTS", level=LEVEL_DEBUG)
             return False
 
         spoken = _speech_text(text)
         if not spoken:
+            event(rec, "send", "voice_skip", summary="语音未发：清理后没有可朗读的内容", level=LEVEL_DEBUG)
             return False
 
         started = time.monotonic()
@@ -1485,6 +2106,14 @@ class Pipeline:
             log.info(f"voice skipped reason=tts_empty chars={len(spoken)}")
             if rec is not None:
                 rec["outbound"]["voice"] = {"status": "empty", "chars": len(spoken)}
+            event(
+                rec,
+                "send",
+                "voice",
+                summary=f"语音合成返回空（{len(spoken)} 字），未发",
+                level=LEVEL_WARN,
+                data={"status": "empty", "chars": len(spoken)},
+            )
             return False
 
         path = ""
@@ -1503,6 +2132,19 @@ class Pipeline:
                     "ms": elapsed,
                     "text": clip(spoken, TEXT_LIMIT),
                 }
+            event(
+                rec,
+                "send",
+                "voice",
+                summary=f"语音已发 · {len(spoken)} 字 · {len(audio)} 字节 · {elapsed}ms",
+                data={
+                    "status": "sent",
+                    "chars": len(spoken),
+                    "bytes": len(audio),
+                    "ms": elapsed,
+                    "text": clip(spoken, TEXT_LIMIT),
+                },
+            )
             return True
         except Exception as exc:  # 语音是附加项，不能影响已经发出去的正文
             log.warning(f"voice failed err={type(exc).__name__}: {str(exc)[:120]}")
@@ -1512,6 +2154,14 @@ class Pipeline:
                     "chars": len(spoken),
                     "error": f"{type(exc).__name__}: {str(exc)[:200]}",
                 }
+            event(
+                rec,
+                "send",
+                "voice",
+                summary=f"语音发送失败 {type(exc).__name__}",
+                level=LEVEL_ERROR,
+                data={"status": "failed", "chars": len(spoken), "error": f"{type(exc).__name__}: {str(exc)[:300]}"},
+            )
             return False
         finally:
             if path:
@@ -1567,12 +2217,30 @@ class Pipeline:
         rec["status"] = status
         if note:
             rec["notes"].append(note)
+        level = LEVEL_ERROR if status == STATUS_ERROR else LEVEL_WARN if status == STATUS_DEGRADED else LEVEL_INFO
+        event(
+            rec,
+            "gate",
+            "mark",
+            summary=f"{mode} · {status}" + (f" · {note}" if note else ""),
+            level=level,
+            data={"mode": mode, "status": status, "note": note},
+        )
 
     def _stage(self, rec: dict[str, Any] | None, name: str, since: float) -> float:
         """记一段耗时，返回当前时间（便于把下一段接上）。"""
         now = time.monotonic()
         if rec is not None:
-            rec["stages"].append({"name": name, "ms": int((now - since) * 1000)})
+            ms = int((now - since) * 1000)
+            rec["stages"].append({"name": name, "ms": ms})
+            event(
+                rec,
+                "timing",
+                "stage",
+                summary=f"{name} {ms}ms",
+                level=LEVEL_DEBUG,
+                data={"stage": name, "ms": ms},
+            )
         return now
 
     def _out(
@@ -1642,6 +2310,35 @@ class Pipeline:
                 "chars": chars,
             }
         )
+        event(
+            rec,
+            "context",
+            "history",
+            summary=f"历史 {len(history)} 条 · 共 {chars['history']} 字",
+            level=LEVEL_INFO if history else LEVEL_DEBUG,
+            data={
+                "count": len(history),
+                "chars": chars["history"],
+                # 全量进出：条数对不上、某一轮被裁掉，只有逐条列出来才看得见
+                "messages": [
+                    {"role": item.role, "chars": len(item.content or ""), "content": clip(item.content or "", 1500)}
+                    for item in list(history)[:40]
+                ],
+            },
+        )
+        for name, label, block in (
+            ("style", "群风格块", style),
+            ("memory", "群记忆块", memory),
+            ("group", "群近况块", group),
+        ):
+            event(
+                rec,
+                "context",
+                name,
+                summary=f"{label} {'注入' if block else '未注入'} · {len(block or '')} 字",
+                level=LEVEL_INFO if block else LEVEL_DEBUG,
+                data={"chars": len(block or ""), "text": clip(block or "", BLOCK_LIMIT)},
+            )
 
     def _fill_agent(self, rec: dict[str, Any] | None, result: Any) -> None:
         """把 Agent 的轨迹（轮次、LLM 调用、工具调用、系统提示词）写进记录。"""
@@ -1665,6 +2362,7 @@ class Pipeline:
                 "endpoint": item.endpoint,
                 "attempts": item.attempts,
                 "request": item.request,
+                "wire": item.wire,
                 "text": clip(item.text, ANSWER_LIMIT),
                 "reasoning": clip(item.reasoning, REASONING_LIMIT),
                 "requested_tools": list(item.requested_tools),
@@ -1683,6 +2381,7 @@ class Pipeline:
                 "error": item.error or "",
                 "args": clip(json.dumps(item.arguments, ensure_ascii=False, default=str), ARGS_LIMIT),
                 "preview": item.preview,
+                "wire": item.wire,
             }
             for item in result.tool_calls
         ]
@@ -1702,9 +2401,50 @@ class Pipeline:
         }
         rec["context"]["system"] = clip(result.system_prompt, SYSTEM_LIMIT)
         rec["context"]["chars"]["system"] = len(result.system_prompt or "")
+        # 最后一次请求实际发出去的消息（含工具回填）：前端「消息」视图直接读这里
+        rec["context"]["messages"] = list(getattr(result, "messages", None) or [])
         rec["status"] = STATUS_DEGRADED if result.degraded else STATUS_OK
         if result.degraded and result.reason:
             rec["notes"].append(f"Agent 降级：{result.reason}")
+        messages = rec["context"]["messages"]
+        event(
+            rec,
+            "context",
+            "messages",
+            summary=f"最后一次请求 {len(messages)} 条消息 · {sum(int(item.get('chars') or 0) for item in messages)} 字",
+            data={
+                "count": len(messages),
+                "roles": [item.get("role") for item in messages],
+                "chars": [item.get("chars") for item in messages],
+                "truncated": [
+                    len(str(item.get("content") or "")) < int(item.get("chars") or 0) for item in messages
+                ],
+            },
+        )
+        event(
+            rec,
+            "agent",
+            "done",
+            summary=(
+                f"Agent 结束 · {result.rounds} 轮 · {result.total_ms}ms · "
+                f"{'降级 ' + str(result.reason or '') if result.degraded else '正常'} · "
+                f"tokens {sum(int(item.total_tokens or 0) for item in result.llm_calls)}"
+            ),
+            level=LEVEL_WARN if result.degraded else LEVEL_INFO,
+            data={
+                "rounds": result.rounds,
+                "degraded": bool(result.degraded),
+                "reason": result.reason or "",
+                "total_ms": result.total_ms,
+                "kb_ok": bool(result.kb_ok),
+                "web_ok": bool(result.web_ok),
+                "tools_available": result.tools,
+                "servers": list(result.servers),
+                "tokens": sum(int(item.total_tokens or 0) for item in result.llm_calls),
+                "llm_calls": len(result.llm_calls),
+                "tool_calls": len(result.tool_calls),
+            },
+        )
 
 
 __all__ = [

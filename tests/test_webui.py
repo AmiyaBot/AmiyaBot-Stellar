@@ -479,7 +479,8 @@ def test_dashboard_reports_features_stats_and_recent(work_dir: Path) -> None:
     assert {item["name"] for item in data["features"]} >= {"触发", "旁听", "群风格", "联网搜索"}
     assert data["recent"][0]["text"] == "银灰精二需要什么材料"
     assert data["system"]["config_path"].endswith("config.yaml")
-    assert data["model"]["model"] == "deepseek-flash"
+    # 控制台首页不再展示模型参数：模型只在这一页之外（模型配置）看
+    assert "model" not in data
 
 
 def test_dashboard_survives_missing_settings(work_dir: Path) -> None:
@@ -487,7 +488,6 @@ def test_dashboard_survives_missing_settings(work_dir: Path) -> None:
     state = console._State(config_path=_write(work_dir), settings=None, boot_error="配置坏了")
     data = state.dashboard()
     assert data["features"] == []
-    assert data["model"] == {}
     assert data["system"]["boot_error"] == "配置坏了"
 
 

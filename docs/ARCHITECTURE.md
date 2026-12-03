@@ -21,7 +21,9 @@
 | 旁听 | 收到群里没点名的消息，放进缓冲，不直接回 |
 | 主动接话 | 旁听后按规则决定要不要插一句。代码与日志里叫 `join` |
 | 话轮 | 一个人连发的几条消息合并成的一段话。旁听按话轮评估，不逐条判断 |
-| 模型配置 | `profiles` 段里的一套模型参数，可以绑定到群，并按顺序兜底 |
+| 模型预设 | `profiles.items[]`：一套模型参数，不含「谁用它」 |
+| 角色组合 | `profiles.role_presets[]`：一套模型搭配，每个角色指向一个模型预设 |
+| 群绑定 | `profiles.bindings[]`：群 → 一套角色组合 |
 
 ## 分层
 
@@ -68,6 +70,7 @@ src/stellar/
 ├── core/
 │   ├── contracts.py     Protocol / dataclass，唯一契约来源
 │   ├── errors.py        异常树 + 用户可读文案
+│   ├── wire.py          HTTP 报文采集：URL / 状态 / 头 / 体（凭据打码、体积截断）
 │   ├── journal.py       回复记录：环形缓冲 + 可选 JSONL 归档 + 统计聚合
 │   └── logging.py       日志格式，自动补 session_key / stage
 ├── config/
@@ -91,7 +94,7 @@ src/stellar/
 │       └── payload.py   事件体归一化
 ├── agent/
 │   ├── agent.py         多轮工具调用循环 + 各类降级
-│   ├── pool.py          按群选择 Agent（模型配置：默认 / 群绑定）
+│   ├── pool.py          按群选择 Agent（默认组合 / 群绑定链 / 默认模型兜底）
 │   ├── prompt.py        提示词拼装（稳定段 / 本轮段，人设 + 风格 + 事实 + 流程 + 按钮）
 │   └── tools.py         工具命名 / 去重 / schema 转换 / 回填映射
 ├── stickers/
@@ -172,9 +175,21 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 
 **发图在两道闸之外**：卡片图由服务端按需渲染，耗时长，占着槽位会让整台机器人陪等。
 
-**每一步都留一条记录**：`Pipeline.handle` 用 `core/journal.py` 开一条记录，把入向、
-注入的上下文块、Agent 轨迹（每轮 LLM 耗时 / token / 工具入参与结果预览）、实际发出的分片
-与分段耗时写进去，收尾时入库。控制台的「回复记录」页读的就是这份数据。
+**每一步都留一条记录**：`Pipeline.handle` 用 `core/journal.py` 开一条记录，收尾时入库。
+记录分两层：
+
+- **摘要字段**（`inbound` / `context` / `agent` / `outbound`）：列表、过滤与统计读它，
+  形状固定；
+- **事件流 `trace`**：按发生顺序排的完整链路。每个事件是
+  `{t, stage, event, level, summary, data}`——`t` 是相对收到消息的毫秒偏移，
+  `stage` 取自 `recv` / `gate` / `queue` / `context` / `prompt` / `agent` / `llm` /
+  `tool` / `judge` / `post` / `send` / `memory` / `timing` / `error` / `done`，`data` 是这一步的输入输出。
+  单事件 data 上限 `DATA_LIMIT`，单条记录的事件总量上限 `TRACE_BYTES`（超出只丢 data、留摘要），
+  事件条数上限 `TRACE_LIMIT`。
+
+读者先看 `trace` 里 warn 以上事件定位断点，再回摘要字段做聚合。`Agent` 不直接依赖记录：
+它只接受一个 `TraceSink` 回调（`core/contracts.py`），由 `Pipeline` 绑到当前记录上。
+`context.messages` 存最后一次请求实际发出的消息快照（含工具回填），用来核对「模型到底看到了什么」。
 记录是旁路，写入失败只 warn，不影响回复。
 
 「知识库」「群风格」两个视图读的是组件自己的 `snapshot()`（内存里的档案 + 当前配置），
@@ -188,8 +203,13 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 | Protocol | 职责 | 实现 |
 |---|---|---|
 | `LLMClient` | `complete(messages, tools, ...)` → `LLMResponse` | `integrations/llm.py`（OpenAI 兼容）、`integrations/gemini.py`（Gemini 原生） |
+| `TraceSink` | 一次运行的事件出口（Agent / 判官），实现必须同步且不抛异常 | `Pipeline` 绑到当前记录上 |
 | `ToolProvider` | `open_sessions()` 建会话、`list_tools()` 发现工具、`probe()` 启动探活 | `integrations/mcp/client.py`（MCP）、`integrations/composite.py`（拼内置工具） |
 | `ToolSession` | `call(name, args)` → `ToolResult`，run-scoped | 同上 |
+
+`LLMResponse.wire` 与 `ToolResult.wire` 是**原始报文**：LLM 是 HTTP 级（方法 / URL / 状态 /
+头 / 体），MCP 是 JSON-RPC 级（地址 / 方法 / 参数 / 结果）——SDK 拿不到的那一层不编造。
+采集在 `core/wire.py`：凭据打码、URL 去查询串、单 body 截断，重试只留最后一次的完整报文。
 | `ReplyChannel` | `send(ctx, text, images, ..., sticker)`、`send_chunks(...)` | `integrations/qq/channel.py` |
 | `InteractionResponder` | 按钮事件回应与回复 | 同上 |
 | `TTSClient` | 把一段文字合成为 wav 字节，失败返回 `None` | `integrations/tts.py` |

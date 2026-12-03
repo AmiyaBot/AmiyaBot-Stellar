@@ -132,8 +132,8 @@ llm:
 #   控制台的「模型配置」页只编辑常用项，手写的高级字段保存时会按 id 保留。
 # ----------------------------------------------------------------------------
 profiles:
-  # 默认用哪套；留空 = 顶层 llm。只能填 items 里存在的 id。
-  default: ""
+  # 三层：items 是模型参数，role_presets 说谁用它，bindings 说哪个群用哪套组合。
+  # 都不配也能跑：全部走顶层 llm。
   items: []
   # 例：
   # items:
@@ -144,11 +144,31 @@ profiles:
   #       api_key: ""              # 留空复用顶层 key
   #       model: "deepseek-chat"
   #       temperature: 0.7
+  #   - id: "p3"
+  #     name: "AstraFlow"
+  #     llm:
+  #       provider: astraflow_gemini
+  #       model: "gemini-3.8-flash"
+  #       cache: true              # 复用稳定提示词前缀（需 4096 token 起，与工具互斥）
+  #       cache_ttl_s: 3600
+  #
+  # 角色组合：一套模型搭配，每个角色指向 items 里的一个 id。
+  #   chat 是群友看得见的回复；join_prefilter 是接话前的"要不要开口"预判；
+  #   sticker_learn 是表情包打标。留空 = 沿用生效组合 / 顶层 llm。
+  # role_presets:
+  #   - id: "main"
+  #     name: "Gemini 对话 + DeepSeek 后台"
+  #     roles:
+  #       chat: "p3"
+  #       join_prefilter: "p1"
+  #       sticker_learn: "p1"
+  # active: "main"               # 生效组合：未绑定群与后台调用用它；留空 = 顶层 llm
+  #
   # bindings:
   #   # 控制台下拉只列「群风格」已经记录过的群；手写时可填任意真实群 id。
-  #   # profiles 是有序兜底链：前面的模型调用失败就用下一档，链尾自动补默认模型。
+  #   # presets 是有序兜底链：前面的组合调用失败就用下一档，链尾自动补顶层 llm。
   #   - group: "B1A2C3D4..."
-  #     profiles: ["p1", "p2"]
+  #     preset: "main"
 
 # ----------------------------------------------------------------------------
 # 3. 知识库（必填 servers[].url）

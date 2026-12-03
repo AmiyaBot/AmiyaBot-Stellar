@@ -118,6 +118,9 @@ class LLMResponse:
     endpoint: str = ""  # 端点主机名：完整 URL 可能带查询串里的凭据
     attempts: int = 0  # 实际发出的请求次数，>1 表示重试过
     request: dict[str, Any] = field(default_factory=dict)  # 请求参数摘要（不含消息正文）
+    # 原始 HTTP 报文（URL / 状态码 / 头 / 体，凭据已打码）。只有采到才填：
+    # 排障时「发给谁、返回了 401 还是 200、体里写了什么」是解析后的字段答不了的。
+    wire: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -141,11 +144,17 @@ class MCPToolInfo:
 
 @dataclass
 class ToolResult:
-    """工具调用结果（text 已归一化为纯文本）。"""
+    """工具调用结果（text 已归一化为纯文本）。
+
+    ``wire`` 是这次调用的原始报文：MCP 走官方 SDK，能拿到的是 JSON-RPC 级信息
+    （服务端地址、方法、参数、结果、耗时），不是 HTTP 头——不要为了「看起来完整」
+    去编造层里拿不到的东西。
+    """
 
     text: str
     is_error: bool = False
     raw: Any = None
+    wire: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -407,6 +416,27 @@ class ImagePrefetcher(Protocol):
         ...
 
 
+@runtime_checkable
+class TraceSink(Protocol):
+    """一次运行的事件出口（控制台的回复记录）。
+
+    为什么用回调而不是直接传 ``ReplyJournal``：Agent 属于推理层，不该知道记录
+    存在哪儿、怎么落盘。实现必须**同步、绝不抛异常**——打点失败不能影响一次回复。
+    """
+
+    def __call__(
+        self,
+        stage: str,
+        name: str,
+        *,
+        summary: str = "",
+        level: str = "info",
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        """记一个事件；``name`` 是机器可读的事件名，``summary`` 是一行说明。"""
+        ...
+
+
 __all__ = [
     "AT_ONLY_TEXT",
     "Button",
@@ -435,6 +465,7 @@ __all__ = [
     "ToolResult",
     "ToolSession",
     "ToolSpec",
+    "TraceSink",
     "VOICE_ONLY_TEXT",
     "WEB_TOOL_SERVER",
 ]

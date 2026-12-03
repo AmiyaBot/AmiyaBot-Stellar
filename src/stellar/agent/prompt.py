@@ -242,6 +242,17 @@ _JOIN_IMAGE_NOTE = (
     "\n\n（另附 {count} 张图，来自上面最近几条消息，按时间从旧到新排在你的内容之后。"
     "它们是群友发的，不是你收到的私聊。）"
 )
+# 判定层已经算出「为什么这一刻开口」（focus_index 那一段），但生成层看到的是一整段
+# 长得很像的流水账，于是按「哪件事最显眼」挑，结果接的是三四条之前的旧话题。
+# 这段把锚点原样再指一次：同一句话出现两遍是刻意的，位置比措辞更管用。
+_JOIN_FOCUS_BLOCK = (
+    "\n\n# 这次开口是为了这里\n"
+    "「{focus}」\n"
+    "{trailing}"
+    "它之前的都是已经说完的旧话题：不要回去接，也不要顺着它们往下说。"
+    "要接就接这一处（或紧挨着它的那一小段），接不上就回「{silent}」。"
+)
+_JOIN_FOCUS_TRAILING = "（它后面那几条只是表情或图，不用单独接，可以捎带一句。）\n"
 
 
 def _today_label() -> tuple[str, str]:
@@ -457,13 +468,30 @@ def build_system_prompt(
     ).full
 
 
-def build_join_prompt(transcript: str, image_count: int = 0) -> str:
-    """构造主动接话时的用户消息：旁听记录 + 图片说明 + 一句是否开口的询问。
+def build_join_prompt(
+    transcript: str,
+    image_count: int = 0,
+    *,
+    focus: str = "",
+    trailing: bool = False,
+) -> str:
+    """构造主动接话时的用户消息：旁听记录 + 锚点 + 图片说明 + 一句是否开口的询问。
 
     图片说明必须写在文本里：多模态内容会被附在同一条 user 消息上，模型分不清
     「这是群友刚发的」还是「有人在私聊发图给我」，而这个区别会直接改变语气。
+
+    ``focus`` 是判定层实际评的那一段（通常就是尾段）；``trailing`` 表示它后面还跟着
+    几条表情/图。不传就退化成「只有流水账」——线上那种「接三条之前的旧话题」正是这么来的。
     """
-    text = f"{_JOIN_PROMPT_HEAD}{transcript.strip()}{_JOIN_PROMPT_TAIL}"
+    text = f"{_JOIN_PROMPT_HEAD}{transcript.strip()}"
+    line = focus.strip()
+    if line:
+        text += _JOIN_FOCUS_BLOCK.format(
+            focus=line,
+            trailing=_JOIN_FOCUS_TRAILING if trailing else "",
+            silent=SILENT_TOKEN,
+        )
+    text += _JOIN_PROMPT_TAIL
     if image_count > 0:
         text += _JOIN_IMAGE_NOTE.format(count=image_count)
     return text
