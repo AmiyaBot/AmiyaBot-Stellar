@@ -1480,7 +1480,9 @@ class _State:
         if not llm.model:
             return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "还没有填模型名"}
 
-        result = chat_probe(llm, api_key, billing=self.billing) if self.billing is not None else chat_probe(llm, api_key)
+        result = (
+            chat_probe(llm, api_key, billing=self.billing) if self.billing is not None else chat_probe(llm, api_key)
+        )
         _log.info(
             f"profile probe id={target or 'base'} model={llm.model} endpoint={result.get('endpoint')} "
             f"proxy={'on' if result.get('proxy') else 'off'} ok={result.get('ok')} "

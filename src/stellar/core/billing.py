@@ -86,7 +86,7 @@ def session_scope(session_key: str) -> tuple[str, str]:
     parts = session_key.split(":")
     if len(parts) >= 2 and parts[0] in {"group", "ambient"} and parts[1]:
         return "group", parts[1]
-    if len(parts) == 2 and parts[0] == "direct" and parts[1]:
+    if len(parts) == 2 and parts[0] == "direct" and parts[1] not in {"", "unknown"}:
         return "direct", parts[1]
     if len(parts) >= 3 and parts[0] == "channel" and parts[1] and parts[2]:
         return "channel", f"{parts[1]}:{parts[2]}"
@@ -152,14 +152,15 @@ def _peak(timestamp: float, hours: str, days: str, official: bool) -> bool:
 
 
 def model_price(provider: str, endpoint: str, model: str, config: Mapping[str, Any], timestamp: float) -> dict:
-    official = _DEEPSEEK.get(model) if provider == "deepseek" and endpoint_host(endpoint) == "api.deepseek.com" else None
+    is_deepseek = provider == "deepseek" and endpoint_host(endpoint) == "api.deepseek.com"
+    official = _DEEPSEEK.get(model) if is_deepseek else None
     hours = str(config.get("billing_peak_hours") or "")
     days = str(config.get("billing_peak_days") or "")
     custom_schedule = bool(hours or days)
     peak = _peak(
         timestamp,
-        hours if custom_schedule else _OFFICIAL_HOURS if official else "",
-        days if custom_schedule else "1,2,3,4,5" if official else "",
+        hours or (_OFFICIAL_HOURS if official else ""),
+        days or ("1,2,3,4,5" if official else ""),
         bool(official and not custom_schedule),
     )
     prices: dict[str, Any] = {
@@ -236,8 +237,12 @@ class BillingStore:
             line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
             with self._lock:
                 self.directory.mkdir(parents=True, exist_ok=True)
-                with (self.directory / f"{record['day']}.jsonl").open("a", encoding="utf-8") as stream:
-                    stream.write(line)
+                with (self.directory / f"{record['day']}.jsonl").open("ab+") as stream:
+                    if stream.seek(0, 2):
+                        stream.seek(-1, 2)
+                        if stream.read(1) != b"\n":
+                            stream.write(b"\n")
+                    stream.write(line.encode("utf-8"))
         except (OSError, TypeError, ValueError):
             _LOG.exception("billing append failed")
 

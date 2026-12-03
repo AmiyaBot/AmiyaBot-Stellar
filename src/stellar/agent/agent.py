@@ -276,6 +276,7 @@ class Agent:
                 group_memory=group_memory,
                 group_context=group_context,
                 web_ok=web_ok,
+                expense_ok=SYSTEM_TOOL_SERVER in available,
                 speak=speak,
                 sticker_block=sticker_block,
             )

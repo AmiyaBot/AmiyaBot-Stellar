@@ -19,7 +19,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from stellar.core.billing import valid_schedule
-
 from stellar.core.contracts import EffortProfile
 
 DEFAULT_CONFIG_PATH = "config.yaml"
@@ -263,12 +262,22 @@ class LLMConfig(BaseModel):
         description="默认关闭；填了地址也要打开它才走代理。换厂商只翻这个开关，不用删地址。",
     )
 
-    billing_cache_hit: float | None = Field(None, ge=0, allow_inf_nan=False, description="缓存命中输入单价（元/百万 Token），留空回落到价格表。")
-    billing_cache_miss: float | None = Field(None, ge=0, allow_inf_nan=False, description="缓存未命中输入单价（元/百万 Token），留空回落到价格表。")
+    billing_cache_hit: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="缓存命中输入单价（元/百万 Token），留空回落到价格表。",
+    )
+    billing_cache_miss: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="缓存未命中输入单价（元/百万 Token），留空回落到价格表。",
+    )
     billing_output: float | None = Field(None, ge=0, allow_inf_nan=False, description="输出单价（元/百万 Token），留空回落到价格表。")
-    billing_offpeak_cache_hit: float | None = Field(None, ge=0, allow_inf_nan=False, description="空闲缓存命中输入单价（元/百万 Token），留空回落到价格表。")
-    billing_offpeak_cache_miss: float | None = Field(None, ge=0, allow_inf_nan=False, description="空闲缓存未命中输入单价（元/百万 Token），留空回落到价格表。")
-    billing_offpeak_output: float | None = Field(None, ge=0, allow_inf_nan=False, description="空闲输出单价（元/百万 Token），留空回落到价格表。")
+    billing_offpeak_cache_hit: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="空闲缓存命中输入单价（元/百万 Token），留空回落到价格表。",
+    )
+    billing_offpeak_cache_miss: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="空闲缓存未命中输入单价（元/百万 Token），留空回落到价格表。",
+    )
+    billing_offpeak_output: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="空闲输出单价（元/百万 Token），留空回落到价格表。",
+    )
     billing_peak_hours: str = Field("", description="北京时间高峰时段，如 09:00-12:00,14:00-18:00；留空使用内置规则。")
     billing_peak_days: str = Field("", description="高峰星期（1=周一，7=周日），逗号分隔；留空使用默认规则。")
 

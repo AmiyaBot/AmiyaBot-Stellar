@@ -31,7 +31,8 @@ def test_deepseek_pricing():
     offpeak = datetime(2026, 12, 3, 12, tzinfo=BILLING_TZ).timestamp()
     holiday = datetime(2027, 1, 1, 10, tzinfo=BILLING_TZ).timestamp()
     for timestamp, expected in ((peak, "8"), (offpeak, "4"), (holiday, "4")):
-        assert model_price("deepseek", "https://api.deepseek.com", "deepseek-flash", {}, timestamp)["output"] == expected
+        price = model_price("deepseek", "https://api.deepseek.com", "deepseek-flash", {}, timestamp)
+        assert price["output"] == expected
     assert model_price("openai", "https://example.com", "deepseek-flash", {}, peak)["output"] == "0"
 
 
@@ -49,3 +50,34 @@ async def test_scoped_query_rejects_other_groups(tmp_path):
         assert await tool.list_tools()
     assert session_scope("group:g:user") == ("group", "g")
     assert session_scope("direct:g") == ("direct", "g")
+    assert session_scope("direct:unknown") == ("public", "")
+
+
+def test_manual_prices_and_historical_snapshot(tmp_path):
+    store = BillingStore(tmp_path)
+    cfg = {"billing_cache_hit": 0, "billing_cache_miss": 10, "billing_output": 20}
+    first = BillingMeter(store, "other", "key", "https://example.com", cfg)
+    second = BillingMeter(store, "other", "key", "https://example.com", {**cfg, "billing_output": 40})
+    with billing_scope("group", "g", "answer"):
+        for meter in (first, second):
+            with meter.attempt("model") as attempt:
+                attempt.finish(usage={"prompt_tokens": 1000, "completion_tokens": 1000})
+    rows = store.query(group_by="detail")["items"]
+    assert {row["pricing"]["output"] for row in rows} == {"20", "40"}
+    assert {Decimal(row["cost"]) for row in rows} == {Decimal("0.03"), Decimal("0.05")}
+    assert Decimal(store.scope_total("group", "g", "", "")) == Decimal("0.08")
+
+
+def test_unpriced_and_truncated_jsonl(tmp_path):
+    store = BillingStore(tmp_path)
+    meter = BillingMeter(store, "other", "secret", "https://example.com")
+    with meter.attempt("m") as call:
+        call.finish(usage={"prompt_tokens": 100, "completion_tokens": 10})
+    path = next(tmp_path.glob("*.jsonl"))
+    with path.open("a") as stream:
+        stream.write('{"broken":')
+    with meter.attempt("m") as call:
+        call.finish(usage={"prompt_tokens": 100, "completion_tokens": 10})
+    result = store.query(group_by="detail")
+    assert result["requests"] == 2 and result["unpriced"] == 2
+    assert Decimal(result["cost"]) == 0

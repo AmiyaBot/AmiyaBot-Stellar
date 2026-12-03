@@ -690,7 +690,8 @@ async def _rebuild_models(context: AppContext, *, force_default: bool) -> None:
 async def _rebuild_stickers(context: AppContext) -> None:
     billing = getattr(context, "billing", None)
     client = (
-        _build_sticker_llm(context.settings, billing=billing) if billing is not None else _build_sticker_llm(context.settings)
+        _build_sticker_llm(context.settings, billing=billing)
+        if billing is not None else _build_sticker_llm(context.settings)
     )
     previous = context.sticker_llm
     context.sticker_llm = client
