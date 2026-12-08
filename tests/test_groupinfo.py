@@ -251,3 +251,75 @@ async def test_detail_without_bot_state_api() -> None:
     assert data["name"] == "读书分享会"
     assert data["bot"] == {}
     assert "机器人状态接口" in error
+
+
+class _StateAPI:
+    """只实现 bot_state 的适配器：在群状态判定只看这一个接口。"""
+
+    def __init__(self, state: Any) -> None:
+        self._state = state
+        self.calls = 0
+
+    async def get_group_bot_state(self, group_id: str) -> Any:
+        self.calls += 1
+        if isinstance(self._state, Exception):
+            raise self._state
+        return self._state
+
+
+@pytest.mark.asyncio
+async def test_membership_true_when_bot_state_has_identity() -> None:
+    cache = GroupInfoCache()
+    cache.bind(_StateAPI(BOT_STATE))
+
+    state, reason = await cache.membership("g1")
+
+    assert state is True and reason == ""
+
+
+@pytest.mark.asyncio
+async def test_membership_false_when_platform_says_not_member() -> None:
+    """「机器人非群成员」是官方发送接口的明确措辞：可以据此标「已退群」。"""
+    cache = GroupInfoCache()
+    cache.bind(_StateAPI({"code": 40034101, "message": "机器人非群成员"}))
+
+    state, reason = await cache.membership("g1")
+
+    assert state is False
+    assert "40034101" in reason
+
+
+@pytest.mark.asyncio
+async def test_membership_unknown_on_permission_or_timeout() -> None:
+    """没白名单（11253）与超时都判不出来，不能误报「已退群」。"""
+    cache = GroupInfoCache()
+    cache.bind(_StateAPI({"code": 11253, "message": "应用无接口访问权限"}))
+    state, _reason = await cache.membership("g1")
+    assert state is None
+
+    other = GroupInfoCache()
+    other.bind(_StateAPI(TimeoutError("slow")))
+    state, _reason = await other.membership("g2")
+    assert state is None
+
+
+@pytest.mark.asyncio
+async def test_membership_unknown_when_state_is_empty() -> None:
+    cache = GroupInfoCache()
+    cache.bind(_StateAPI({}))
+    state, reason = await cache.membership("g1")
+    assert state is None and "为空" in reason
+
+
+@pytest.mark.asyncio
+async def test_membership_is_cached_and_batchable() -> None:
+    cache = GroupInfoCache()
+    api = _StateAPI(BOT_STATE)
+    cache.bind(api)
+
+    assert await cache.membership_many(["g1", "g1", "g2"]) == {"g1": True, "g2": True}
+    assert api.calls == 2, "同一个群重复问只打一次接口"
+
+    api.calls = 0
+    assert await cache.membership("g1") == (True, "")
+    assert api.calls == 0, "缓存期内不再请求"

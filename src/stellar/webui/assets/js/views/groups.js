@@ -184,10 +184,26 @@
           if (!selected.value && data.groups?.length) selected.value = data.groups[0].id;
           if (isDefault.value) globalDraft.value = { ...(data.ambient?.global || {}) };
           else if (detail.value?.group === selected.value) draft.value = { ...(detail.value?.overrides || {}) };
+          // 在群状态单独请求：不拖慢列表首屏，标记到了再染红
+          loadMembership();
         } catch (err) {
           error.value = String(err);
         } finally {
           loading.value = false;
+        }
+      }
+
+      async function loadMembership() {
+        const ids = allGroups.value.map((item) => item.id).slice(0, 24);
+        if (!ids.length) return;
+        try {
+          const { data } = await S.request(`/api/groups/membership?ids=${encodeURIComponent(ids.join(","))}`);
+          const states = data.states || {};
+          for (const item of allGroups.value) {
+            if (Object.prototype.hasOwnProperty.call(states, item.id)) item.in_group = states[item.id];
+          }
+        } catch (err) {
+          // 只影响「已退群」标记：判不出来就不标，不打断列表
         }
       }
 
@@ -385,7 +401,29 @@
         }
       }
 
-      // ---------------------------------------------------------- 记忆与风格
+      // ---------------------------------------------------------- 记忆与风格与删除
+
+      async function deleteGroup() {
+        if (!selected.value || saving.value) return;
+        const target = selected.value;
+        saving.value = true;
+        try {
+          const { status, data } = await S.request("/api/groups/delete", {
+            method: "POST",
+            body: JSON.stringify({ group: target }),
+          });
+          if (status === 401) return;
+          if (!data.ok) return S.toast("没删掉", "error", data.message || `HTTP ${status}`);
+          if (data.view) view.value = data.view;
+          if (selected.value === target) selected.value = "";
+          else await load();
+          S.toast("已删除这个群", "success", "模型绑定、分群覆盖、群风格与群记忆已清理");
+        } catch (err) {
+          S.toast("没删掉", "error", String(err));
+        } finally {
+          saving.value = false;
+        }
+      }
 
       async function resetArchive(kind) {
         if (!selected.value) return;
@@ -473,8 +511,9 @@
         draft, globalDraft, advancedOpen, styleOpen,
         groups, presets, fields, coreFields, advancedFields, filtered, isDefault, editable,
         dirtyCount, presetOptions, valueOf, isOverridden,
-        load, refresh, selectGroup, saveGroupAmbient, saveGlobalAmbient, resetGlobalAmbient,
+        load, refresh, loadMembership, selectGroup, saveGroupAmbient, saveGlobalAmbient, resetGlobalAmbient,
         resetGroupAmbient, toggleField, setField, setPreset, setActivePreset, resetArchive,
+        deleteGroup,
         addManualGroup, avatarText, info, botState, infoTags, fmtJoined,
         styleInfo, styleSurface, styleTraits, notes,
         S,
@@ -512,25 +551,30 @@
               v-for="group in filtered"
               :key="group.id"
               class="gm-item"
-              :class="{ 'is-active': group.id === selected }"
+              :class="{ 'is-active': group.id === selected, 'is-left': group.in_group === false }"
               role="button"
               tabindex="0"
               :aria-current="group.id === selected ? 'true' : undefined"
+              :title="group.in_group === false ? '机器人已不在这个群' : ''"
               @click="selectGroup(group.id)"
               @keydown.enter.prevent="selectGroup(group.id)"
               @keydown.space.prevent="selectGroup(group.id)"
             >
-              <div class="gm-avatar">{{ avatarText(group.id) }}</div>
+              <div class="gm-avatar" :class="{ 'is-left': group.in_group === false }">{{ avatarText(group.id) }}</div>
               <div class="gm-item-main">
                 <div class="gm-item-row">
                   <span class="gm-item-title truncate">{{ S.groupLabel(group.id) }}</span>
-                  <n-tag v-if="group.override_count" size="tiny" :bordered="false" type="info">
+                  <n-tag v-if="group.in_group === false" size="tiny" type="error" :bordered="false">已退群</n-tag>
+                  <n-tag v-else-if="group.override_count" size="tiny" :bordered="false" type="info">
                     {{ group.override_count }}
                   </n-tag>
                 </div>
                 <div class="gm-item-sub">
-                  <span>{{ group.preset ? group.preset_name : '默认组合' }}</span>
-                  <span v-if="group.messages"> · {{ S.fmtNumber(group.messages) }} 条</span>
+                  <span v-if="group.in_group === false" class="gm-left-note">机器人已不在群内</span>
+                  <template v-else>
+                    <span>{{ group.preset ? group.preset_name : '默认组合' }}</span>
+                    <span v-if="group.messages"> · {{ S.fmtNumber(group.messages) }} 条</span>
+                  </template>
                 </div>
               </div>
             </div>
@@ -595,11 +639,12 @@
             <n-card size="small" class="gm-head-card">
               <template #header>
                 <div class="gm-head">
-                  <div class="gm-avatar is-large">{{ avatarText(selected) }}</div>
+                  <div class="gm-avatar is-large" :class="{ 'is-left': detail.in_group === false }">{{ avatarText(selected) }}</div>
                   <div class="gm-head-text">
                     <div class="gm-head-title">{{ S.groupLabel(selected) }}</div>
                     <div class="mono muted" style="font-size: 11px">{{ selected }}</div>
                     <div class="row row-wrap" style="gap: 6px; margin-top: 4px">
+                      <n-tag v-if="detail.in_group === false" size="tiny" type="error" :bordered="false">机器人已退群</n-tag>
                       <n-tag v-for="tag in infoTags" :key="tag.label" size="tiny" :type="tag.type" :bordered="false">
                         {{ tag.label }}
                       </n-tag>
@@ -608,8 +653,36 @@
                 </div>
               </template>
               <template #header-extra>
-                <n-button quaternary size="tiny" :loading="detailLoading" @click="refresh">刷新</n-button>
+                <div class="row" style="gap: 8px">
+                  <n-popconfirm @positive-click="deleteGroup">
+                    <template #trigger>
+                      <n-button size="tiny" quaternary type="error">删除这个群</n-button>
+                    </template>
+                    删除后不可撤销：模型绑定、分群接话覆盖、群风格与群记忆都会一起清掉。
+                  </n-popconfirm>
+                  <n-button quaternary size="tiny" :loading="detailLoading" @click="refresh">刷新</n-button>
+                </div>
               </template>
+
+              <n-alert
+                v-if="detail.in_group === false"
+                type="error"
+                :bordered="false"
+                title="机器人已不在这个群"
+                style="margin-bottom: 10px"
+              >
+                <div class="row-between" style="gap: 12px; align-items: center; flex-wrap: wrap">
+                  <span style="font-size: 12.5px">
+                    它收不到这里的消息，也不会再回复。可以删掉这个群：解绑模型组合，并清掉分群覆盖、群风格与群记忆。
+                  </span>
+                  <n-popconfirm @positive-click="deleteGroup">
+                    <template #trigger>
+                      <n-button size="small" type="error" secondary>删除这个群</n-button>
+                    </template>
+                    删除后不可撤销：模型绑定、分群接话覆盖、群风格与群记忆都会一起清掉。
+                  </n-popconfirm>
+                </div>
+              </n-alert>
 
               <n-alert v-if="detail.info_error" type="warning" :bordered="false" style="margin-bottom: 10px">
                 {{ detail.info_error }}

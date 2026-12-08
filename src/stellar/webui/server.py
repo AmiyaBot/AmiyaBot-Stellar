@@ -96,6 +96,9 @@ _ASSET_TYPES = {
     ".woff2": "font/woff2",
 }
 MAX_BODY_BYTES = 512 * 1024
+# 群列表一次最多探测多少个群的「在群状态」：bot_state 是 30 QPM，多出来的群不探测，
+# 页面显示未知（不误标），点进详情再按单个群判定。
+GROUP_PROBE_LIMIT = 24
 MAX_STICKER_BODY_BYTES = 64 * 1024 * 1024
 MAX_STICKER_BYTES = 2 * 1024 * 1024
 MAX_STICKER_FILES = 50
@@ -122,6 +125,7 @@ _POST_ROUTES = (
     "/api/profiles/save",
     "/api/profiles/test",
     "/api/groups/ambient",
+    "/api/groups/delete",
     "/api/records/clear",
     "/api/kb/reset",
     "/api/style/reset",
@@ -1390,6 +1394,10 @@ class _State:
                 }
             )
         groups.sort(key=lambda item: (-item["messages"], item["id"]))
+        # 在群状态不在这里探测：15 个群就要问 15 次 bot_state，列表会被网络拖住。
+        # 前端加载后再单独请求 /api/groups/membership，标记到了就染红。
+        for item in groups:
+            item["in_group"] = None
 
         raw, _err = _parse_raw(self.read_text()[0])
         ambient = _ambient_from_raw(raw)
@@ -1418,6 +1426,17 @@ class _State:
             },
         }
 
+    def group_membership(self, group_ids: list[str]) -> dict[str, Any]:
+        """批量判断机器人在不在群：只返回判得出来的项，``None`` 的群不进结果。"""
+        directory = self.group_directory
+        if directory is None:
+            return {"ok": True, "states": {}, "error": "在群状态解析不可用（控制台未连上机器人）"}
+        try:
+            states, error = directory.membership(group_ids[:GROUP_PROBE_LIMIT])
+        except Exception as exc:  # 展示层失败不该让请求 500
+            return {"ok": True, "states": {}, "error": f"在群状态解析失败（{type(exc).__name__}）"}
+        return {"ok": True, "states": states, "error": error}
+
     def group_detail(self, group_id: str) -> tuple[int, dict[str, Any]]:
         """单个群：实时档案 + 模型绑定 + 接话覆盖 + 风格/记忆明细。"""
         target = str(group_id or "").strip()
@@ -1441,6 +1460,8 @@ class _State:
         raw, _err = _parse_raw(self.read_text()[0])
         ambient = _ambient_from_raw(raw)
         effective = store.ambient_for(target).model_dump() if store is not None else ambient.model_dump()
+        # None = 判不出来（无权限 / 超时），页面只对 False 做「已退群」处理
+        in_group = info.get("in_group") if isinstance(info, dict) else None
 
         style = self._archive_snapshot("style")
         style_item = next(
@@ -1474,6 +1495,7 @@ class _State:
             "group": target,
             "info": info,
             "info_error": info_error,
+            "in_group": in_group,
             "preset": preset,
             "preset_name": preset_names.get(preset, preset) or "默认模型",
             "presets": profile["presets"],
@@ -1514,6 +1536,64 @@ class _State:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"写盘失败：{exc}"}
         _log.info(f"group ambient saved group={group[:8]}… fields={len(saved)}")
         return HTTPStatus.OK, {"ok": True, "group": group, "overrides": saved, "view": self.groups_view()}
+
+    def delete_group(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """从群聊管理里删掉一个群：解绑模型组合、清分群覆盖、清风格与记忆。
+
+        顺序是「先动配置，再动档案」：解绑失败就整体中止，避免出现
+        「绑定还在、档案没了」的半删状态。档案删除失败只记录，列表里会继续显示该群。
+        """
+        group = str(payload.get("group") or "").strip()
+        if not group:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少群标识"}
+
+        profile = self._group_profile()
+        unbound = False
+        if group in profile["bindings"]:
+            next_bindings = [
+                {"group": item, "preset": preset}
+                for item, preset in profile["bindings"].items()
+                if item != group
+            ]
+            status, body = self.save_profiles({"bindings": next_bindings})
+            if status != HTTPStatus.OK or not body.get("ok"):
+                return status, {
+                    "ok": False,
+                    "message": body.get("message") or "解除模型绑定失败，未删除",
+                    "issues": body.get("issues") or [],
+                }
+            unbound = True
+
+        store = self.group_config
+        cleared = False
+        if store is not None:
+            try:
+                cleared = store.clear(group)
+            except OSError as exc:
+                return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"删分群覆盖失败：{exc}"}
+
+        removed: dict[str, bool] = {}
+        for name in ("style", "kb"):
+            source = self.sources.get(name)
+            if source is None or source.reset is None:
+                continue
+            try:
+                removed[name] = bool(source.reset(group))
+            except Exception as exc:  # 档案删除失败不该让请求 500，列表里会继续显示
+                _log.warning(f"group archive reset failed name={name} group={group[:8]}… err={exc}")
+                removed[name] = False
+
+        _log.info(
+            f"group deleted group={group[:8]}… unbound={unbound} overrides={cleared} archives={removed}"
+        )
+        return HTTPStatus.OK, {
+            "ok": True,
+            "group": group,
+            "unbound": unbound,
+            "cleared_overrides": cleared,
+            "archives": removed,
+            "view": self.groups_view(),
+        }
 
     def _style_groups(self) -> list[dict[str, Any]]:
         """群风格已记录的群（按活跃度排序）；没装配风格组件时为空。"""
@@ -1996,6 +2076,10 @@ class _Handler(BaseHTTPRequestHandler):
             group = (query.get("group") or [""])[0]
             status, body = self.state.group_detail(group)
             self._json(status, body)
+        elif route == "/api/groups/membership":
+            raw_ids = (query.get("ids") or [""])[0]
+            ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:GROUP_PROBE_LIMIT]
+            self._json(HTTPStatus.OK, self.state.group_membership(ids))
         elif route == "/api/group-names":
             raw_ids = (query.get("ids") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:50]
@@ -2071,6 +2155,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/groups/ambient":
             status, body = self.state.save_group_ambient(payload)
+            self._json(status, body)
+            return
+        if route == "/api/groups/delete":
+            status, body = self.state.delete_group(payload)
             self._json(status, body)
             return
         if route == "/api/profiles/save":

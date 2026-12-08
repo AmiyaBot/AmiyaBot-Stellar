@@ -484,6 +484,15 @@ body {
   background: color-mix(in srgb, var(--accent) 14%, var(--surface));
   border-color: var(--accent);
 }
+/* 已退群：红边 + 红底 + 红字，列表里一眼能挑出来（覆盖 is-active 的主题色） */
+.gm-item.is-left {
+  border-color: var(--danger);
+  border-left-width: 3px;
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+}
+.gm-item.is-left .gm-item-title { color: var(--danger); }
+.gm-left-note { color: var(--danger); font-weight: 560; }
+.gm-avatar.is-left { background: var(--danger-bg); color: var(--danger); }
 .gm-avatar {
   flex: none;
   width: 34px;

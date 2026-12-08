@@ -92,7 +92,7 @@ src/stellar/
 │       ├── channel.py   回复通道 + 按钮事件回应
 │       ├── chain.py     正文 / @ / 内联键盘的构造
 │       ├── state.py     群维度配置探测与缓存
-│       ├── groupinfo.py 群名称 / 群档案解析与缓存（控制台展示）
+│       ├── groupinfo.py 群名称 / 群档案 / 在群状态解析与缓存（控制台展示）
 │       └── payload.py   事件体归一化
 ├── agent/
 │   ├── agent.py         多轮工具调用循环 + 各类降级

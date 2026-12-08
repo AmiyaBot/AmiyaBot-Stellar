@@ -68,7 +68,7 @@
 | HTTP 报文采集（URL / 状态 / 头 / 体、打码与截断） | `ARCHITECTURE.md` §核心契约 | `test_wire.py` |
 | 控制台 | `OPERATIONS.md` §配置控制台、`CONFIGURATION.md` §控制台前端 | `test_webui.py` |
 | 群内状态探测与主动消息 | `BEHAVIOR.md` §6 | `test_group_state.py` |
-| 群名称解析与群档案 | `OPERATIONS.md` §配置控制台 | `test_groupinfo.py` |
+| 群名称 / 群档案 / 在群状态 | `OPERATIONS.md` §配置控制台 | `test_groupinfo.py` |
 | 框架胶水层 | `UPSTREAM.md` | `test_qq_glue.py` |
 | 日志格式 | — | `test_logging.py` |
 

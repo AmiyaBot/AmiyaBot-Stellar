@@ -1306,3 +1306,104 @@ def test_group_overrides_reject_global_only_and_invalid(work_dir: Path) -> None:
 
     status, body = state.save_group_ambient({"group": "", "values": {}})
     assert status == 400
+
+
+# ---------------------------------------------------------------------------
+# 已退群标记与删除群
+# ---------------------------------------------------------------------------
+
+BOUND_SAMPLE = SAMPLE + """
+profiles:
+  items:
+    - id: m1
+      name: M1
+      llm:
+        provider: deepseek
+        model: "deepseek-chat"
+  role_presets:
+    - id: p1
+      name: P1
+      roles:
+        chat: m1
+  active: p1
+  bindings:
+    - group: g1
+      preset: p1
+"""
+
+
+class _GroupDirectory:
+    """控制台线程看到的群目录替身：群名与在群状态都由用例直接给。"""
+
+    error = ""
+
+    def __init__(self, states: dict[str, bool | None]) -> None:
+        self._states = states
+
+    def resolve(self, ids):
+        return {}, ""
+
+    def membership(self, ids):
+        return {item: value for item, value in self._states.items() if item in ids and value is not None}, ""
+
+
+def test_group_membership_reports_left_group(work_dir: Path) -> None:
+    """在群状态单独成接口：列表首屏不等它，标记到了再染红。"""
+    from stellar.config import AmbientConfig, GroupConfigStore
+
+    state = _state(_write(work_dir))
+    state.group_config = GroupConfigStore(work_dir / "group-config", AmbientConfig())
+    state.save_group_ambient({"group": "g1", "values": {"cooldown_s": 60.0}})
+    state.group_directory = _GroupDirectory({"g1": False})
+
+    assert state.group_membership(["g1"]) == {"ok": True, "states": {"g1": False}, "error": ""}
+    # 列表接口不下结论，避免被网络拖住
+    assert state.groups_view()["groups"][0]["in_group"] is None
+
+
+def test_group_membership_keeps_unknown_unknown(work_dir: Path) -> None:
+    """没白名单/超时时判不出来：前端不能把它当「已退群」染红。"""
+    from stellar.config import AmbientConfig, GroupConfigStore
+
+    state = _state(_write(work_dir))
+    state.group_config = GroupConfigStore(work_dir / "group-config", AmbientConfig())
+    state.save_group_ambient({"group": "g1", "values": {"cooldown_s": 60.0}})
+    state.group_directory = _GroupDirectory({"g1": None})
+
+    assert state.group_membership(["g1"])["states"] == {}
+
+
+def test_delete_group_clears_binding_overrides_and_archives(work_dir: Path) -> None:
+    from stellar.config import AmbientConfig, GroupConfigStore
+
+    path = _write(work_dir, BOUND_SAMPLE)
+    state = _state(path)
+    state.group_config = GroupConfigStore(work_dir / "group-config", AmbientConfig())
+    state.group_config.save_ambient("g1", {"cooldown_s": 60.0})
+
+    calls: list[tuple[str, str]] = []
+
+    def reset(name):
+        return lambda group: calls.append((name, group)) or True
+
+    state.sources.update(
+        {
+            "style": console.PageSource(snapshot=lambda: {"groups": []}, reset=reset("style")),
+            "kb": console.PageSource(snapshot=lambda: {"groups": []}, reset=reset("kb")),
+        }
+    )
+
+    status, body = state.delete_group({"group": "g1"})
+
+    assert status == 200 and body["ok"] is True
+    assert body["unbound"] is True and body["cleared_overrides"] is True
+    assert body["view"]["groups"] == []
+    assert ("style", "g1") in calls and ("kb", "g1") in calls
+    assert state.group_config.groups() == []
+    assert "bindings" not in path.read_text(encoding="utf-8") or "g1" not in path.read_text(encoding="utf-8")
+
+
+def test_delete_group_requires_id(work_dir: Path) -> None:
+    state = _state(_write(work_dir))
+    status, body = state.delete_group({"group": " "})
+    assert status == 400 and body["ok"] is False
