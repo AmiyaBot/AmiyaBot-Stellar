@@ -576,6 +576,7 @@
           split_ratio: "分条比例",
           question_ratio: "问句比例",
           exclaim_ratio: "感叹比例",
+          newline_ratio: "换行比例",
         };
         return Object.entries(surface).map(([key, value]) => ({
           label: labels[key] || key,
@@ -584,7 +585,14 @@
       });
       const styleTraits = computed(() => {
         const traits = styleInfo.value.traits || {};
-        const labels = { address: "称呼", catchphrase: "口头语", tone: "语气", topic: "话题" };
+        const labels = {
+          address: "称呼",
+          catchphrase: "口头语",
+          tone: "语气",
+          topic: "话题",
+          calls: "召唤词",
+          fillers: "语气词",
+        };
         return Object.entries(traits)
           .map(([key, items]) => ({ key, label: labels[key] || key, items: items || [] }))
           .filter((bucket) => bucket.items.length);
