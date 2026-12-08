@@ -1,42 +1,189 @@
 /* ==========================================================================
-   群配置：把群绑到「角色配置预设」上，而不是单个模型。
-   模型与组合在「模型配置」页维护；这里只决定哪个群用哪套组合。
-   没有绑定的群用「默认组合」；默认组合没设时，直接用「默认模型配置」对话。
+   群聊管理：左侧群列表、右侧当前群。
+   一个群能配四件事：用哪套模型组合、接话倾向（本页的覆盖值）、群风格、群记忆。
+   接话参数的全局默认留在「所有群」这一项；单个群只记录**显式改过**的字段，
+   删掉覆盖即恢复继承——这与 data/group-config 的存储约定一致。
    ========================================================================== */
 
 (() => {
   "use strict";
 
-  const { ref, computed, onMounted } = Vue;
+  const { ref, computed, watch, onMounted } = Vue;
   const S = window.Stellar;
+
+  const SETTING_LABELS = {
+    all: "全部消息",
+    only_mention: "仅 @ 机器人",
+    mention_and_context: "@ 与上下文",
+  };
+  const ROLE_LABELS = { member: "普通成员", owner: "群主", admin: "管理员" };
+  const PRESET_NONE = "";
+
+  // 单字段控件：值、是否被本群覆盖、以及「覆盖 / 恢复继承」的切换都在这一行里
+  const GmField = {
+    name: "GmField",
+    props: {
+      field: { type: Object, required: true },
+      value: { default: null },
+      overridden: { type: Boolean, default: false },
+      toggleable: { type: Boolean, default: true },
+    },
+    emits: ["update:value", "toggle"],
+    computed: {
+      numeric() {
+        const parsed = Number(this.value);
+        return Number.isFinite(parsed) ? parsed : null;
+      },
+      text() {
+        return this.value === null || this.value === undefined ? "" : String(this.value);
+      },
+      tags() {
+        return Array.isArray(this.value) ? this.value : [];
+      },
+    },
+    template: `
+      <div class="gm-field" :class="{ 'is-inherited': toggleable && !overridden }">
+        <div class="gm-field-head">
+          <span class="gm-field-label">{{ field.label }}</span>
+          <span class="gm-field-key mono">{{ field.key }}</span>
+          <button
+            v-if="toggleable"
+            type="button"
+            class="gm-field-toggle"
+            @click="$emit('toggle')"
+          >{{ overridden ? '恢复继承' : '单独设置' }}</button>
+          <span v-else-if="field.unit" class="gm-field-unit">{{ field.unit }}</span>
+        </div>
+        <div class="gm-field-control">
+          <n-switch
+            v-if="field.kind === 'bool'"
+            :value="Boolean(value)"
+            :disabled="!overridden && toggleable"
+            @update:value="(v) => $emit('update:value', v)"
+          />
+          <div v-else-if="field.kind === 'int' || field.kind === 'float'" class="row" style="gap: 6px">
+            <n-input-number
+              :value="numeric"
+              :min="field.min ?? undefined"
+              :max="field.max ?? undefined"
+              :step="field.step || (field.kind === 'int' ? 1 : 0.1)"
+              :show-button="false"
+              :disabled="!overridden && toggleable"
+              :style="{ flex: 1, minWidth: 0 }"
+              @update:value="(v) => { if (v !== null) $emit('update:value', v); }"
+            />
+            <span v-if="field.unit" class="muted" style="flex: none">{{ field.unit }}</span>
+          </div>
+          <n-dynamic-tags
+            v-else-if="field.kind === 'tags'"
+            :value="tags"
+            :disabled="!overridden && toggleable"
+            style="width: 100%"
+            @update:value="(v) => $emit('update:value', v)"
+          />
+          <n-input
+            v-else
+            :value="text"
+            :placeholder="field.placeholder || ''"
+            :disabled="!overridden && toggleable"
+            spellcheck="false"
+            autocomplete="off"
+            @update:value="(v) => $emit('update:value', v)"
+          />
+        </div>
+      </div>
+    `,
+  };
 
   const StGroupsView = {
     name: "StGroupsView",
+    components: { GmField },
     setup() {
       const view = ref(null);
+      const detail = ref(null);
       const loading = ref(true);
-      const error = ref("");
+      const detailLoading = ref(false);
       const saving = ref(false);
+      const error = ref("");
+      const query = ref("");
+      const selected = ref("");
+      const manualOpenid = ref("");
+      // 手填 openid 打开的群：本地先占一个位置，保存覆盖后才会出现在后端列表里
+      const extraGroups = ref([]);
+      // 本群显式覆盖（与后端 overrides 同构）；空表 = 全部继承
+      const draft = ref({});
+      // 全局默认的草稿：只用来显示与保存，不参与任何合并
+      const globalDraft = ref({});
+      const advancedOpen = ref(false);
+      const styleOpen = ref(false);
 
-      // 初值用 null：空串在 naive 里算「已选中一个空值」，占位提示不会显示
-      const newGroup = ref(null);
-      const newPreset = ref(null);
-      const manualGroup = ref("");
+      const groups = computed(() => view.value?.groups || []);
+      const allGroups = computed(() => {
+        const ids = new Set(groups.value.map((item) => item.id));
+        return [...groups.value, ...extraGroups.value.filter((item) => !ids.has(item.id))];
+      });
+      const presets = computed(() => view.value?.presets || []);
+      const fields = computed(() => detail.value?.ambient?.fields || view.value?.ambient?.fields || []);
+      const isDefault = computed(() => selected.value === "");
+      const editable = computed(() => Boolean(view.value?.ambient?.editable));
+
+      const filtered = computed(() => {
+        const needle = query.value.trim().toLowerCase();
+        if (!needle) return allGroups.value;
+        return allGroups.value.filter(
+          (item) =>
+            item.id.toLowerCase().includes(needle) ||
+            String(S.groupLabel(item.id)).toLowerCase().includes(needle),
+        );
+      });
+
+      // 主开关之外的参数折叠起来：一屏放得下「频率」，细调才展开
+      const coreKeys = ["enabled", "observe_only", "cooldown_s", "quota_per_hour", "quota_per_day", "join_confidence"];
+      const coreFields = computed(() => fields.value.filter((field) => coreKeys.includes(field.key)));
+      const advancedFields = computed(() => fields.value.filter((field) => !coreKeys.includes(field.key)));
+
+      const dirtyCount = computed(() => {
+        const base = isDefault.value ? view.value?.ambient?.global || {} : detail.value?.overrides || {};
+        const current = isDefault.value ? globalDraft.value : draft.value;
+        const keys = new Set([...Object.keys(base), ...Object.keys(current)]);
+        let count = 0;
+        for (const key of keys) {
+          if (JSON.stringify(base[key] ?? null) !== JSON.stringify(current[key] ?? null)) count += 1;
+        }
+        return count;
+      });
+
+      function presetOptions() {
+        return [
+          { value: PRESET_NONE, label: "不指定：用默认组合" },
+          ...presets.value.map((item) => ({ value: item.id, label: item.name || item.id })),
+        ];
+      }
+
+      function valueOf(field) {
+        if (isDefault.value) return globalDraft.value[field.key];
+        if (Object.prototype.hasOwnProperty.call(draft.value, field.key)) return draft.value[field.key];
+        return detail.value?.ambient?.effective?.[field.key];
+      }
+
+      function isOverridden(field) {
+        return Object.prototype.hasOwnProperty.call(draft.value, field.key);
+      }
 
       async function load() {
         loading.value = true;
         try {
-          const { data } = await S.request("/api/profiles");
+          const { data } = await S.request("/api/groups");
           if (!data.ok) {
-            error.value = data.message || "读取群配置失败";
+            error.value = data.message || "读取群聊配置失败";
             return;
           }
           view.value = data;
           error.value = "";
-          S.needGroupNames([
-            ...(data.bindings || []).map((item) => item.group),
-            ...(data.style_groups || []).map((item) => item.id),
-          ]);
+          S.needGroupNames((data.groups || []).map((item) => item.id));
+          if (!selected.value && data.groups?.length) selected.value = data.groups[0].id;
+          if (isDefault.value) globalDraft.value = { ...(data.ambient?.global || {}) };
+          else if (detail.value?.group === selected.value) draft.value = { ...(detail.value?.overrides || {}) };
         } catch (err) {
           error.value = String(err);
         } finally {
@@ -44,219 +191,594 @@
         }
       }
 
-      onMounted(load);
-
-      const presets = computed(() => view.value?.role_presets || []);
-      const bindings = computed(() => view.value?.bindings || []);
-      const activeId = computed(() => view.value?.active || "");
-
-      function presetName(id) {
-        if (!id) return "默认模型";
-        const hit = presets.value.find((item) => item.id === id);
-        return hit ? hit.name || hit.id : id;
+      async function loadDetail(group) {
+        if (!group) return;
+        detailLoading.value = true;
+        try {
+          const { data } = await S.request(`/api/groups/detail?group=${encodeURIComponent(group)}`);
+          if (!data.ok) {
+            detail.value = null;
+            error.value = data.message || "读取这个群的配置失败";
+            return;
+          }
+          detail.value = data;
+          draft.value = { ...(data.overrides || {}) };
+          if (data.info?.name) S.store.groupNames[group] = data.info.name;
+          error.value = "";
+        } catch (err) {
+          detail.value = null;
+          error.value = String(err);
+        } finally {
+          detailLoading.value = false;
+        }
       }
 
-      const activeName = computed(() => presetName(activeId.value));
+      function selectGroup(id) {
+        selected.value = id;
+      }
 
-      // 空列表要说清是「没有记录过群」还是「记录过的都绑完了」
-      const groupPlaceholder = computed(() => {
-        if ((view.value?.style_groups || []).length) return "所有已记录的群都绑定过了";
-        return "群风格还没有记录任何群";
+      watch(selected, (id) => {
+        if (!id) {
+          detail.value = null;
+          draft.value = {};
+          globalDraft.value = { ...(view.value?.ambient?.global || {}) };
+          return;
+        }
+        loadDetail(id);
       });
 
-      const presetOptions = computed(() => [
-        { value: "", label: "不指定：直接用默认模型" },
-        ...presets.value.map((item) => ({ value: item.id, label: item.name || item.id })),
-      ]);
+      onMounted(load);
 
-      // 「群风格」记录过的群里还没绑定的那些：避免手填错 openid
-      const freeGroups = computed(() => {
-        const taken = new Set(bindings.value.map((item) => item.group));
-        return (view.value?.style_groups || [])
-          .filter((item) => !taken.has(item.id))
-          .map((item) => ({
-            value: item.id,
-            label: [S.groupLabel(item.id), item.level_text, item.messages ? `${item.messages} 条` : ""]
-              .filter(Boolean)
-              .join(" · "),
-          }));
-      });
+      async function refresh() {
+        await load();
+        if (selected.value) await loadDetail(selected.value);
+      }
 
-      async function save(patch, text) {
-        if (saving.value) return false;
+      // ---------------------------------------------------------- 保存
+
+      function saveToast(title, detailText) {
+        S.toast(title, "success", detailText || "");
+      }
+
+      async function saveGroupAmbient() {
+        if (saving.value || !selected.value) return;
         saving.value = true;
         try {
-          const { status, data } = await S.request("/api/profiles/save", {
+          const { status, data } = await S.request("/api/groups/ambient", {
             method: "POST",
-            body: JSON.stringify(patch),
+            body: JSON.stringify({ group: selected.value, values: draft.value }),
           });
-          if (status === 401) return false;
-          if (!data.ok) {
-            const first = (data.issues || [])[0];
-            S.toast(
-              "群配置没保存",
-              "error",
-              first ? `${first.path ? `${first.path}：` : ""}${first.message}` : data.message,
-            );
-            return false;
-          }
-          view.value = data.view;
-          if (data.changed) S.toast(text || "已保存", "success", data.backup ? "备份在 config.yaml.bak" : "");
-          await S.bootstrap();
-          return true;
+          if (status === 401) return;
+          if (!data.ok) return S.toast("群聊配置没保存", "error", data.message || `HTTP ${status}`);
+          view.value = data.view || view.value;
+          draft.value = { ...(data.overrides || {}) };
+          if (detail.value) detail.value.overrides = { ...(data.overrides || {}) };
+          await loadDetail(selected.value);
+          saveToast(
+            Object.keys(draft.value).length ? "已保存这个群的接话配置" : "已恢复全部继承",
+            `${Object.keys(draft.value).length} 项覆盖 · 立即生效`,
+          );
         } catch (err) {
-          S.toast("群配置没保存", "error", String(err));
-          return false;
+          S.toast("群聊配置没保存", "error", String(err));
         } finally {
           saving.value = false;
         }
       }
 
+      async function saveGlobalAmbient() {
+        if (saving.value) return;
+        const base = view.value?.ambient?.global || {};
+        const values = {};
+        for (const [key, value] of Object.entries(globalDraft.value)) {
+          if (JSON.stringify(value ?? null) !== JSON.stringify(base[key] ?? null)) values[`ambient.${key}`] = value;
+        }
+        if (!Object.keys(values).length) return S.toast("没有改动", "info");
+        saving.value = true;
+        try {
+          const { status, data } = await S.request("/api/save", {
+            method: "POST",
+            body: JSON.stringify({ values, servers: undefined, force: false }),
+          });
+          if (status === 401) return;
+          if (status === 422) {
+            const first = (data.issues || [])[0];
+            return S.toast("默认值没保存", "error", first ? `${first.path}：${first.message}` : data.message);
+          }
+          if (!data.ok) return S.toast("默认值没保存", "error", data.message || `HTTP ${status}`);
+          await S.bootstrap();
+          await load();
+          await S.toast("已保存全局默认", "success", "没单独设置的群按这个生效");
+        } catch (err) {
+          S.toast("默认值没保存", "error", String(err));
+        } finally {
+          saving.value = false;
+        }
+      }
+
+      function resetGlobalAmbient() {
+        globalDraft.value = { ...(view.value?.ambient?.global || {}) };
+        S.toast("已恢复成文件里的值", "info");
+      }
+
+      function toggleField(field) {
+        if (isDefault.value) return;
+        if (Object.prototype.hasOwnProperty.call(draft.value, field.key)) {
+          const next = { ...draft.value };
+          delete next[field.key];
+          draft.value = next;
+          return;
+        }
+        // 单独设置时以「当前生效值」为起点：从继承值开始改，不会跳变
+        draft.value = { ...draft.value, [field.key]: detail.value?.ambient?.effective?.[field.key] ?? null };
+      }
+
+      function setField(field, value) {
+        if (isDefault.value) {
+          globalDraft.value = { ...globalDraft.value, [field.key]: value };
+          return;
+        }
+        if (!isOverridden(field)) return;
+        draft.value = { ...draft.value, [field.key]: value };
+      }
+
+      async function resetGroupAmbient() {
+        if (!selected.value) return;
+        draft.value = {};
+        await saveGroupAmbient();
+      }
+
+      // ---------------------------------------------------------- 模型组合
+
       function currentBindings() {
-        return bindings.value.map((item) => ({ group: item.group, preset: item.preset || "" }));
+        return (view.value?.bindings || []).map((item) => ({ group: item.group, preset: item.preset || "" }));
       }
 
-      async function setActive(value) {
-        await save({ active: value }, `默认组合已改为 ${presetName(value)}`);
-      }
-
-      async function addBinding() {
-        const group = newGroup.value;
-        if (!group || !newPreset.value) return;
-        const next = currentBindings();
-        next.push({ group, preset: newPreset.value });
-        const ok = await save({ bindings: next }, "已绑定");
-        if (ok) {
-          newGroup.value = null;
-          newPreset.value = null;
+      async function setPreset(value) {
+        if (saving.value || isDefault.value) return;
+        const next = currentBindings().filter((item) => item.group !== selected.value);
+        if (value) next.push({ group: selected.value, preset: value });
+        saving.value = true;
+        try {
+          const { status, data } = await S.request("/api/profiles/save", {
+            method: "POST",
+            body: JSON.stringify({ bindings: next }),
+          });
+          if (status === 401) return;
+          if (!data.ok) {
+            const first = (data.issues || [])[0];
+            return S.toast("模型组合没保存", "error", first ? `${first.path}：${first.message}` : data.message);
+          }
+          if (detail.value) {
+            detail.value.preset = value;
+            detail.value.preset_name = value
+              ? presets.value.find((item) => item.id === value)?.name || value
+              : "默认模型";
+          }
+          await refresh();
+          await S.bootstrap();
+          S.toast("这个群已改用新组合", "success", data.backup ? "备份在 config.yaml.bak" : "");
+        } catch (err) {
+          S.toast("模型组合没保存", "error", String(err));
+        } finally {
+          saving.value = false;
         }
       }
 
-      async function addManualBinding() {
-        const group = manualGroup.value.trim();
-        if (!group) return;
-        if (!newPreset.value) {
-          S.toast("先选一套组合", "warning");
-          return;
+      async function setActivePreset(value) {
+        if (saving.value) return;
+        if ((value || "") === (view.value?.active || "")) return;
+        saving.value = true;
+        try {
+          const { status, data } = await S.request("/api/profiles/save", {
+            method: "POST",
+            body: JSON.stringify({ active: value || "" }),
+          });
+          if (status === 401) return;
+          if (!data.ok) return S.toast("默认组合没保存", "error", data.message);
+          await refresh();
+          await S.bootstrap();
+          S.toast("默认组合已更新", "success");
+        } catch (err) {
+          S.toast("默认组合没保存", "error", String(err));
+        } finally {
+          saving.value = false;
         }
-        if (bindings.value.some((item) => item.group === group)) {
-          S.toast("这个群已经绑定了", "warning");
-          return;
-        }
-        const next = currentBindings();
-        next.push({ group, preset: newPreset.value });
-        const ok = await save({ bindings: next }, "已绑定");
-        if (ok) manualGroup.value = "";
       }
 
-      async function removeBinding(binding) {
-        await save({ bindings: currentBindings().filter((item) => item.group !== binding.group) }, "已解绑");
+      // ---------------------------------------------------------- 记忆与风格
+
+      async function resetArchive(kind) {
+        if (!selected.value) return;
+        const path = kind === "kb" ? "/api/kb/reset" : "/api/style/reset";
+        saving.value = true;
+        try {
+          const { data } = await S.request(path, {
+            method: "POST",
+            body: JSON.stringify({ group_id: selected.value }),
+          });
+          if (!data.ok) return S.toast("重置失败", "error", data.message);
+          S.toast(kind === "kb" ? "已忘掉这个群的记忆" : "已忘掉这个群的风格", "success");
+          await loadDetail(selected.value);
+        } catch (err) {
+          S.toast("重置失败", "error", String(err));
+        } finally {
+          saving.value = false;
+        }
       }
 
-      async function setBindingPreset(binding, presetId) {
-        if (!presetId || presetId === binding.preset) return;
-        const next = currentBindings();
-        const target = next.find((item) => item.group === binding.group);
-        if (!target) return;
-        target.preset = presetId;
-        await save({ bindings: next }, `这个群已改用 ${presetName(presetId)}`);
+      // ---------------------------------------------------------- 展示
+
+      function addManualGroup() {
+        const id = manualOpenid.value.trim();
+        if (!id) return;
+        if (!allGroups.value.some((item) => item.id === id)) {
+          extraGroups.value = [...extraGroups.value, { id, messages: 0, notes: 0, preset: "", override_count: 0 }];
+          S.needGroupNames([id]);
+        }
+        selected.value = id;
+        manualOpenid.value = "";
       }
+
+      function avatarText(id) {
+        const name = String(S.groupLabel(id) || "");
+        return name.slice(0, 1).toUpperCase() || "#";
+      }
+
+      const info = computed(() => detail.value?.info || {});
+      const botState = computed(() => info.value.bot || {});
+      const infoTags = computed(() => {
+        const tags = [];
+        const setting = botState.value.recv_msg_setting;
+        if (setting) tags.push({ label: SETTING_LABELS[setting] || setting, type: setting === "all" ? "success" : "default" });
+        if (botState.value.allow_proactive_msg === true) tags.push({ label: "可主动推送", type: "info" });
+        if (botState.value.allow_proactive_msg === false) tags.push({ label: "不可主动推送", type: "warning" });
+        if (botState.value.member_role) tags.push({ label: ROLE_LABELS[botState.value.member_role] || botState.value.member_role, type: "default" });
+        return tags;
+      });
+
+      function fmtJoined(value) {
+        if (!value) return "—";
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime())) return value;
+        return date.toLocaleString("zh-CN", { hour12: false });
+      }
+
+      const styleInfo = computed(() => detail.value?.style || {});
+      const styleSurface = computed(() => {
+        const surface = styleInfo.value.surface || {};
+        const labels = {
+          avg_chars: "平均字数",
+          short_ratio: "短句",
+          emoji_ratio: "表情",
+          split_ratio: "分条",
+          question_ratio: "问句",
+          exclaim_ratio: "感叹",
+        };
+        return Object.entries(surface).map(([key, value]) => ({
+          label: labels[key] || key,
+          value: typeof value === "number" ? (value <= 1 ? `${Math.round(value * 100)}%` : value.toFixed(1)) : String(value),
+        }));
+      });
+      const styleTraits = computed(() => {
+        const traits = styleInfo.value.traits || {};
+        const labels = { address: "称呼", catchphrase: "口头语", tone: "语气", topic: "话题" };
+        return Object.entries(traits)
+          .map(([key, items]) => ({ key, label: labels[key] || key, items: items || [] }))
+          .filter((bucket) => bucket.items.length);
+      });
+      const notes = computed(() => detail.value?.kb?.notes || []);
 
       return {
-        view, loading, error, saving,
-        presets, bindings, activeId, activeName, presetOptions, freeGroups, groupPlaceholder,
-        newGroup, newPreset, manualGroup,
-        presetName,
-        setActive, addBinding, addManualBinding, removeBinding, setBindingPreset,
-        load, groupLabel: S.groupLabel,
+        view, detail, loading, detailLoading, saving, error, query, selected, manualOpenid,
+        draft, globalDraft, advancedOpen, styleOpen,
+        groups, presets, fields, coreFields, advancedFields, filtered, isDefault, editable,
+        dirtyCount, presetOptions, valueOf, isOverridden,
+        load, refresh, selectGroup, saveGroupAmbient, saveGlobalAmbient, resetGlobalAmbient,
+        resetGroupAmbient, toggleField, setField, setPreset, setActivePreset, resetArchive,
+        addManualGroup, avatarText, info, botState, infoTags, fmtJoined,
+        styleInfo, styleSurface, styleTraits, notes,
+        S,
       };
     },
     template: `
-      <div class="stack">
-        <div class="page-head">
-          <div class="page-head-actions" style="margin-left: auto">
-            <n-button quaternary size="small" :loading="loading" @click="load">刷新</n-button>
+      <div class="gm-shell">
+        <aside class="gm-side">
+          <div class="gm-side-head">
+            <n-input v-model:value="query" size="small" placeholder="搜索群名或 openid" clearable />
+            <n-button quaternary size="small" :loading="loading" @click="refresh">刷新</n-button>
           </div>
-        </div>
 
-        <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
-
-        <n-card size="small" title="默认组合">
-          <template #header-extra>
-            <n-tag size="tiny" :bordered="false">未绑定群 · 后台调用</n-tag>
-          </template>
-          <div class="row" style="gap: 10px; align-items: flex-end">
-            <div style="min-width: 280px; flex: 1; max-width: 420px">
-              <n-select
-                :value="activeId"
-                :options="presetOptions"
-                size="small"
-                :loading="saving"
-                @update:value="setActive"
-              />
-            </div>
-            <span class="muted" style="font-size: 12px">当前：{{ activeName }}</span>
-          </div>
-        </n-card>
-
-        <div v-if="!presets.length" class="empty-line">
-          还没有角色组合。先去「模型配置」页建一套，再回来给群绑定。
-        </div>
-
-        <div v-if="!bindings.length" class="empty-line">还没有群绑定。下面的「绑定一个群」可以加。</div>
-        <div v-else class="profile-cards">
-          <n-card v-for="binding in bindings" :key="binding.group" size="small" class="binding-card">
-            <template #header>
-              <div>
-                <div style="font-weight: 620">{{ groupLabel(binding.group) }}</div>
-                <div class="muted mono" style="font-size: 11px">{{ binding.group }}</div>
+          <div class="list-scroll gm-list">
+            <div
+              class="gm-item"
+              :class="{ 'is-active': isDefault }"
+              role="button"
+              tabindex="0"
+              :aria-current="isDefault ? 'true' : undefined"
+              @click="selectGroup('')"
+              @keydown.enter.prevent="selectGroup('')"
+              @keydown.space.prevent="selectGroup('')"
+            >
+              <div class="gm-avatar is-default">默</div>
+              <div class="gm-item-main">
+                <div class="gm-item-row">
+                  <span class="gm-item-title">所有群 · 默认</span>
+                </div>
+                <div class="gm-item-sub">没单独设置的群都按这里</div>
               </div>
-            </template>
-            <template #header-extra>
-              <n-popconfirm @positive-click="removeBinding(binding)">
-                <template #trigger><n-button size="tiny" quaternary type="error">解绑</n-button></template>
-                解绑这个群？它会改回用默认组合（没设就是默认模型）。
-              </n-popconfirm>
-            </template>
-
-            <n-select
-              :value="binding.preset"
-              :options="presetOptions"
-              size="small"
-              @update:value="(value) => setBindingPreset(binding, value)"
-            />
-          </n-card>
-        </div>
-
-        <n-card v-if="presets.length" size="small" title="绑定一个群">
-          <div class="row row-wrap" style="align-items: flex-end; gap: 10px">
-            <div style="flex: 1; min-width: 220px; max-width: 320px">
-              <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">群</div>
-              <n-select
-                v-if="freeGroups.length"
-                v-model:value="newGroup"
-                :options="freeGroups"
-                placeholder="选择群"
-                filterable
-                size="small"
-              />
-              <div v-else class="muted" style="font-size: 12px; padding: 5px 0">{{ groupPlaceholder }}</div>
             </div>
-            <div style="width: 200px; flex: none">
-              <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">角色组合</div>
-              <n-select
-                v-model:value="newPreset"
-                :options="presets.map((item) => ({ value: item.id, label: item.name || item.id }))"
-                size="small"
-              />
+
+            <div
+              v-for="group in filtered"
+              :key="group.id"
+              class="gm-item"
+              :class="{ 'is-active': group.id === selected }"
+              role="button"
+              tabindex="0"
+              :aria-current="group.id === selected ? 'true' : undefined"
+              @click="selectGroup(group.id)"
+              @keydown.enter.prevent="selectGroup(group.id)"
+              @keydown.space.prevent="selectGroup(group.id)"
+            >
+              <div class="gm-avatar">{{ avatarText(group.id) }}</div>
+              <div class="gm-item-main">
+                <div class="gm-item-row">
+                  <span class="gm-item-title truncate">{{ S.groupLabel(group.id) }}</span>
+                  <n-tag v-if="group.override_count" size="tiny" :bordered="false" type="info">
+                    {{ group.override_count }}
+                  </n-tag>
+                </div>
+                <div class="gm-item-sub">
+                  <span>{{ group.preset ? group.preset_name : '默认组合' }}</span>
+                  <span v-if="group.messages"> · {{ S.fmtNumber(group.messages) }} 条</span>
+                </div>
+              </div>
             </div>
-            <n-button type="primary" size="small" :disabled="!newGroup || !newPreset" :loading="saving" @click="addBinding">添加</n-button>
+
+            <div v-if="query && !filtered.length" class="empty-line" style="margin-top: 10px">没有匹配的群</div>
           </div>
-          <div class="row" style="margin-top: 10px; gap: 8px">
-            <n-input v-model:value="manualGroup" size="small" placeholder="或手填群 openid" style="max-width: 300px" />
-            <n-button size="small" :disabled="!manualGroup.trim() || !newPreset" @click="addManualBinding">按 openid 绑定</n-button>
+
+          <div class="gm-add">
+            <n-input v-model:value="manualOpenid" size="tiny" placeholder="手填群 openid" @keyup.enter="addManualGroup" />
+            <n-button size="tiny" secondary :disabled="!manualOpenid.trim()" @click="addManualGroup">打开</n-button>
           </div>
-        </n-card>
+        </aside>
+
+        <section class="gm-main">
+          <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
+
+          <!-- 所有群：只放全局默认，单个群的覆盖在右边各自的详情里 -->
+          <div v-if="isDefault" class="stack">
+            <n-card size="small" title="全局默认">
+              <template #header-extra>
+                <span class="muted" style="font-size: 11.5px">没单独设置的群按这里生效</span>
+              </template>
+              <div class="stack">
+                <div class="row" style="gap: 10px; align-items: flex-end; flex-wrap: wrap">
+                  <div style="min-width: 240px; flex: 1; max-width: 360px">
+                    <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">默认模型组合</div>
+                    <n-select
+                      size="small"
+                      :value="view?.active || ''"
+                      :options="[{ value: '', label: '不指定：直接用默认模型' }, ...presets.map((item) => ({ value: item.id, label: item.name || item.id }))]"
+                      @update:value="setActivePreset"
+                    />
+                  </div>
+                  <n-button size="small" :loading="saving" @click="resetGlobalAmbient">撤销改动</n-button>
+                  <n-button type="primary" size="small" :loading="saving" :disabled="!dirtyCount" @click="saveGlobalAmbient">
+                    保存默认值
+                  </n-button>
+                </div>
+
+                <n-divider style="margin: 2px 0" />
+
+                <div class="gm-fields">
+                  <gm-field
+                    v-for="field in fields"
+                    :key="field.key"
+                    :field="field"
+                    :value="valueOf(field)"
+                    :toggleable="false"
+                    @update:value="(v) => setField(field, v)"
+                  />
+                </div>
+
+                <div class="muted" style="font-size: 12px">
+                  旁听窗口、是否落盘与存档目录在「系统配置 → 旁听存储」；这里只调开口倾向。
+                </div>
+              </div>
+            </n-card>
+          </div>
+
+          <!-- 单个群 -->
+          <div v-else-if="detail" class="stack">
+            <n-card size="small" class="gm-head-card">
+              <template #header>
+                <div class="gm-head">
+                  <div class="gm-avatar is-large">{{ avatarText(selected) }}</div>
+                  <div class="gm-head-text">
+                    <div class="gm-head-title">{{ S.groupLabel(selected) }}</div>
+                    <div class="mono muted" style="font-size: 11px">{{ selected }}</div>
+                    <div class="row row-wrap" style="gap: 6px; margin-top: 4px">
+                      <n-tag v-for="tag in infoTags" :key="tag.label" size="tiny" :type="tag.type" :bordered="false">
+                        {{ tag.label }}
+                      </n-tag>
+                    </div>
+                  </div>
+                </div>
+              </template>
+              <template #header-extra>
+                <n-button quaternary size="tiny" :loading="detailLoading" @click="refresh">刷新</n-button>
+              </template>
+
+              <n-alert v-if="detail.info_error" type="warning" :bordered="false" style="margin-bottom: 10px">
+                {{ detail.info_error }}
+              </n-alert>
+
+              <dl class="kv-list">
+                <dt>群名称</dt><dd>{{ info.name || '—' }}</dd>
+                <dt>成员数</dt><dd>{{ info.member_num ?? '—' }}</dd>
+                <dt>分类</dt><dd>{{ info.class_text || '—' }}</dd>
+                <dt>简介</dt><dd>{{ info.memo || '—' }}</dd>
+                <dt>标签</dt>
+                <dd>
+                  <template v-if="info.tags && info.tags.length">
+                    <n-tag v-for="tag in info.tags" :key="tag" size="tiny" :bordered="false" style="margin-right: 4px">{{ tag }}</n-tag>
+                  </template>
+                  <span v-else>—</span>
+                </dd>
+                <dt>入群时间</dt><dd>{{ fmtJoined(botState.joined_at) }}</dd>
+              </dl>
+            </n-card>
+
+            <n-card size="small" title="模型组合">
+              <template #header-extra>
+                <span class="muted" style="font-size: 11.5px">调用失败由链尾默认模型接手</span>
+              </template>
+              <n-select
+                size="small"
+                style="max-width: 340px"
+                :value="detail.preset || ''"
+                :options="presetOptions()"
+                :loading="saving"
+                @update:value="setPreset"
+              />
+            </n-card>
+
+            <n-card size="small">
+              <template #header>
+                <div class="row" style="gap: 8px">
+                  <span style="font-weight: 620">接话配置</span>
+                  <n-tag size="tiny" :bordered="false" :type="Object.keys(draft).length ? 'info' : 'default'">
+                    {{ Object.keys(draft).length ? Object.keys(draft).length + ' 项覆盖' : '全部继承全局' }}
+                  </n-tag>
+                </div>
+              </template>
+              <template #header-extra>
+                <div class="row" style="gap: 8px">
+                  <n-popconfirm @positive-click="resetGroupAmbient">
+                    <template #trigger>
+                      <n-button size="tiny" quaternary>恢复全部继承</n-button>
+                    </template>
+                    清掉这个群的全部覆盖？之后它重新跟随全局默认。
+                  </n-popconfirm>
+                  <n-button type="primary" size="tiny" :loading="saving" :disabled="!dirtyCount || !editable" @click="saveGroupAmbient">
+                    保存本群配置
+                  </n-button>
+                </div>
+              </template>
+
+              <n-alert v-if="!editable" type="warning" :bordered="false" style="margin-bottom: 10px">
+                分群配置未就绪（救援模式或没装配接话组件），现在只能看全局值。
+              </n-alert>
+
+              <div class="gm-fields">
+                <gm-field
+                  v-for="field in coreFields"
+                  :key="field.key"
+                  :field="field"
+                  :value="valueOf(field)"
+                  :overridden="isOverridden(field)"
+                  @toggle="toggleField(field)"
+                  @update:value="(v) => setField(field, v)"
+                />
+              </div>
+
+              <div v-if="advancedFields.length" class="advanced-block" style="margin-top: 8px">
+                <button class="advanced-toggle" type="button" :aria-expanded="String(advancedOpen)" @click="advancedOpen = !advancedOpen">
+                  <span class="caret" :class="{ 'is-open': advancedOpen }">›</span>
+                  更多参数<span class="advanced-count">{{ advancedFields.length }}</span>
+                </button>
+                <div v-show="advancedOpen" class="gm-fields" style="margin-top: 8px">
+                  <gm-field
+                    v-for="field in advancedFields"
+                    :key="field.key"
+                    :field="field"
+                    :value="valueOf(field)"
+                    :overridden="isOverridden(field)"
+                    @toggle="toggleField(field)"
+                    @update:value="(v) => setField(field, v)"
+                  />
+                </div>
+              </div>
+            </n-card>
+
+            <n-card size="small">
+              <template #header>
+                <div class="row" style="gap: 8px">
+                  <span style="font-weight: 620">群风格</span>
+                  <n-tag v-if="styleInfo.level_text" size="tiny" :bordered="false" :type="styleInfo.level >= 2 ? 'success' : styleInfo.level === 1 ? 'info' : 'default'">
+                    {{ styleInfo.level_text }}
+                  </n-tag>
+                </div>
+              </template>
+              <template #header-extra>
+                <n-popconfirm @positive-click="resetArchive('style')">
+                  <template #trigger><n-button size="tiny" quaternary type="error">忘掉风格</n-button></template>
+                  清空这个群学到的风格？等价于群里发 /style reset，不可撤销。
+                </n-popconfirm>
+              </template>
+
+              <div v-if="!styleInfo.messages_seen" class="empty-line">还没学到风格：观察期满（默认 {{ view?.style?.config?.min_messages ?? '若干' }} 条）后才会形成档案。</div>
+              <div v-else class="stack" style="gap: 10px">
+                <dl class="kv-list">
+                  <dt>消息</dt><dd>{{ S.fmtNumber(styleInfo.messages_seen) }} 条</dd>
+                  <dt>归纳</dt><dd>{{ styleInfo.distilled }} 次</dd>
+                  <dt>档位</dt><dd>{{ styleInfo.level_text }}（{{ styleInfo.level }}/2）</dd>
+                </dl>
+                <div v-if="styleSurface.length" class="surface-grid">
+                  <div v-for="row in styleSurface" :key="row.label">
+                    <span class="muted" style="font-size: 11px; display: block">{{ row.label }}</span>
+                    <span class="mono">{{ row.value }}</span>
+                  </div>
+                </div>
+                <div v-if="styleTraits.length" class="trait-row">
+                  <n-tag v-for="bucket in styleTraits" :key="bucket.key" size="small" :bordered="false">
+                    {{ bucket.label }} {{ bucket.items.map((item) => item.value).slice(0, 3).join(' / ') }}
+                  </n-tag>
+                </div>
+                <n-collapse-transition :show="styleOpen">
+                  <pre v-if="styleInfo.block" class="code-block tall">{{ styleInfo.block }}</pre>
+                  <div v-else class="muted" style="font-size: 12px">观察期不注入。</div>
+                </n-collapse-transition>
+                <n-button text size="tiny" style="align-self: flex-start" @click="styleOpen = !styleOpen">
+                  {{ styleOpen ? '收起注入文本' : '看此刻会注入的那段文本' }}
+                </n-button>
+              </div>
+            </n-card>
+
+            <n-card size="small">
+              <template #header>
+                <div class="row" style="gap: 8px">
+                  <span style="font-weight: 620">群知识库</span>
+                  <n-tag size="tiny" :bordered="false">{{ notes.length }} 条记忆</n-tag>
+                </div>
+              </template>
+              <template #header-extra>
+                <n-popconfirm @positive-click="resetArchive('kb')">
+                  <template #trigger><n-button size="tiny" quaternary type="error">忘掉这个群</n-button></template>
+                  清空这个群的全部记忆？等价于群里发 /memory reset，不可撤销。
+                </n-popconfirm>
+              </template>
+
+              <div v-if="!notes.length" class="empty-line">
+                这个群还没有归纳出记忆。一段对话至少 {{ view?.kb?.config?.min_messages ?? '若干' }} 条才会总结出一条。
+              </div>
+              <div v-else class="stack" style="gap: 10px">
+                <div v-for="note in notes" :key="note.note_id" class="note-card">
+                  <div class="row-between">
+                    <div style="font-weight: 600; font-size: 13px">{{ note.title || '（无标题）' }}</div>
+                    <span class="muted" style="font-size: 11px">{{ S.fmtClock(note.start_at) }}</span>
+                  </div>
+                  <div style="margin-top: 5px; font-size: 12.5px">{{ note.summary }}</div>
+                </div>
+              </div>
+            </n-card>
+          </div>
+
+          <div v-else-if="detailLoading" class="empty-line" style="padding: 40px 0">读取这个群…</div>
+          <div v-else class="empty-line">选一个群</div>
+        </section>
       </div>
     `,
   };

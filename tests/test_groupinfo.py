@@ -159,3 +159,95 @@ def test_state_group_names_without_directory_returns_reason(tmp_path: Path) -> N
     assert body["ok"] is True
     assert body["names"] == {}
     assert "未连上机器人" in body["error"]
+
+
+class _DetailAPI:
+    """群信息与机器人群内状态两组响应；任何一侧可以单独抛错。"""
+
+    def __init__(self, info: Any, state: Any) -> None:
+        self._info = info
+        self._state = state
+        self.info_calls = 0
+        self.state_calls = 0
+
+    async def get_group_info(self, group_id: str) -> Any:
+        self.info_calls += 1
+        if isinstance(self._info, Exception):
+            raise self._info
+        return self._info
+
+    async def get_group_bot_state(self, group_id: str) -> Any:
+        self.state_calls += 1
+        if isinstance(self._state, Exception):
+            raise self._state
+        return self._state
+
+
+INFO = {
+    "group_openid": "g1",
+    "group_name": "读书分享会",
+    "group_finger_memo": "每周共读一本好书",
+    "group_class_text": "文化",
+    "group_tags": ["阅读", "文学"],
+    "group_member_num": 256,
+}
+BOT_STATE = {
+    "member_openid": "bot-1",
+    "joined_at": "2025-06-15T14:30:00+08:00",
+    "allow_proactive_msg": False,
+    "recv_msg_setting": "only_mention",
+    "member_role": "member",
+}
+
+
+@pytest.mark.asyncio
+async def test_detail_merges_both_endpoints() -> None:
+    """两个接口各管一半：群名/人数与机器人入群状态都要拼进同一份档案。"""
+    cache = GroupInfoCache()
+    cache.bind(_DetailAPI(INFO, BOT_STATE))
+
+    data, error = await cache.detail("g1")
+
+    assert error == ""
+    assert data["name"] == "读书分享会" and data["member_num"] == 256
+    assert data["tags"] == ["阅读", "文学"]
+    assert data["bot"]["recv_msg_setting"] == "only_mention"
+    assert data["bot"]["allow_proactive_msg"] is False
+    assert data["bot"]["joined_at"].startswith("2025-06-15")
+
+
+@pytest.mark.asyncio
+async def test_detail_keeps_info_when_bot_state_fails() -> None:
+    """状态接口失败只丢那一块：群名拿不到才是整页没内容。"""
+    cache = GroupInfoCache()
+    cache.bind(_DetailAPI(INFO, TimeoutError("slow")))
+
+    data, error = await cache.detail("g1")
+
+    assert data["name"] == "读书分享会"
+    assert data["bot"] == {}
+    assert "TimeoutError" in error
+
+
+@pytest.mark.asyncio
+async def test_detail_is_cached() -> None:
+    cache = GroupInfoCache()
+    api = _DetailAPI(INFO, BOT_STATE)
+    cache.bind(api)
+
+    await cache.detail("g1")
+    await cache.detail("g1")
+    assert (api.info_calls, api.state_calls) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_detail_without_bot_state_api() -> None:
+    """老适配器没有 ``get_group_bot_state``：群信息照给，只提示少一块。"""
+    cache = GroupInfoCache()
+    cache.bind(_FakeAPI({"*": INFO}))
+
+    data, error = await cache.detail("g1")
+
+    assert data["name"] == "读书分享会"
+    assert data["bot"] == {}
+    assert "机器人状态接口" in error

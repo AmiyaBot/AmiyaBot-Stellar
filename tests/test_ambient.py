@@ -2465,3 +2465,64 @@ async def test_watcher_skips_new_turn_while_join_in_flight() -> None:
     assert calls == 1, "上一轮还在生成时不该再开一轮"
     assert watcher.join_count == 1
     assert buffer.recent("g1")[-1].is_self is True, "结束后仍要把自己说的话写回缓冲"
+
+
+# ---------------------------------------------------------------------------
+# 分群覆盖：同一个闸门 / 观察者，按群解析不同参数
+# ---------------------------------------------------------------------------
+
+
+def test_gate_applies_per_group_cooldown_override() -> None:
+    """A 群把冷却覆盖成 0，B 群继续用全局 120s——覆盖只影响自己那个群。"""
+    cfg = AmbientConfig(join_confidence=0.7, quiet_gap_s=0.0, cold_window_s=100_000.0, cooldown_s=120.0)
+    overrides = {"g-a": {"cooldown_s": 0.0}}
+    clock = FakeClock()
+    gate = ParticipationGate(
+        cfg,
+        clock=clock,
+        rng=lambda: 0.0,
+        cfg_of=lambda group: cfg.model_copy(update=overrides.get(group, {})),
+    )
+
+    assert gate.evaluate("g-a", [entry("H12-4 掉什么材料啊", ts=clock())]).action == "join"
+    gate.note_spoken("g-a")
+    assert gate.evaluate("g-b", [entry("H12-4 掉什么材料啊", ts=clock())]).action == "join"
+    gate.note_spoken("g-b")
+
+    clock.advance(10)
+    assert gate.evaluate("g-a", [entry("H12-4 掉什么材料啊", ts=clock())]).action == "join"
+    blocked = gate.evaluate("g-b", [entry("H12-4 掉什么材料啊", ts=clock())])
+    assert blocked.reason == "cooldown"
+
+
+def test_gate_uses_per_group_names() -> None:
+    """有的群叫它兔兔：覆盖 names 后，这个群的「兔兔在吗」算被点名。"""
+    cfg = AmbientConfig(names=["阿米娅"], cold_window_s=100_000.0)
+    gate = ParticipationGate(
+        cfg,
+        clock=FakeClock(),
+        rng=lambda: 0.0,
+        cfg_of=lambda group: cfg.model_copy(update={"names": ["兔兔"]}) if group == "g-rabbit" else cfg,
+    )
+
+    assert gate.evaluate("g-rabbit", [entry("兔兔在吗", ts=1000.0)]).reason == "addressed"
+    assert gate.evaluate("g-amiya", [entry("兔兔在吗", ts=1000.0)]).reason != "addressed"
+
+
+def test_watcher_respects_per_group_enabled() -> None:
+    """关掉某个群的旁听：消息不进缓冲，也不排评估。"""
+    cfg = AmbientConfig(quiet_gap_s=0.0)
+    buffer = AmbientBuffer(cfg)
+    gate = ParticipationGate(cfg)
+    watcher = AmbientWatcher(
+        buffer,
+        gate,
+        cfg,
+        cfg_of=lambda group: cfg.model_copy(update={"enabled": group != "g-off"}),
+    )
+
+    watcher.observe("g-off", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"))
+    watcher.observe("g-on", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"))
+
+    assert buffer.recent("g-off") == []
+    assert len(buffer.recent("g-on")) == 1

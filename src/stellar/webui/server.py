@@ -1,8 +1,8 @@
 """配置控制台：一个随进程启动的小型 HTTP 界面。
 
 页面分为**控制台**（运行状态与回复统计）、**系统配置**与**模型配置**（改 ``config.yaml``）、
-**回复记录**（每次回复的完整链路，数据来自 :class:`ReplyJournal`）、
-**知识库**、**群风格**（两份学习档案，数据来自组件自己的 ``snapshot()``）与
+**群聊管理**（群档案、模型组合、按群接话覆盖，以及两份学习档案的按群视图）、
+**回复记录**（每次回复的完整链路，数据来自 :class:`ReplyJournal`）与
 **表情包**（库、学习队列与批量操作，数据来自 :class:`StickerSource`）。
 写配置那部分的约束：
 
@@ -43,8 +43,12 @@ from pydantic import ValidationError
 from stellar import __version__
 from stellar.config import (
     DEFAULT_CONFIG_PATH,
+    GROUP_AMBIENT_FIELDS,
     LLM_ROLES,
     ROLE_LABELS,
+    AmbientConfig,
+    GroupConfigError,
+    GroupConfigStore,
     LLMConfig,
     ProfilesSection,
     Settings,
@@ -59,7 +63,14 @@ from stellar.core.logging import get_logger
 from stellar.integrations.tts import ModelVerseVoiceAdmin, ModelVerseVoiceError
 from stellar.stickers import UPDATE_EMPTY
 from stellar.webui.probe import chat_probe
-from stellar.webui.schema import SECTIONS, describe, describe_profile_fields, describe_servers, field_defaults
+from stellar.webui.schema import (
+    SECTIONS,
+    describe,
+    describe_group_fields,
+    describe_profile_fields,
+    describe_servers,
+    field_defaults,
+)
 from stellar.webui.yamlpatch import (
     SERVER_FIELD_ORDER,
     ConfigDocument,
@@ -110,6 +121,7 @@ _POST_ROUTES = (
     "/api/save",
     "/api/profiles/save",
     "/api/profiles/test",
+    "/api/groups/ambient",
     "/api/records/clear",
     "/api/kb/reset",
     "/api/style/reset",
@@ -133,7 +145,7 @@ _PROFILES_HEADER = """\
 #   role_presets[]   角色配置预设：一套「模型组合」，每个角色指向一个模型预设
 #   active           进程生效的组合；留空 = 上面的 llm 段
 #   bindings[].preset  群绑哪一套角色组合；调用失败由链尾的默认模型接手
-#   在控制台「模型配置 / 群配置」页保存会重写本段，段外内容不受影响
+#   在控制台「模型配置 / 群聊管理」页保存会重写本段，段外内容不受影响
 # ----------------------------------------------------------------------------"""
 
 # 模型配置弹窗提交的模型字段（其余手写字段按 id 合并保留）
@@ -168,6 +180,9 @@ SECRET_PATHS = _secret_paths()
 # 它不再出现在系统配置里，但保存接口仍要放行）
 _ALLOWED_PATHS = {f"{section.id}.{item.key}" for section in SECTIONS for item in section.fields} | {
     f"llm.{key}" for key in LLMConfig.model_fields
+} | {
+    # 接话字段从系统配置搬到了群聊页：全局默认仍由同一个保存接口写回 ambient 段
+    f"ambient.{key}" for key in GROUP_AMBIENT_FIELDS
 }
 
 
@@ -342,6 +357,15 @@ def _llm_from_raw(raw: dict[str, Any]) -> LLMConfig:
         return LLMConfig()
 
 
+def _ambient_from_raw(raw: dict[str, Any]) -> AmbientConfig:
+    """从文件里的 ``ambient`` 段取一份接话参数；坏值退回整套默认。"""
+    block = raw.get("ambient")
+    try:
+        return AmbientConfig.model_validate(block if isinstance(block, dict) else {})
+    except ValidationError:
+        return AmbientConfig()
+
+
 def _int_param(params: dict[str, list[str]], key: str, default: int, low: int, high: int) -> int:
     """取一个夹在 ``[low, high]`` 的整数查询参数；非法值退回默认值。"""
     raw = (params.get(key) or [""])[0]
@@ -466,6 +490,8 @@ class _State:
     # 群名解析：装配完成后注入的同步目录（内部会投递回机器人事件循环）。
     # None = 救援模式或尚未装配，页面显示群标识。
     group_directory: Any | None = None
+    # 分群接话覆盖：与运行期共用的同一份 store，写盘后立即影响判定。
+    group_config: GroupConfigStore | None = None
     # 热重载：保存成功后由装配根提供的回调（内部投递回事件循环）。
     # None = 救援模式（没有运行中的组件），改动只能重启生效。
     reloader: Callable[[], dict[str, Any]] | None = None
@@ -1184,7 +1210,7 @@ class _State:
         return HTTPStatus.OK, {"ok": True}
 
     def profiles_view(self) -> dict[str, Any]:
-        """模型配置页与群配置页的全部数据：文件里的现值 + 掩码 + 问题 + 字段表。
+        """模型配置页与群聊管理页的全部数据：文件里的现值 + 掩码 + 问题 + 字段表。
 
         刻意读**文件**而不是启动期的 :class:`Settings`：保存后不重启也要看到
         刚写进去的内容，否则用户会以为保存失败了。旧写法（``default`` / ``roles``
@@ -1289,6 +1315,205 @@ class _State:
         except Exception as exc:  # 展示层失败不该让请求 500
             return {"ok": True, "names": {}, "error": f"群名称解析失败（{type(exc).__name__}）"}
         return {"ok": True, "names": names, "error": error}
+
+    def _archive_snapshot(self, name: str) -> dict[str, Any]:
+        """读某个学习档案组件的快照；没装配或读失败一律当空。"""
+        source = self.sources.get(name)
+        if source is None:
+            return {}
+        try:
+            data = source.snapshot()
+        except Exception as exc:  # 读不到只少一块信息，不该让整页失败
+            _log.debug(f"{name} snapshot failed err={type(exc).__name__}: {exc}")
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _group_profile(self) -> dict[str, Any]:
+        """群聊页共用的「模型配置」视图：组合表与当前绑定。"""
+        raw, _err = _parse_raw(self.read_text()[0])
+        block = raw.get("profiles")
+        folded = fold_profiles(block if isinstance(block, dict) else {})
+        presets = [
+            {"id": str(entry.get("id") or ""), "name": str(entry.get("name") or entry.get("id") or "")}
+            for entry in folded["role_presets"]
+            if isinstance(entry, dict) and str(entry.get("id") or "").strip()
+        ]
+        bindings = {
+            str(entry.get("group") or "").strip(): str(entry.get("preset") or "").strip()
+            for entry in folded["bindings"]
+            if isinstance(entry, dict) and str(entry.get("group") or "").strip()
+        }
+        return {"presets": presets, "bindings": bindings, "active": str(folded.get("active") or "")}
+
+    def groups_view(self) -> dict[str, Any]:
+        """群聊管理页：群列表 + 模型组合 + 接话字段表。
+
+        群来自四个来源：模型绑定、群风格档案、群记忆档案、分群覆盖文件。
+        只出现过一次、又没绑定的群也要列出来——否则控制台没有入口给它加配置。
+        """
+        profile = self._group_profile()
+        style = self._archive_snapshot("style")
+        groupkb = self._archive_snapshot("kb")
+        style_groups = {
+            str(item.get("group_id") or ""): item
+            for item in (style.get("groups") or [])
+            if isinstance(item, dict) and str(item.get("group_id") or "").strip()
+        }
+        kb_groups = {
+            str(item.get("group_id") or ""): item
+            for item in (groupkb.get("groups") or [])
+            if isinstance(item, dict) and str(item.get("group_id") or "").strip()
+        }
+
+        store = self.group_config
+        overrides = {group: store.override(group) for group in store.groups()} if store is not None else {}
+        ids = set(profile["bindings"]) | set(style_groups) | set(kb_groups) | set(overrides)
+
+        preset_names = {item["id"]: item["name"] for item in profile["presets"]}
+        groups: list[dict[str, Any]] = []
+        for group_id in ids:
+            style_item = style_groups.get(group_id) or {}
+            kb_item = kb_groups.get(group_id) or {}
+            preset = profile["bindings"].get(group_id, "")
+            groups.append(
+                {
+                    "id": group_id,
+                    "messages": max(
+                        int(style_item.get("messages_seen") or 0), int(kb_item.get("messages_seen") or 0)
+                    ),
+                    "level": int(style_item.get("level") or 0),
+                    "level_text": str(style_item.get("level_text") or ""),
+                    "notes": int(kb_item.get("note_count") or 0),
+                    "preset": preset,
+                    "preset_name": preset_names.get(preset, preset) or "默认模型",
+                    "override_count": len(overrides.get(group_id) or {}),
+                }
+            )
+        groups.sort(key=lambda item: (-item["messages"], item["id"]))
+
+        raw, _err = _parse_raw(self.read_text()[0])
+        ambient = _ambient_from_raw(raw)
+        return {
+            "ok": True,
+            "groups": groups,
+            "presets": profile["presets"],
+            "active": profile["active"],
+            "bindings": [{"group": group, "preset": preset} for group, preset in profile["bindings"].items()],
+            "ambient": {
+                "global": ambient.model_dump(),
+                "fields": describe_group_fields(),
+                # 救援模式下没有 store：字段能看，但覆盖写不进去
+                "editable": store is not None,
+                "dir": str(store.root) if store is not None else "",
+            },
+            "style": {
+                "available": bool(style),
+                "stats": style.get("stats") or {},
+                "config": style.get("config") or {},
+            },
+            "kb": {
+                "available": bool(groupkb),
+                "stats": groupkb.get("stats") or {},
+                "config": groupkb.get("config") or {},
+            },
+        }
+
+    def group_detail(self, group_id: str) -> tuple[int, dict[str, Any]]:
+        """单个群：实时档案 + 模型绑定 + 接话覆盖 + 风格/记忆明细。"""
+        target = str(group_id or "").strip()
+        if not target:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少群标识"}
+
+        profile = self._group_profile()
+        preset = profile["bindings"].get(target, "")
+        preset_names = {item["id"]: item["name"] for item in profile["presets"]}
+
+        info: dict[str, Any] = {}
+        info_error = "群信息解析不可用（控制台未连上机器人）"
+        if self.group_directory is not None:
+            try:
+                info, info_error = self.group_directory.detail(target)
+            except Exception as exc:  # 展示层失败不该让请求 500
+                info, info_error = {}, f"群信息解析失败（{type(exc).__name__}）"
+
+        store = self.group_config
+        overrides = store.override(target) if store is not None else {}
+        raw, _err = _parse_raw(self.read_text()[0])
+        ambient = _ambient_from_raw(raw)
+        effective = store.ambient_for(target).model_dump() if store is not None else ambient.model_dump()
+
+        style = self._archive_snapshot("style")
+        style_item = next(
+            (
+                item
+                for item in (style.get("groups") or [])
+                if isinstance(item, dict) and str(item.get("group_id") or "") == target
+            ),
+            {},
+        )
+
+        notes: list[dict[str, Any]] = []
+        kb = self._archive_snapshot("kb")
+        source = self.sources.get("kb")
+        if source is not None and source.detail is not None:
+            try:
+                notes = source.detail(target) or []
+            except Exception as exc:  # 读不到记忆只影响这一块
+                _log.debug(f"kb notes failed group={target[:8]}… err={type(exc).__name__}: {exc}")
+        kb_item = next(
+            (
+                item
+                for item in (kb.get("groups") or [])
+                if isinstance(item, dict) and str(item.get("group_id") or "") == target
+            ),
+            {},
+        )
+
+        return HTTPStatus.OK, {
+            "ok": True,
+            "group": target,
+            "info": info,
+            "info_error": info_error,
+            "preset": preset,
+            "preset_name": preset_names.get(preset, preset) or "默认模型",
+            "presets": profile["presets"],
+            "active": profile["active"],
+            "overrides": overrides,
+            "ambient": {
+                "global": ambient.model_dump(),
+                "effective": effective,
+                "fields": describe_group_fields(),
+                "editable": store is not None,
+            },
+            "style": style_item,
+            "kb": {"notes": notes, "group": kb_item},
+        }
+
+    def save_group_ambient(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """整份替换某群的接话覆盖；``values`` 为空表等于恢复全部继承。"""
+        store = self.group_config
+        if store is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {
+                "ok": False,
+                "message": "分群配置未就绪（救援模式或没装配接话组件）",
+            }
+        group = str(payload.get("group") or "").strip()
+        if not group:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少群标识"}
+        values = payload.get("values")
+        if values is None:
+            values = {}
+        if not isinstance(values, dict):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "values 应当是字段表"}
+
+        try:
+            saved = store.save_ambient(group, values)
+        except GroupConfigError as exc:
+            return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "message": str(exc)}
+        except OSError as exc:
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"写盘失败：{exc}"}
+        _log.info(f"group ambient saved group={group[:8]}… fields={len(saved)}")
+        return HTTPStatus.OK, {"ok": True, "group": group, "overrides": saved, "view": self.groups_view()}
 
     def _style_groups(self) -> list[dict[str, Any]]:
         """群风格已记录的群（按活跃度排序）；没装配风格组件时为空。"""
@@ -1765,6 +1990,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._sticker_binary(route[len("/api/stickers/file/") :])
         elif route == "/api/profiles":
             self._json(HTTPStatus.OK, self.state.profiles_view())
+        elif route == "/api/groups":
+            self._json(HTTPStatus.OK, self.state.groups_view())
+        elif route == "/api/groups/detail":
+            group = (query.get("group") or [""])[0]
+            status, body = self.state.group_detail(group)
+            self._json(status, body)
         elif route == "/api/group-names":
             raw_ids = (query.get("ids") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:50]
@@ -1836,6 +2067,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/tts/voices/delete":
             status, body = self.state.delete_tts_voice(payload)
+            self._json(status, body)
+            return
+        if route == "/api/groups/ambient":
+            status, body = self.state.save_group_ambient(payload)
             self._json(status, body)
             return
         if route == "/api/profiles/save":
@@ -1943,6 +2178,10 @@ class ConsoleHandle:
     def attach_group_names(self, directory: Any) -> None:
         """注入群名目录（装配完成后才有 API 与事件循环）。"""
         self.server.state.group_directory = directory  # type: ignore[attr-defined]
+
+    def attach_group_config(self, store: GroupConfigStore) -> None:
+        """注入分群配置 store：与运行期共用同一实例，写盘即生效。"""
+        self.server.state.group_config = store  # type: ignore[attr-defined]
 
     def attach_reload(self, reloader: Callable[[], dict[str, Any]]) -> None:
         """注入热重载回调；保存成功后同步调用，返回值原样给前端。"""

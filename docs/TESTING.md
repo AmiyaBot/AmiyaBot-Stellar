@@ -32,6 +32,7 @@
 | 谁能 import 框架 | `ARCHITECTURE.md` §分层 | `test_isolation.py` |
 | 注释与文档的写法 | `AGENTS.md` §注释与文档 | `test_doc_hygiene.py` |
 | 配置结构、必填项、模板 | `CONFIGURATION.md` | `test_config.py` |
+| 分群接话覆盖（继承 / 恢复 / 值域） | `CONFIGURATION.md` §ambient | `test_group_config.py` |
 | 保存后的热重载 | `OPERATIONS.md` §配置控制台 | `test_reload.py` |
 | 模型预设、角色组合、群绑定、旧写法折叠 | `MODELS.md`、`CONFIGURATION.md` §profiles | `test_profiles.py` |
 | 角色派发（对话 / 预筛 / 表情打标）与默认组合 | `MODELS.md` | `test_roles.py` |
@@ -66,8 +67,8 @@
 | 回复记录 | `OPERATIONS.md` §配置控制台 | `test_journal.py` |
 | HTTP 报文采集（URL / 状态 / 头 / 体、打码与截断） | `ARCHITECTURE.md` §核心契约 | `test_wire.py` |
 | 控制台 | `OPERATIONS.md` §配置控制台、`CONFIGURATION.md` §控制台前端 | `test_webui.py` |
-| 群配置探测与主动消息 | `BEHAVIOR.md` §6 | `test_group_state.py` |
-| 群名称解析 | `OPERATIONS.md` §配置控制台 | `test_groupinfo.py` |
+| 群内状态探测与主动消息 | `BEHAVIOR.md` §6 | `test_group_state.py` |
+| 群名称解析与群档案 | `OPERATIONS.md` §配置控制台 | `test_groupinfo.py` |
 | 框架胶水层 | `UPSTREAM.md` | `test_qq_glue.py` |
 | 日志格式 | — | `test_logging.py` |
 

@@ -695,8 +695,12 @@ class ParticipationGate:
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
         wall_clock: Callable[[], datetime] = datetime.now,
+        cfg_of: Callable[[str], AmbientConfig] | None = None,
     ) -> None:
         self._cfg = cfg
+        # 分群覆盖：同一个闸门服务所有群，判定前按群解析一次。默认没有解析器，
+        # 所有群共用传入的那份配置（测试与单群场景不必关心分群）。
+        self._cfg_of = cfg_of
         self._clock = clock
         self._rng = rng
         # 免打扰时段要的是「墙上时间」，与冷却用的单调时钟不是一回事：
@@ -705,6 +709,15 @@ class ParticipationGate:
         self._states: dict[str, _GroupState] = {}
 
     # ---------- 判定 ----------
+
+    def _cfg_for(self, group_id: str) -> AmbientConfig:
+        """该群生效的接话参数；解析器出错就退回全局值，判定不能因配置读失败而停摆。"""
+        if self._cfg_of is None:
+            return self._cfg
+        try:
+            return self._cfg_of(group_id)
+        except Exception:  # 覆盖文件损坏、并发写盘等，一律按全局配置继续
+            return self._cfg
 
     def evaluate(
         self,
@@ -717,9 +730,10 @@ class ParticipationGate:
         current = self._clock() if now is None else now
         if not messages:
             return _silent(reason="empty")
+        cfg = self._cfg_for(group_id)
 
         state = self._state(group_id)
-        self._settle_cold(state, messages, current)
+        self._settle_cold(state, messages, current, cfg)
 
         picked, miss = self._pick_candidate(messages, current)
         if picked is None:
@@ -733,7 +747,7 @@ class ParticipationGate:
         focus_text = _clip(focus.ctx.text)
         chain = state.reply_chain
 
-        if self._looks_addressed(focus):
+        if self._looks_addressed(focus, cfg):
             # 被点名不吃冷却/配额/比例：人家在问你，装没听见才不正常。
             # 回复链在 note_spoken 里随 reason="addressed" 归零（这是新一段对话）
             return ParticipationDecision(
@@ -751,12 +765,12 @@ class ParticipationGate:
         # 分数先算：被配额/参与率/冷却挡下的话轮也要带着分数进记录，否则调参时分不清
         # 挡掉的是高分问题还是低分闲聊。计算是纯正则；顺序仍是被点名优先、频率闸其次。
         breakdown: dict[str, float] = {}
-        score, score_reason = self.score_join(focus, messages[:start], details=breakdown)
+        score, score_reason = self.score_join(focus, messages[:start], details=breakdown, cfg=cfg)
         effective = score * state.willingness
         # 阈值分两档：提到名字（但不像在叫它）时门槛放低一点，
         # 纯旁观时门槛最高——插话是加进去的，不是被要求的。
-        mentioned = self._name_mentioned(focus)
-        threshold = self._cfg.addressed_confidence if mentioned else self._cfg.join_confidence
+        mentioned = self._name_mentioned(focus, cfg)
+        threshold = cfg.addressed_confidence if mentioned else cfg.join_confidence
         detail: dict[str, Any] = {
             "window": len(messages),
             "focus_index": [start, end],
@@ -775,15 +789,15 @@ class ParticipationGate:
             "last_spoke_ago_s": (
                 None if state.last_spoke_at is None else round(current - state.last_spoke_at, 1)
             ),
-            "cooldown_s": float(self._cfg.cooldown_s),
+            "cooldown_s": float(cfg.cooldown_s),
             "spoke_hour": len(state.speak_log),
             "spoke_day": len(state.day_log),
-            "quota_hour": int(self._cfg.quota_per_hour),
-            "quota_day": int(self._cfg.quota_per_day),
-            "quiet_hours": self._in_quiet_hours(),
-            "share_blocked": self._share_blocked(state, current),
-            "multi_party": self._multi_party_blocked(messages),
-            "judge_worthy": self._judge_worthy(effective),
+            "quota_hour": int(cfg.quota_per_hour),
+            "quota_day": int(cfg.quota_per_day),
+            "quiet_hours": self._in_quiet_hours(cfg),
+            "share_blocked": self._share_blocked(state, current, cfg),
+            "multi_party": self._multi_party_blocked(messages, cfg),
+            "judge_worthy": self._judge_worthy(effective, cfg),
         }
 
         def with_detail(decision: ParticipationDecision) -> ParticipationDecision:
@@ -805,7 +819,7 @@ class ParticipationGate:
 
         # 配额与参与率是所有主动开口的公共闸，必须排在「回我」之前：该分支会直接 return，
         # 排在它后面等于对最频繁的通路失效。被点名（addressed）已在上面豁免。
-        if not self._quota_ok(state, current):
+        if not self._quota_ok(state, current, cfg):
             return with_detail(
                 _silent(
                     score,
@@ -816,7 +830,7 @@ class ParticipationGate:
                 )
             )
         # 日配额是小时配额的兜底：一小时 4 条本身没错，但摊到一整天仍然太多。
-        if not self._day_quota_ok(state, current):
+        if not self._day_quota_ok(state, current, cfg):
             return with_detail(
                 _silent(
                     score,
@@ -827,7 +841,7 @@ class ParticipationGate:
                 )
             )
         # 免打扰时段只拦主动开口：半夜有人 @ 问正事，装死比出声更糟。
-        if self._in_quiet_hours():
+        if self._in_quiet_hours(cfg):
             return with_detail(
                 _silent(
                     score,
@@ -837,7 +851,7 @@ class ParticipationGate:
                     reply_chain=chain,
                 )
             )
-        if self._share_blocked(state, current):
+        if self._share_blocked(state, current, cfg):
             # 参与率超了：群里已经热闹到「它再说一句就成了主角」。
             # 只有这道闸会随着群活跃度自动变严，其余都是固定值。
             return with_detail(
@@ -850,16 +864,16 @@ class ParticipationGate:
                 )
             )
 
-        if self._is_reply_to_me(messages, start):
+        if self._is_reply_to_me(messages, start, cfg):
             # 「回我」不封顶就是活跃群里的乒乓：机器人一说完，下一个说话的人必然
             # 紧跟其后，于是每一句都判成「在回我」。三层限制：
             #   1. 连续接 max_reply_chain 句后**退回普通闸门**；
             #   2. 再自然也要隔 reply_min_gap_s；
             #   3. 上面的配额与参与率同样管它。
-            chain_full = chain >= max(1, int(self._cfg.max_reply_chain))
+            chain_full = chain >= max(1, int(cfg.max_reply_chain))
             gap_blocked = (
                 state.last_spoke_at is not None
-                and current - state.last_spoke_at < float(self._cfg.reply_min_gap_s)
+                and current - state.last_spoke_at < float(cfg.reply_min_gap_s)
             )
             if not chain_full and not gap_blocked:
                 detail["forced"] = "reply_to_me"
@@ -888,7 +902,7 @@ class ParticipationGate:
 
         # 几个人正在快速互相接话时插进去，打断感最强。排在「回我」之后：
         # 明确在回机器人的那句不算打断。默认关闭，见 suppress_multi_party。
-        if self._multi_party_blocked(messages):
+        if self._multi_party_blocked(messages, cfg):
             return with_detail(
                 _silent(
                     score,
@@ -910,7 +924,7 @@ class ParticipationGate:
                 )
             )
 
-        if state.last_spoke_at is not None and current - state.last_spoke_at < self._cfg.cooldown_s:
+        if state.last_spoke_at is not None and current - state.last_spoke_at < cfg.cooldown_s:
             return with_detail(
                 _silent(
                     score,
@@ -943,7 +957,7 @@ class ParticipationGate:
                 willingness=state.willingness,
                 focus_text=focus_text,
                 reply_chain=chain,
-                needs_judge=self._judge_worthy(effective),
+                needs_judge=self._judge_worthy(effective, cfg),
             )
         )
 
@@ -953,6 +967,7 @@ class ParticipationGate:
         context: Sequence[AmbientEntry] = (),
         *,
         details: dict[str, float] | None = None,
+        cfg: AmbientConfig | None = None,
     ) -> tuple[float, str]:
         """给「主动接话」打分（0–0.95）并给出理由标签。
 
@@ -1006,7 +1021,7 @@ class ParticipationGate:
             # @ 了别人不能一刀切。群里「@A 阿米娅刚才说的对吗」很常见——表面在找 A，
             # 实际在问机器人。按「这句是不是在说机器人」分三档：
             #   点了名 → 轻压（几乎照常接）；机器人刚开过口 → 减半；确实无关 → 全额压。
-            if self._name_mentioned(entry):
+            if self._name_mentioned(entry, cfg):
                 add("at_other_name", _AT_OTHER_PENALTY * _AT_OTHER_NAME_RATIO)
             elif self._self_spoke_within(entry, context):
                 add("at_other_self", _AT_OTHER_PENALTY * _AT_OTHER_SELF_RATIO)
@@ -1116,6 +1131,7 @@ class ParticipationGate:
         self,
         messages: Sequence[AmbientEntry],
         index: int,
+        cfg: AmbientConfig,
     ) -> bool:
         """候选那句是不是在回应机器人刚才说的话。
 
@@ -1143,7 +1159,7 @@ class ParticipationGate:
             return False
         # 窗口按「机器人说完 → 对方接话」这段算：隔了十分钟才回一句，
         # 那已经是新话题了，不是接着上一句说。
-        if candidate.ts - messages[before].ts > self._cfg.reply_window_s:
+        if candidate.ts - messages[before].ts > cfg.reply_window_s:
             return False
         return True
 
@@ -1206,7 +1222,7 @@ class ParticipationGate:
         state = self._state(group_id)
         current = self._clock() if now is None else now
         state.seen_log.append(current)
-        horizon = current - max(60.0, float(self._cfg.ratio_window_s))
+        horizon = current - max(60.0, float(self._cfg_for(group_id).ratio_window_s))
         while state.seen_log and state.seen_log[0] < horizon:
             state.seen_log.popleft()
 
@@ -1224,15 +1240,19 @@ class ParticipationGate:
 
     # ---------- 内部 ----------
 
-    def _name_mentioned(self, entry: AmbientEntry) -> bool:
-        """文本里是否出现了机器人的名字（不论是否在叫它）。"""
+    def _name_mentioned(self, entry: AmbientEntry, cfg: AmbientConfig | None = None) -> bool:
+        """文本里是否出现了机器人的名字（不论是否在叫它）。
+
+        ``cfg`` 留空表示用全局配置：纯打分入口（测试、调参脚本）没有群上下文。
+        """
         text = (entry.ctx.text or "").strip()
         if not text:
             return False
+        names = (cfg or self._cfg).names
         lowered = text.lower()
-        return any(name.lower() in lowered for name in self._cfg.names if name)
+        return any(name.lower() in lowered for name in names if name)
 
-    def _looks_addressed(self, entry: AmbientEntry) -> bool:
+    def _looks_addressed(self, entry: AmbientEntry, cfg: AmbientConfig | None = None) -> bool:
         """判断这条是不是在跟机器人说话。
 
         与 :func:`stellar.conversation.trigger.looks_like_summon` 用**同一套规则**。
@@ -1245,18 +1265,19 @@ class ParticipationGate:
         """
         if entry.ctx.origin == "mention":
             return True
-        return looks_like_summon(entry.ctx.text or "", self._cfg.names)
+        return looks_like_summon(entry.ctx.text or "", (cfg or self._cfg).names)
 
     def _settle_cold(
         self,
         state: _GroupState,
         messages: Sequence[AmbientEntry],
         now: float,
+        cfg: AmbientConfig,
     ) -> None:
         """发言后的观察窗口到期时结算：有人接话就回满意愿，没人接就衰减。"""
         if state.cold_settled or state.last_spoke_at is None:
             return
-        if now - state.last_spoke_at < self._cfg.cold_window_s:
+        if now - state.last_spoke_at < cfg.cold_window_s:
             return
 
         replied = any(entry.ts > state.last_spoke_at for entry in messages)
@@ -1264,32 +1285,32 @@ class ParticipationGate:
             state.willingness = 1.0
         else:
             state.willingness = max(
-                float(self._cfg.willingness_floor),
-                state.willingness * float(self._cfg.cold_decay_ratio),
+                float(cfg.willingness_floor),
+                state.willingness * float(cfg.cold_decay_ratio),
             )
         state.cold_settled = True
 
-    def _quota_ok(self, state: _GroupState, now: float) -> bool:
+    def _quota_ok(self, state: _GroupState, now: float, cfg: AmbientConfig) -> bool:
         """滑动一小时窗口内的发言数是否还有余量（0 表示不限制）。"""
-        quota = int(self._cfg.quota_per_hour)
+        quota = int(cfg.quota_per_hour)
         if quota <= 0:
             return True
         while state.speak_log and now - state.speak_log[0] >= 3600.0:
             state.speak_log.popleft()
         return len(state.speak_log) < quota
 
-    def _day_quota_ok(self, state: _GroupState, now: float) -> bool:
+    def _day_quota_ok(self, state: _GroupState, now: float, cfg: AmbientConfig) -> bool:
         """24 小时窗口内的发言数是否还有余量（0 表示不限制）。"""
-        quota = int(self._cfg.quota_per_day)
+        quota = int(cfg.quota_per_day)
         if quota <= 0:
             return True
         while state.day_log and now - state.day_log[0] >= _DAY_S:
             state.day_log.popleft()
         return len(state.day_log) < quota
 
-    def _in_quiet_hours(self) -> bool:
+    def _in_quiet_hours(self, cfg: AmbientConfig) -> bool:
         """当前是否落在免打扰时段（只拦主动开口，被点名早已豁免）。"""
-        windows = self._cfg.quiet_hours
+        windows = cfg.quiet_hours
         if not windows:
             return False
         now = self._wall_clock().time()
@@ -1306,32 +1327,32 @@ class ParticipationGate:
                 return True
         return False
 
-    def _share_blocked(self, state: _GroupState, now: float) -> bool:
+    def _share_blocked(self, state: _GroupState, now: float, cfg: AmbientConfig) -> bool:
         """参与率是否超限：窗口内「它说了几句 / 群里说了几句」。
 
         这是唯一**跟随群活跃度自动缩放**的闸：同样的配置，冷清群基本不触发，
         热闹群会把它压到很低频——正是「活跃群聊发言太多」需要的性质。
         分母只算旁听消息（被 @ 的那些不进 watcher），所以群里越热闹、分母越大。
         """
-        limit = float(self._cfg.max_speak_ratio)
+        limit = float(cfg.max_speak_ratio)
         if limit <= 0:
             return False
-        window = max(60.0, float(self._cfg.ratio_window_s))
+        window = max(60.0, float(cfg.ratio_window_s))
         seen = sum(1 for ts in state.seen_log if now - ts <= window)
-        if seen < max(1, int(self._cfg.ratio_min_messages)):
+        if seen < max(1, int(cfg.ratio_min_messages)):
             return False
         spoke = sum(1 for ts in state.speak_log if now - ts <= window)
         return spoke / seen > limit
 
-    def _multi_party_blocked(self, messages: Sequence[AmbientEntry]) -> bool:
+    def _multi_party_blocked(self, messages: Sequence[AmbientEntry], cfg: AmbientConfig) -> bool:
         """群里是否正在「多人快速接力」——这时插话打断感最强。
 
         只看末尾连续几条而不是整个窗口：隔了几分钟的多人发言不叫接力，
         叫各说各的。只数不同的人，同一个人连发几句不算「多人在聊」。
         """
-        if not self._cfg.suppress_multi_party:
+        if not cfg.suppress_multi_party:
             return False
-        gap = max(1.0, float(self._cfg.multi_party_gap_s))
+        gap = max(1.0, float(cfg.multi_party_gap_s))
         speakers: set[str] = set()
         previous_ts: float | None = None
         for entry in reversed(list(messages[-_MULTI_PARTY_WINDOW:])):
@@ -1354,14 +1375,14 @@ class ParticipationGate:
         since = entry.ts - _AT_OTHER_SELF_WINDOW_S
         return any(item.is_self and item.ts >= since for item in context)
 
-    def _judge_worthy(self, effective: float) -> bool:
+    def _judge_worthy(self, effective: float, cfg: AmbientConfig) -> bool:
         """这一轮要不要请判官再看一眼：只在灰区花这次调用。"""
-        if not self._cfg.judge_enabled:
+        if not cfg.judge_enabled:
             return False
-        high = float(self._cfg.judge_max_score)
+        high = float(cfg.judge_max_score)
         if high <= 0:
             return False
-        return float(self._cfg.judge_min_score) <= effective <= high
+        return float(cfg.judge_min_score) <= effective <= high
 
     def _state(self, group_id: str) -> _GroupState:
         state = self._states.get(group_id)
@@ -1405,10 +1426,13 @@ class AmbientWatcher:
         judge: Judge | None = None,
         control: GroupControl | None = None,
         on_decision: DecisionHandler | None = None,
+        cfg_of: Callable[[str], AmbientConfig] | None = None,
     ) -> None:
         self._buffer = buffer
         self._gate = gate
         self._cfg = cfg
+        # 分群覆盖：debounce、最小窗口、观察模式和预算都按群取
+        self._cfg_of = cfg_of
         self._on_join = on_join
         self._judge = judge
         self._control = control
@@ -1434,9 +1458,18 @@ class AmbientWatcher:
 
     # ---------- 外部接口 ----------
 
+    def _cfg_for(self, group_id: str) -> AmbientConfig:
+        """该群生效的接话参数；解析失败退回全局值，旁听链路不能停。"""
+        if self._cfg_of is None:
+            return self._cfg
+        try:
+            return self._cfg_of(group_id)
+        except Exception:  # 覆盖文件损坏、并发写盘等
+            return self._cfg
+
     def observe(self, group_id: str, ctx: RequestContext) -> None:
         """旁听到一条消息：入缓冲并重置该群的评估计时器。"""
-        if self._closed or not self._cfg.enabled or not group_id:
+        if self._closed or not group_id or not self._cfg_for(group_id).enabled:
             return
         self._buffer.push(group_id, ctx)
         # 参与率闸的分母：只记时间戳，不记内容
@@ -1452,7 +1485,7 @@ class AmbientWatcher:
         为什么被点名的也要记：不记的话，下一次别人问「那刚才那个呢」，
         缓冲里只剩机器人的回答，没有引发回答的那个问题，上下文是断的。
         """
-        if self._closed or not self._cfg.enabled or not group_id:
+        if self._closed or not group_id or not self._cfg_for(group_id).enabled:
             return
         self._buffer.push(group_id, ctx)
 
@@ -1498,7 +1531,7 @@ class AmbientWatcher:
         task = asyncio.current_task()
         log = get_logger(f"ambient:{group_id}", stage="ambient")
         try:
-            await asyncio.sleep(max(0.0, float(self._cfg.quiet_gap_s)))
+            await asyncio.sleep(max(0.0, float(self._cfg_for(group_id).quiet_gap_s)))
             await self._evaluate(group_id)
         except asyncio.CancelledError:
             raise
@@ -1512,6 +1545,7 @@ class AmbientWatcher:
         """跑一次判定；命中后按 ``observe_only`` 决定只记录还是真的发言。"""
         log = get_logger(f"ambient:{group_id}", stage="ambient")
         started = time.monotonic()
+        cfg = self._cfg_for(group_id)
         # 被要求闭嘴期间一次都不评估：连打分都不做。日志里留一行 muted，
         # 排查「为什么一句话都没接」时能直接排除这一层。
         if self._control is not None and self._control.silenced(group_id):
@@ -1526,7 +1560,7 @@ class AmbientWatcher:
             return
 
         messages = self._buffer.recent(group_id)
-        if len(messages) < max(1, int(self._cfg.min_window_messages)):
+        if len(messages) < max(1, int(cfg.min_window_messages)):
             return
 
         decision = self._gate.evaluate(group_id, messages)
@@ -1547,7 +1581,7 @@ class AmbientWatcher:
             self._publish(messages[-1].ctx, decision, messages, started)
             return
 
-        if self._cfg.observe_only or self._on_join is None:
+        if cfg.observe_only or self._on_join is None:
             self.would_join_count += 1
             decision.detail["observe_only"] = True
             log.info(
@@ -1581,7 +1615,7 @@ class AmbientWatcher:
             try:
                 verdict = await asyncio.wait_for(
                     self._judge.confirm(group_id, messages, decision, trace=collect),
-                    timeout=max(0.5, float(self._cfg.judge_timeout_s) + 0.5),
+                    timeout=max(0.5, float(cfg.judge_timeout_s) + 0.5),
                 )
             except Exception as exc:  # 判官失败必须降级放行
                 log.warning(f"judge failed err={type(exc).__name__}: {exc}, fallback=pass")
@@ -1644,7 +1678,7 @@ class AmbientWatcher:
         # 用 wait 而不是裸 await：外层必须有一道**不依赖下层响应取消**的硬上限，
         # 否则下层请求挂住时会话轮一直被占着，预算形同虚设。
         task = asyncio.create_task(self._on_join(ctx, decision, messages))
-        grace = max(1.0, float(self._cfg.budget_s)) + _JOIN_HARD_GRACE_S
+        grace = max(1.0, float(self._cfg_for(group_id).budget_s)) + _JOIN_HARD_GRACE_S
         try:
             done, _ = await asyncio.wait({task}, timeout=grace)
             if not done:
@@ -1675,8 +1709,9 @@ class AmbientWatcher:
             # 两处都打 INFO 会让同一条接话出现两行，按日志数发言条数会翻倍。
             log.debug(f"join recorded action={decision.action} chars={len(spoken)}")
             # 自己说过的话也入缓冲：否则下一句判不出是在回我，
-            # 模型生成时也看不到自己刚才问了什么。
-            self._buffer.push_self(group_id, spoken, name=self._bot_name)
+            # 模型生成时也看不到自己刚才问了什么。称呼按群取：有的群叫它兔兔。
+            names = self._cfg_for(group_id).names
+            self._buffer.push_self(group_id, spoken, name=names[0] if names else self._bot_name)
         except asyncio.CancelledError:
             task.cancel()
             raise

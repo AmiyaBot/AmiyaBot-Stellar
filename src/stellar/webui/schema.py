@@ -14,6 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from stellar.config.groupconfig import GROUP_AMBIENT_FIELD_SET
 from stellar.config.models import (
     AgentConfig,
     AmbientConfig,
@@ -384,6 +385,18 @@ AMBIENT = Section(
             "隐性 @ 名字",
             kind="tags",
         ),
+    ),
+)
+
+# 系统配置里只留「进程级」的旁听参数；开口频率与时机按群配，见群聊管理页。
+AMBIENT_GLOBAL = Section(
+    id="ambient",
+    title="旁听存储",
+    fields=(
+        Field("window_size", "旁听窗口", kind="int", min=2, unit="条"),
+        Field("persist", "重启后恢复"),
+        Field("dir", "存储目录", kind="str", mono=True, advanced=True),
+        Field("max_groups", "最多旁听群数", kind="int", min=1, unit="个"),
     ),
 )
 
@@ -1071,7 +1084,7 @@ SECTIONS: tuple[Section, ...] = (
     REPLY,
     IMAGES,
     MEDIA,
-    AMBIENT,
+    AMBIENT_GLOBAL,
     GROUPKB,
     STYLE,
     STICKERS,
@@ -1261,6 +1274,31 @@ def describe() -> list[dict[str, Any]]:
     return payload
 
 
+def describe_group_fields() -> list[dict[str, Any]]:
+    """群聊页的接话字段表：只列**可按群覆盖**的字段。
+
+    分组、标签与控件类型复用 ``AMBIENT`` 段；默认值仍取自 ``AmbientConfig``，
+    所以「全局默认」与「这个群覆盖」在界面上是同一套字段，只是作用域不同。
+    """
+    model = SECTION_MODELS["ambient"]
+    payload: list[dict[str, Any]] = []
+    for item in AMBIENT.fields:
+        if item.key not in GROUP_AMBIENT_FIELD_SET or item.key not in model.model_fields:
+            continue
+        low, high = _bounds(model.model_fields[item.key])
+        payload.append(
+            _field_payload(
+                f"ambient.{item.key}",
+                item,
+                resolved_kind("ambient", item),
+                low,
+                high,
+                _description(model, item.key),
+            )
+        )
+    return payload
+
+
 def describe_profile_fields() -> list[dict[str, Any]]:
     """模型配置弹窗的字段表（与主配置表单同构，前端复用同一套控件）。"""
     payload: list[dict[str, Any]] = []
@@ -1309,6 +1347,7 @@ __all__ = [
     "Field",
     "Section",
     "describe",
+    "describe_group_fields",
     "describe_profile_fields",
     "describe_servers",
     "field_defaults",

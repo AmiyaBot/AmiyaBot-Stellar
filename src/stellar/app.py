@@ -17,10 +17,12 @@ from stellar.config import (
     DEFAULT_CONFIG_PATH,
     LLM_ROLES,
     ROLE_CHAT,
+    GroupConfigStore,
     LLMConfig,
     Settings,
     TTSConfig,
     apply_hot,
+    group_config_root,
     load_settings,
     provider_profile,
 )
@@ -77,6 +79,8 @@ class AppContext:
     ambient_buffer: AmbientBuffer
     participation: ParticipationGate
     control: GroupControl
+    # 分群接话覆盖：控制台读写同一个实例，写盘即生效
+    group_config: GroupConfigStore
     watcher: AmbientWatcher
     style: StyleLearner
     groupkb: GroupKnowledge
@@ -451,13 +455,18 @@ async def assemble(
         behavior.ambient,
         store=AmbientStore(behavior.ambient.dir) if behavior.ambient.persist else None,
     )
-    participation = ParticipationGate(behavior.ambient)
+    # 分群接话配置：``config.yaml`` 的 ambient 段是默认值，data/group-config 只放
+    # 显式覆盖。运行期与配置台共用一个实例，配置台写盘后机器人下一轮就用新值。
+    group_config = GroupConfigStore(group_config_root(behavior.ambient.dir), behavior.ambient)
+    if group_config.groups():
+        log.info(f"group config overrides={len(group_config.groups())} dir={group_config.root}")
+    participation = ParticipationGate(behavior.ambient, cfg_of=group_config.ambient_for)
     # 群级控制（静默期）必须与旁听链路共用同一个实例：@ 与旁听各自记一份，
     # 「闭嘴」就只关掉一半。
     control = GroupControl()
-    # 灰区判官：本地分刚过线时的一次二分类确认。默认关，开了才建
-    # （它依赖主模型客户端，建了但不用等于白占一个引用）。
-    judge = LLMJudge(llm, behavior.ambient, names=behavior.ambient.names) if behavior.ambient.judge_enabled else None
+    # 灰区判官：``judge_enabled`` 可以按群覆盖，所以实例要常备——按全局开关决定建不建，
+    # 会让「全局关、某个群单独开」静默失效。不用它的时候成本只是一个引用。
+    judge = LLMJudge(llm, behavior.ambient, names=behavior.ambient.names, cfg_of=group_config.ambient_for)
     pipeline = Pipeline(
         agent=agent,
         memory=memory,
@@ -469,6 +478,7 @@ async def assemble(
         image_fetcher=images,
         image_cfg=behavior.images,
         ambient_cfg=behavior.ambient,
+        ambient_cfg_of=group_config.ambient_for,
         tickets=tickets,
         limiter=limiter,
         ambient_buffer=ambient_buffer,
@@ -485,6 +495,7 @@ async def assemble(
         buffer=ambient_buffer,
         gate=participation,
         cfg=behavior.ambient,
+        cfg_of=group_config.ambient_for,
         on_join=pipeline.handle_ambient,
         # 没开口的判定也要落记录：否则「为什么没接话」只能翻日志
         on_decision=pipeline.note_ambient_skip,
@@ -519,7 +530,14 @@ async def assemble(
     else:
         log.info("ambient disabled, only at-mention messages are handled")
     gateway = QQBotGateway.build(
-        settings, pipeline, watcher, tickets=tickets, style=style, groupkb=groupkb, stickers=stickers
+        settings,
+        pipeline,
+        watcher,
+        tickets=tickets,
+        style=style,
+        groupkb=groupkb,
+        stickers=stickers,
+        ambient_cfg_of=group_config.ambient_for,
     )
 
     return AppContext(
@@ -538,6 +556,7 @@ async def assemble(
         ambient_buffer=ambient_buffer,
         participation=participation,
         control=control,
+        group_config=group_config,
         watcher=watcher,
         style=style,
         groupkb=groupkb,
@@ -617,12 +636,16 @@ async def hot_reload(context: AppContext, fresh: Settings) -> ReloadResult:
     if "llm" in rebuilt:
         context.style.set_llm(context.llm)
         context.groupkb.set_llm(context.llm)
-    # 判官实例是装配时建的：开关或主模型变了都要重装，否则灰区判定会静默退回「不确认」
+    # 判官实例是装配时建的：主模型变了要重装；开关改为按群判定，实例常备不回收
     if "llm" in rebuilt or "ambient.judge_enabled" in plan.hot:
+        store = getattr(context, "group_config", None)
         context.watcher.set_judge(
-            LLMJudge(context.llm, behavior.ambient, names=behavior.ambient.names)
-            if behavior.ambient.judge_enabled
-            else None
+            LLMJudge(
+                context.llm,
+                behavior.ambient,
+                names=behavior.ambient.names,
+                cfg_of=store.ambient_for if store is not None else None,
+            )
         )
 
     get_logger(stage="config").info(
@@ -860,6 +883,8 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
             # 页面用短标识兜底，不影响任何回复链路。
             loop = asyncio.get_running_loop()
             console.attach_group_names(context.channel.group_directory(loop))
+            # 分群接话配置：与运行期共用同一个 store，写盘后立即影响判定
+            console.attach_group_config(context.group_config)
             # 保存即生效：控制台在 HTTP 线程里写盘，热更必须投递回这个循环
             console.attach_reload(make_reloader(context, config_path, loop))
         await context.serve()

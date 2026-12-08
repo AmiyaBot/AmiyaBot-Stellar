@@ -13,7 +13,7 @@ import os
 import random
 import tempfile
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any
@@ -747,6 +747,7 @@ class Pipeline:
         image_fetcher: ImageFetcher | None = None,
         image_cfg: ImageConfig | None = None,
         ambient_cfg: AmbientConfig | None = None,
+        ambient_cfg_of: Callable[[str], AmbientConfig] | None = None,
         tickets: ButtonTicketStore | None = None,
         limiter: ConcurrencyLimiter | None = None,
         ambient_buffer: AmbientBuffer | None = None,
@@ -771,6 +772,8 @@ class Pipeline:
         self.image_fetcher = image_fetcher
         self.image_cfg = image_cfg or ImageConfig()
         self.ambient_cfg = ambient_cfg or AmbientConfig()
+        # 分群覆盖：有的群更安静、有的群允许它叫别的名字，按群解析一次再取字段
+        self._ambient_cfg_of = ambient_cfg_of
         # 旁听缓冲：主链路（@ / 叫名字）的回复也要写进去，否则旁听侧不知道机器人说过什么。
         self.ambient_buffer = ambient_buffer
         # 群风格档案：回复路径只读内存，归纳由网关侧的 observe 触发。
@@ -922,7 +925,7 @@ class Pipeline:
         if self.control is not None and ctx.channel == "group":
             group_id = ctx.channel_id
             if detect_silence_command(ctx.text):
-                seconds = float(self.ambient_cfg.silence_s)
+                seconds = float(self._ambient_for(ctx).silence_s)
                 self.control.silence(group_id, seconds)
                 log.info(f"silenced group={group_id} user={ctx.user_id} for={seconds:g}s")
                 self._mark(rec, MODE_COMMAND, STATUS_SKIPPED, f"静默指令：{seconds:g}s 内不再开口")
@@ -1457,7 +1460,8 @@ class Pipeline:
         key = f"ambient:{ctx.channel_id or ctx.session_key}"
         log = get_logger(key, stage="ambient")
         started = time.monotonic()
-        budget = max(1.0, float(self.ambient_cfg.budget_s))
+        cfg = self._ambient_for(ctx)
+        budget = max(1.0, float(cfg.budget_s))
 
         # 先看图再说话：群里大半消息是图，不看图就只能接着字面胡说。
         # 抓图也算在接话预算里——超时的图不值得让整句话赶不上时机。
@@ -1627,9 +1631,9 @@ class Pipeline:
             return
 
         before = answer
-        answer = _soft_trim(answer, max(1, int(self.ambient_cfg.reply_max_chars)))
+        answer = _soft_trim(answer, max(1, int(cfg.reply_max_chars)))
         if before != answer:
-            _note_step(rec, "按字数软截断", before, answer, limit=int(self.ambient_cfg.reply_max_chars))
+            _note_step(rec, "按字数软截断", before, answer, limit=int(cfg.reply_max_chars))
         # 开头那段旁白不是要说的话：「（不接：他们在聊别的）不过我看过那部」只发后半句。
         # 旁白占满整条时上面已经判成沉默了，这里是「旁白 + 正文」的形态。
         before = answer
@@ -1703,6 +1707,15 @@ class Pipeline:
             return ""
         return _repeat_of_self(text, buffer.recent_self(group_id, window_s=_REPEAT_WINDOW_S))
 
+    def _ambient_for(self, ctx: RequestContext) -> AmbientConfig:
+        """该群生效的接话参数；解析失败退回全局值，主链路不能因此出错。"""
+        if self._ambient_cfg_of is None:
+            return self.ambient_cfg
+        try:
+            return self._ambient_cfg_of(ctx.channel_id or "")
+        except Exception:  # 覆盖文件损坏、并发写盘等
+            return self.ambient_cfg
+
     def _group_context(self, ctx: RequestContext) -> str | None:
         """该群最近几分钟的聊天记录，包成 system 块（私聊返回 None）。
 
@@ -1715,16 +1728,17 @@ class Pipeline:
         """
         if self.ambient_buffer is None or ctx.channel != "group" or not ctx.channel_id:
             return None
+        cfg = self._ambient_for(ctx)
         entries = self.ambient_buffer.recent_within(
             ctx.channel_id,
-            window_s=float(self.ambient_cfg.context_window_s),
+            window_s=float(cfg.context_window_s),
         )
         # 排除当前这条：网关在 handle 之前就把它写进缓冲了，
         # 不排除的话它会在群聊记录和用户消息里各出现一次。
         entries = [item for item in entries if item.ctx is not ctx]
         if not entries:
             return None
-        transcript = format_transcript(entries, max_chars=int(self.ambient_cfg.context_chars))
+        transcript = format_transcript(entries, max_chars=int(cfg.context_chars))
         return build_group_context(transcript) or None
 
     def _remember_own_speech(self, ctx: RequestContext, text: str) -> None:
@@ -1735,7 +1749,8 @@ class Pipeline:
         """
         if self.ambient_buffer is None or ctx.channel != "group" or not ctx.channel_id:
             return
-        name = self.ambient_cfg.names[0] if self.ambient_cfg.names else "阿米娅"
+        name = self._ambient_for(ctx).names
+        name = name[0] if name else "阿米娅"
         try:
             self.ambient_buffer.push_self(ctx.channel_id, text, name=name)
         except Exception as exc:  # 记缓冲失败绝不影响回复
@@ -2065,10 +2080,11 @@ class Pipeline:
         if self.image_fetcher is None or self.ambient_buffer is None:
             return []
 
+        cfg = self._ambient_for(ctx)
         urls = self.ambient_buffer.recent_images(
             ctx.channel_id,
-            limit=int(self.ambient_cfg.max_images),
-            window=int(self.ambient_cfg.image_window),
+            limit=int(cfg.max_images),
+            window=int(cfg.image_window),
         )
         if not urls:
             return []

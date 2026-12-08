@@ -12,13 +12,14 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 from amiyabot import AmiyaBot
 from amiyabot.adapters.tencent.qqGlobal import qq_global
 from amiyabot.adapters.tencent.qqGroup.builder import QQGroupChainBuilderOptions
 from amiyabot.builtin.message import Message
 
-from stellar.config import Settings
+from stellar.config import AmbientConfig, Settings
 from stellar.conversation.ambient import AmbientWatcher
 from stellar.conversation.at import downgrade_at_other_bot, has_unmatched_at_mark, mentions_other_bot
 from stellar.conversation.groupkb import GroupKnowledge
@@ -74,6 +75,7 @@ class QQBotGateway:
         style: StyleLearner | None = None,
         groupkb: GroupKnowledge | None = None,
         stickers: StickerService | None = None,
+        ambient_cfg_of: Callable[[str], AmbientConfig] | None = None,
     ) -> None:
         self._settings = settings
         self._pipeline = pipeline
@@ -85,6 +87,9 @@ class QQBotGateway:
         # 群知识库：与风格共用「接收群消息」这条通路，但存的是「说过什么」而不是「怎么说」
         self._groupkb = groupkb
         self._stickers = stickers
+        # 分群接话参数：判定「叫名字」与「能不能旁听」都要按群取，否则改一个群
+        # 的称呼会波及所有群。
+        self._ambient_cfg_of = ambient_cfg_of
         # 机器人互刷熔断：平台标不出所有机器人，只能靠「同一人连续点名」认
         self._loop_guard = LoopGuard(settings.behavior.bot.loop_guard_limit)
         self._bot: AmiyaBot | None = None
@@ -99,9 +104,10 @@ class QQBotGateway:
         style: StyleLearner | None = None,
         groupkb: GroupKnowledge | None = None,
         stickers: StickerService | None = None,
+        ambient_cfg_of: Callable[[str], AmbientConfig] | None = None,
     ) -> QQBotGateway:
         """装配 ``qq_global`` 适配器并注册消息处理器。"""
-        gateway = cls(settings, pipeline, watcher, tickets, style, groupkb, stickers)
+        gateway = cls(settings, pipeline, watcher, tickets, style, groupkb, stickers, ambient_cfg_of)
         gateway._create_bot()
         return gateway
 
@@ -180,7 +186,15 @@ class QQBotGateway:
                 # 没有 ref_msg_idx 的消息不可能「引用到我」，别白解析一遍引用块
                 if ref_id:
                     quoted_self = channel.knows_quote(ref_id, parse_quoted(data)[0])
-            trigger = classify(data, bot_cfg, ambient_cfg, quoted_self=quoted_self)
+            group = str(getattr(data, "channel_openid", "") or "")
+            # 隐性 @ 的判定用「这个群怎么称呼它」：有的群叫兔兔，全局名字里没有
+            trigger_cfg = ambient_cfg
+            if self._ambient_cfg_of is not None and group:
+                try:
+                    trigger_cfg = self._ambient_cfg_of(group)
+                except Exception as exc:  # 覆盖读失败按全局值判，判定不能停
+                    _log.debug(f"group ambient cfg failed err={type(exc).__name__}: {exc}")
+            trigger = classify(data, bot_cfg, trigger_cfg, quoted_self=quoted_self)
             # 只在「有歧义」时才去查自己的 openid：
             #   A) mentions 里有别的机器人 → 框架拿它当自己
             #   B) content 里的 @ 标记比 mentions 多 → 有对象不在 mentions 里

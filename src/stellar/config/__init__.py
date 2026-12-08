@@ -4,7 +4,14 @@
 数据模型在 :mod:`stellar.config.models`，加载与校验在 :mod:`stellar.config.loader`。
 """
 
-from stellar.config.loader import check_config, check_profiles, load_settings
+from stellar.config.groupconfig import (
+    GROUP_AMBIENT_FIELDS,
+    GroupConfigError,
+    GroupConfigStore,
+    group_config_root,
+    group_file_stem,
+)
+from stellar.config.loader import check_ambient, check_config, check_profiles, load_settings
 from stellar.config.models import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_MCP_NAME,
@@ -54,6 +61,11 @@ __all__ = [
     "DEFAULT_MCP_NAME",
     "EXAMPLE_CONFIG_PATH",
     "FIELD_HINTS",
+    "GROUP_AMBIENT_FIELDS",
+    "GroupConfigError",
+    "GroupConfigStore",
+    "group_config_root",
+    "group_file_stem",
     "OPTIONAL_FIELD_HINTS",
     "PROVIDERS",
     "REQUIRED_FIELD_HINTS",
@@ -91,6 +103,7 @@ __all__ = [
     "WebUIConfig",
     "apply_hot",
     "changed_paths",
+    "check_ambient",
     "check_config",
     "check_profiles",
     "fold_profiles",

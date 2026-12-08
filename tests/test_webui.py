@@ -29,7 +29,13 @@ from stellar.config import BehaviorConfig, Secrets, check_config
 from stellar.core.contracts import RequestContext
 from stellar.core.journal import ReplyJournal
 from stellar.webui import server as console
-from stellar.webui.schema import PROFILE_FIELDS, SECTIONS, describe, field_defaults
+from stellar.webui.schema import (
+    PROFILE_FIELDS,
+    SECTIONS,
+    describe,
+    describe_group_fields,
+    field_defaults,
+)
 from stellar.webui.yamlpatch import (
     ConfigDocument,
     PatchError,
@@ -243,8 +249,13 @@ def test_write_config_backup_and_mode(work_dir: Path) -> None:
 
 
 def test_schema_covers_every_behavior_field() -> None:
-    """``models.py`` 里的每个字段都必须在控制台出现——漏了就等于「网页改不到」。"""
+    """``models.py`` 里的每个字段都必须在控制台出现——漏了就等于「网页改不到」。
+
+    接话参数按群配置，字段表由 ``describe_group_fields`` 提供；它和系统配置页的
+    字段表合起来要覆盖全部行为字段。
+    """
     described = {f"{section['id']}.{field['key']}" for section in describe() for field in section["fields"]}
+    described |= {field["path"] for field in describe_group_fields()}
     missing: list[str] = []
 
     for name, info in BehaviorConfig.model_fields.items():
@@ -1226,3 +1237,72 @@ def test_save_expense_query_setting(work_dir: Path) -> None:
         updated = path.read_text(encoding="utf-8")
         assert updated.startswith(original)
         assert yaml.safe_load(updated)["system"] == {"allow_expense_query": enabled}
+
+
+# ---------------------------------------------------------------------------
+# 群聊管理：接话参数从系统配置搬到这里
+# ---------------------------------------------------------------------------
+
+
+def test_ambient_join_fields_live_on_group_page() -> None:
+    """系统配置只留进程级旁听参数；开口频率与时机按群配。"""
+    ambient = next(section for section in describe() if section["id"] == "ambient")
+    assert {field["key"] for field in ambient["fields"]} == {"window_size", "persist", "dir", "max_groups"}
+
+    keys = {field["key"] for field in describe_group_fields()}
+    assert {"cooldown_s", "quota_per_hour", "quota_per_day", "join_confidence", "quiet_hours", "names"} <= keys
+    assert "window_size" not in keys and "dir" not in keys
+
+
+def test_group_view_needs_store_for_editing(work_dir: Path) -> None:
+    state = _state(_write(work_dir))
+    view = state.groups_view()
+
+    assert view["ok"] is True
+    assert view["ambient"]["editable"] is False
+    assert view["groups"] == []
+    # 字段表照常返回：救援模式下也该看得见默认值
+    assert view["ambient"]["fields"]
+
+
+def test_group_overrides_round_trip(work_dir: Path) -> None:
+    from stellar.config import AmbientConfig, GroupConfigStore
+
+    path = _write(work_dir)
+    state = _state(path)
+    state.group_config = GroupConfigStore(work_dir / "group-config", AmbientConfig())
+
+    status, body = state.save_group_ambient({"group": "g-1", "values": {"cooldown_s": 120.0}})
+    assert status == 200 and body["overrides"] == {"cooldown_s": 120.0}
+    assert [item["id"] for item in body["view"]["groups"]] == ["g-1"]
+    assert body["view"]["groups"][0]["override_count"] == 1
+
+    status, detail = state.group_detail("g-1")
+    assert status == 200
+    assert detail["overrides"] == {"cooldown_s": 120.0}
+    assert detail["ambient"]["effective"]["cooldown_s"] == 120.0
+    # 只有覆盖的那一项变了，其余仍跟随全局
+    assert detail["ambient"]["effective"]["quota_per_hour"] == detail["ambient"]["global"]["quota_per_hour"]
+    # 没有群信息目录时只降级这一块，不影响配置
+    assert detail["info_error"]
+
+    # 空 values = 恢复全部继承
+    status, body = state.save_group_ambient({"group": "g-1", "values": {}})
+    assert status == 200 and body["overrides"] == {}
+    assert body["view"]["groups"] == []
+
+
+def test_group_overrides_reject_global_only_and_invalid(work_dir: Path) -> None:
+    from stellar.config import AmbientConfig, GroupConfigStore
+
+    state = _state(_write(work_dir))
+    state.group_config = GroupConfigStore(work_dir / "group-config", AmbientConfig())
+
+    status, body = state.save_group_ambient({"group": "g-1", "values": {"dir": "x"}})
+    assert status == 422 and "dir" in body["message"]
+
+    status, body = state.save_group_ambient({"group": "g-1", "values": {"cooldown_s": -5}})
+    assert status == 422 and "cooldown_s" in body["message"]
+
+    status, body = state.save_group_ambient({"group": "", "values": {}})
+    assert status == 400

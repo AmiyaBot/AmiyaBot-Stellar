@@ -19,6 +19,7 @@ from stellar.config.models import (
     EXAMPLE_CONFIG_PATH,
     FIELD_HINTS,
     REQUIRED_FIELD_HINTS,
+    AmbientConfig,
     BehaviorConfig,
     LLMConfig,
     ProfilesSection,
@@ -267,6 +268,34 @@ def check_profiles(profiles: ProfilesSection, base: LLMConfig) -> list[str]:
     return invalid
 
 
+def check_ambient(ambient: AmbientConfig) -> list[str]:
+    """``ambient`` 段的取值校验（启动期与「分群覆盖」共用同一套规则）。
+
+    分群覆盖最终会合并成一份 ``AmbientConfig`` 交给运行时，值域必须和全局一致；
+    规则只写在这里，别在控制台再抄一遍。
+    """
+    invalid: list[str] = []
+    if ambient.window_size < 2:
+        invalid.append("ambient.window_size：必须 >= 2（少于 2 条无法判断话轮）")
+    if ambient.quiet_gap_s < 0:
+        invalid.append("ambient.quiet_gap_s：不能为负数")
+    if ambient.cooldown_s < 0:
+        invalid.append("ambient.cooldown_s：不能为负数")
+    if ambient.quota_per_hour < 0:
+        invalid.append("ambient.quota_per_hour：不能为负数（0 表示不限制）")
+    if not 0 < ambient.join_confidence <= 1:
+        invalid.append("ambient.join_confidence：需要落在 (0, 1]")
+    if not 0 < ambient.addressed_confidence <= 1:
+        invalid.append("ambient.addressed_confidence：需要落在 (0, 1]")
+    if not 0 < ambient.cold_decay_ratio <= 1:
+        invalid.append("ambient.cold_decay_ratio：需要落在 (0, 1]")
+    if not 0 <= ambient.willingness_floor <= 1:
+        invalid.append("ambient.willingness_floor：需要落在 [0, 1]")
+    if ambient.budget_s <= 0:
+        invalid.append("ambient.budget_s：必须 > 0")
+    return invalid
+
+
 def _cross_validate(
     behavior: BehaviorConfig,
     profiles: ProfilesSection,
@@ -358,24 +387,7 @@ def _cross_validate(
         invalid.append("concurrency.queue_wait_s：必须 > 0")
 
     ambient = behavior.ambient
-    if ambient.window_size < 2:
-        invalid.append("ambient.window_size：必须 >= 2（少于 2 条无法判断话轮）")
-    if ambient.quiet_gap_s < 0:
-        invalid.append("ambient.quiet_gap_s：不能为负数")
-    if ambient.cooldown_s < 0:
-        invalid.append("ambient.cooldown_s：不能为负数")
-    if ambient.quota_per_hour < 0:
-        invalid.append("ambient.quota_per_hour：不能为负数（0 表示不限制）")
-    if not 0 < ambient.join_confidence <= 1:
-        invalid.append("ambient.join_confidence：需要落在 (0, 1]")
-    if not 0 < ambient.addressed_confidence <= 1:
-        invalid.append("ambient.addressed_confidence：需要落在 (0, 1]")
-    if not 0 < ambient.cold_decay_ratio <= 1:
-        invalid.append("ambient.cold_decay_ratio：需要落在 (0, 1]")
-    if not 0 <= ambient.willingness_floor <= 1:
-        invalid.append("ambient.willingness_floor：需要落在 [0, 1]")
-    if ambient.budget_s <= 0:
-        invalid.append("ambient.budget_s：必须 > 0")
+    invalid.extend(check_ambient(ambient))
     if ambient.join_confidence < ambient.addressed_confidence:
         warn(
             f"ambient.join_confidence={ambient.join_confidence} 低于 "

@@ -446,6 +446,122 @@ body {
 }
 .entry-meta { margin-top: 4px; font-size: 11px; color: var(--ink-3); display: flex; gap: 10px; flex-wrap: wrap; }
 
+/* 群聊管理：左群列表 + 右详情（聊天软件的骨架） --------------------------- */
+.gm-shell {
+  display: grid;
+  grid-template-columns: minmax(240px, 300px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.gm-side {
+  position: sticky;
+  top: calc(var(--topbar-h) + 14px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.gm-side-head { display: flex; align-items: center; gap: 8px; }
+.gm-side-head .n-input { flex: 1; min-width: 0; }
+.gm-list { max-height: calc(100vh - var(--topbar-h) - 190px); padding-right: 2px; }
+.gm-add { display: flex; align-items: center; gap: 6px; }
+.gm-add .n-input { flex: 1; min-width: 0; }
+
+.gm-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+.gm-item + .gm-item { margin-top: 4px; }
+.gm-item:hover { background: var(--surface-2); }
+.gm-item:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; }
+.gm-item.is-active {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  border-color: var(--accent);
+}
+.gm-avatar {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 26%, var(--surface));
+  color: var(--accent-strong);
+}
+.gm-avatar.is-default { background: var(--surface-2); color: var(--ink-3); font-size: 12.5px; }
+.gm-avatar.is-large { width: 46px; height: 46px; font-size: 18px; }
+.gm-item-main { flex: 1; min-width: 0; }
+.gm-item-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.gm-item-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 560;
+}
+.gm-item-sub {
+  margin-top: 2px;
+  display: flex;
+  gap: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.gm-main { min-width: 0; }
+.gm-head { display: flex; align-items: center; gap: 12px; }
+.gm-head-text { min-width: 0; }
+.gm-head-title { font-size: 16px; font-weight: 650; }
+
+/* 接话字段：标签 + 控件 + 「单独设置 / 恢复继承」；继承态整格淡化 */
+.gm-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px;
+}
+.gm-field {
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.gm-field.is-inherited { background: var(--surface-2); border-style: dashed; }
+.gm-field-head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.gm-field-label { font-size: 12.5px; font-weight: 560; }
+.gm-field-key { font-size: 10px; color: var(--ink-3); }
+.gm-field-unit { margin-left: auto; font-size: 11px; color: var(--ink-3); }
+.gm-field-toggle {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-strong);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.gm-field-toggle:hover { text-decoration: underline; }
+.gm-field-toggle:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; border-radius: 3px; }
+.gm-field-control { display: flex; align-items: center; min-height: 30px; }
+/* 六个表层指标在宽卡里会排成 5+1：固定三列，两行对齐更好读 */
+.gm-main .surface-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+@media (max-width: 1100px) {
+  .gm-shell { grid-template-columns: 1fr; }
+  .gm-side { position: static; }
+  .gm-list { max-height: 40vh; }
+  .gm-fields { grid-template-columns: 1fr; }
+}
+
 @media (max-width: 1100px) {
   .config-shell { grid-template-columns: 1fr; }
   .config-nav { position: static; }

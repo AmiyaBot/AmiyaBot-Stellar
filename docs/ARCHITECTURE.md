@@ -15,7 +15,7 @@
 | 词 | 指什么 |
 |---|---|
 | MCP 知识库 | 外部 MCP 服务提供的游戏资料（干员、材料、关卡、公开招募）。本文说「知识库」都指它 |
-| 群记忆 | `groupkb` 段。把一个群里「聊过什么」归纳成带时间的条目，只存归纳结果。控制台里对应的视图叫「知识库」 |
+| 群记忆 | `groupkb` 段。把一个群里「聊过什么」归纳成带时间的条目，只存归纳结果。控制台里在「群聊管理」右栏按群查看 |
 | 群风格 | `style` 段。只学一个群「怎么说」，不学「说什么」 |
 | 被点名 | @ 机器人、私聊、引用机器人的消息、在群里叫名字。这几类走完整 Agent |
 | 旁听 | 收到群里没点名的消息，放进缓冲，不直接回 |
@@ -77,6 +77,7 @@ src/stellar/
 ├── config/
 │   ├── models.py        pydantic 模型：默认值、约束、界面说明（Field 的 description）
 │   ├── loader.py        只读 config.yaml，一次性汇总校验
+│   ├── groupconfig.py   分群覆盖：data/group-config 的读写与合并（全局 → 单群）
 │   └── reload.py        保存后的热重载：哪些字段原地生效、哪些要重启
 ├── integrations/
 │   ├── llm.py           OpenAI 兼容客户端（tools / tool_calls / 图片 / 重试）
@@ -91,7 +92,7 @@ src/stellar/
 │       ├── channel.py   回复通道 + 按钮事件回应
 │       ├── chain.py     正文 / @ / 内联键盘的构造
 │       ├── state.py     群维度配置探测与缓存
-│       ├── groupinfo.py 群名称解析与缓存（控制台展示）
+│       ├── groupinfo.py 群名称 / 群档案解析与缓存（控制台展示）
 │       └── payload.py   事件体归一化
 ├── agent/
 │   ├── agent.py         多轮工具调用循环 + 各类降级
@@ -123,7 +124,7 @@ src/stellar/
 │   ├── amiya.md         人设长提示词（外置，改语气只改这里）
 │   └── loader.py        读取 + 缓存 + 兜底
 ├── webui/               控制台（标准库 http.server；前端是入库的 Vue 3 + Naive UI 静态资源）
-│   ├── server.py        路由与数据接口：控制台 / 系统配置 / 模型配置 / 回复记录 / 知识库 / 群风格 / 表情包
+│   ├── server.py        路由与数据接口：控制台 / 系统配置 / 模型配置 / 群聊管理 / 回复记录 / 表情包
 │   ├── schema.py        字段表：分组、标签、控件类型（默认值、约束与说明文字取自 config/models.py）
 │   ├── yamlpatch.py     文本级补丁：改值不丢注释
 │   ├── probe.py         模型配置页「测试连接」的连通性探测
@@ -193,7 +194,7 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 `context.messages` 存最后一次请求实际发出的消息快照（含工具回填），用来核对「模型到底看到了什么」。
 记录是旁路，写入失败只 warn，不影响回复。
 
-「知识库」「群风格」两个视图读的是组件自己的 `snapshot()`（内存里的档案 + 当前配置），
+「群聊管理」里的群风格与群记忆读的是组件自己的 `snapshot()`（内存里的档案 + 当前配置），
 由装配根以 `PageSource` 注入，控制台不反向 import 会话层。重置按钮走组件自身的
 `reset()`，与群里 `/memory reset`、`/style reset` 是同一条路径。
 

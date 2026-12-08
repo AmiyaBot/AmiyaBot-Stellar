@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Protocol, runtime_checkable
 
 from stellar.config import AmbientConfig
@@ -129,10 +129,21 @@ class LLMJudge:
         cfg: AmbientConfig,
         *,
         names: Sequence[str],
+        cfg_of: Callable[[str], AmbientConfig] | None = None,
     ) -> None:
         self._llm = llm
         self._cfg = cfg
         self._names = list(names)
+        # 分群覆盖：称呼与超时按群取，判官提示词里写错名字会直接判错人
+        self._cfg_of = cfg_of
+
+    def _cfg_for(self, group_id: str) -> AmbientConfig:
+        if self._cfg_of is None:
+            return self._cfg
+        try:
+            return self._cfg_of(group_id)
+        except Exception:  # 覆盖读失败按全局值判，判官不能因此不工作
+            return self._cfg
 
     async def confirm(
         self,
@@ -143,8 +154,10 @@ class LLMJudge:
         trace: TraceSink | None = None,
     ) -> bool | None:
         log = get_logger(f"ambient:{group_id}", stage="judge")
-        prompt = build_judge_prompt(messages, decision, names=self._names)
-        timeout_s = max(0.5, float(self._cfg.judge_timeout_s))
+        cfg = self._cfg_for(group_id)
+        names = list(cfg.names) or self._names
+        prompt = build_judge_prompt(messages, decision, names=names)
+        timeout_s = max(0.5, float(cfg.judge_timeout_s))
         emit(
             trace,
             "judge",
@@ -152,7 +165,7 @@ class LLMJudge:
             summary=f"判官请求 · 提示词 {len(prompt)} 字 · 窗口 {len(messages)} 条 · 超时 {timeout_s:g}s",
             data={
                 "prompt": clip(prompt, TEXT_LIMIT),
-                "names": list(self._names),
+                "names": names,
                 "messages": len(messages),
                 "timeout_s": timeout_s,
                 "focus": clip(decision.focus_text, TEXT_LIMIT),
