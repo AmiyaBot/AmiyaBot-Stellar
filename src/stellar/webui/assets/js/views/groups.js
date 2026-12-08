@@ -674,9 +674,14 @@
                 style="margin-bottom: 10px"
               >
                 <div class="row-between" style="gap: 12px; align-items: center; flex-wrap: wrap">
-                  <span style="font-size: 12.5px">
-                    它收不到这里的消息，也不会再回复。可以删掉这个群：解绑模型组合，并清掉分群覆盖、群风格与群记忆。
-                  </span>
+                  <div style="min-width: 0">
+                    <div style="font-size: 12.5px">
+                      它收不到这里的消息，也不会再回复。可以删掉这个群：解绑模型组合，并清掉分群覆盖、群风格与群记忆。
+                    </div>
+                    <div v-if="detail.info_error" class="mono" style="font-size: 11px; margin-top: 4px; opacity: .8">
+                      {{ detail.info_error }}
+                    </div>
+                  </div>
                   <n-popconfirm @positive-click="deleteGroup">
                     <template #trigger>
                       <n-button size="small" type="error" secondary>删除这个群</n-button>
@@ -686,7 +691,13 @@
                 </div>
               </n-alert>
 
-              <n-alert v-if="detail.info_error" type="warning" :bordered="false" style="margin-bottom: 10px">
+              <!-- 已退群时原因已经在红条里，不再重复一条黄条 -->
+              <n-alert
+                v-if="detail.info_error && detail.in_group !== false"
+                type="warning"
+                :bordered="false"
+                style="margin-bottom: 10px"
+              >
                 {{ detail.info_error }}
               </n-alert>
 
