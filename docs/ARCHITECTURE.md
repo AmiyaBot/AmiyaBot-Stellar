@@ -78,6 +78,7 @@ src/stellar/
 │   ├── models.py        pydantic 模型：默认值、约束、界面说明（Field 的 description）
 │   ├── loader.py        只读 config.yaml，一次性汇总校验
 │   ├── groupconfig.py   分群覆盖：data/group-config 的读写与合并（全局 → 单群）
+│   ├── blocklist.py     分群屏蔽名单：data/group-block（ignore / drop 两档）
 │   └── reload.py        保存后的热重载：哪些字段原地生效、哪些要重启
 ├── integrations/
 │   ├── llm.py           OpenAI 兼容客户端（tools / tool_calls / 图片 / 重试）

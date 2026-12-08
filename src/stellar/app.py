@@ -17,11 +17,13 @@ from stellar.config import (
     DEFAULT_CONFIG_PATH,
     LLM_ROLES,
     ROLE_CHAT,
+    Blocklist,
     GroupConfigStore,
     LLMConfig,
     Settings,
     TTSConfig,
     apply_hot,
+    block_root,
     group_config_root,
     load_settings,
     provider_profile,
@@ -81,6 +83,8 @@ class AppContext:
     control: GroupControl
     # 分群接话覆盖：控制台读写同一个实例，写盘即生效
     group_config: GroupConfigStore
+    # 分群屏蔽名单：网关、主链路与控制台共用同一个实例
+    blocklist: Blocklist
     watcher: AmbientWatcher
     style: StyleLearner
     groupkb: GroupKnowledge
@@ -460,6 +464,12 @@ async def assemble(
     group_config = GroupConfigStore(group_config_root(behavior.ambient.dir), behavior.ambient)
     if group_config.groups():
         log.info(f"group config overrides={len(group_config.groups())} dir={group_config.root}")
+    blocklist = Blocklist(block_root(behavior.ambient.dir))
+    if blocklist.groups():
+        log.info(
+            "blocked groups="
+            + ", ".join(f"{group[:8]}…/{len(blocklist.users(group))}" for group in blocklist.groups())
+        )
     participation = ParticipationGate(behavior.ambient, cfg_of=group_config.ambient_for)
     # 群级控制（静默期）必须与旁听链路共用同一个实例：@ 与旁听各自记一份，
     # 「闭嘴」就只关掉一半。
@@ -479,6 +489,7 @@ async def assemble(
         image_cfg=behavior.images,
         ambient_cfg=behavior.ambient,
         ambient_cfg_of=group_config.ambient_for,
+        blocklist=blocklist,
         tickets=tickets,
         limiter=limiter,
         ambient_buffer=ambient_buffer,
@@ -538,6 +549,7 @@ async def assemble(
         groupkb=groupkb,
         stickers=stickers,
         ambient_cfg_of=group_config.ambient_for,
+        blocklist=blocklist,
     )
 
     return AppContext(
@@ -557,6 +569,7 @@ async def assemble(
         participation=participation,
         control=control,
         group_config=group_config,
+        blocklist=blocklist,
         watcher=watcher,
         style=style,
         groupkb=groupkb,
@@ -885,6 +898,7 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
             console.attach_group_names(context.channel.group_directory(loop))
             # 分群接话配置：与运行期共用同一个 store，写盘后立即影响判定
             console.attach_group_config(context.group_config)
+            console.attach_blocklist(context.blocklist)
             # 保存即生效：控制台在 HTTP 线程里写盘，热更必须投递回这个循环
             console.attach_reload(make_reloader(context, config_path, loop))
         await context.serve()

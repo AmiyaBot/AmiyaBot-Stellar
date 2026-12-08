@@ -19,7 +19,7 @@ from amiyabot.adapters.tencent.qqGlobal import qq_global
 from amiyabot.adapters.tencent.qqGroup.builder import QQGroupChainBuilderOptions
 from amiyabot.builtin.message import Message
 
-from stellar.config import AmbientConfig, Settings
+from stellar.config import AmbientConfig, Blocklist, Settings
 from stellar.conversation.ambient import AmbientWatcher
 from stellar.conversation.at import downgrade_at_other_bot, has_unmatched_at_mark, mentions_other_bot
 from stellar.conversation.groupkb import GroupKnowledge
@@ -76,6 +76,7 @@ class QQBotGateway:
         groupkb: GroupKnowledge | None = None,
         stickers: StickerService | None = None,
         ambient_cfg_of: Callable[[str], AmbientConfig] | None = None,
+        blocklist: Blocklist | None = None,
     ) -> None:
         self._settings = settings
         self._pipeline = pipeline
@@ -90,6 +91,8 @@ class QQBotGateway:
         # 分群接话参数：判定「叫名字」与「能不能旁听」都要按群取，否则改一个群
         # 的称呼会波及所有群。
         self._ambient_cfg_of = ambient_cfg_of
+        # 分群屏蔽名单：drop 在网关直接丢弃，ignore 只进上下文、不进回复
+        self._blocklist = blocklist
         # 机器人互刷熔断：平台标不出所有机器人，只能靠「同一人连续点名」认
         self._loop_guard = LoopGuard(settings.behavior.bot.loop_guard_limit)
         self._bot: AmiyaBot | None = None
@@ -105,9 +108,20 @@ class QQBotGateway:
         groupkb: GroupKnowledge | None = None,
         stickers: StickerService | None = None,
         ambient_cfg_of: Callable[[str], AmbientConfig] | None = None,
+        blocklist: Blocklist | None = None,
     ) -> QQBotGateway:
         """装配 ``qq_global`` 适配器并注册消息处理器。"""
-        gateway = cls(settings, pipeline, watcher, tickets, style, groupkb, stickers, ambient_cfg_of)
+        gateway = cls(
+            settings,
+            pipeline,
+            watcher,
+            tickets,
+            style,
+            groupkb,
+            stickers,
+            ambient_cfg_of,
+            blocklist,
+        )
         gateway._create_bot()
         return gateway
 
@@ -259,6 +273,26 @@ class QQBotGateway:
             context = build_context(data, bot_cfg, trigger)
             if context is None:
                 return None
+
+            # 屏蔽用户：drop 连上下文都不留；ignore 只记上下文，不学、不评、不回。
+            # 放在采样之前，否则被屏蔽的人照样能塑造群风格与群记忆。
+            blocked_level = ""
+            if self._blocklist is not None and context.channel == "group" and context.channel_id:
+                try:
+                    blocked_level = self._blocklist.level(context.channel_id, context.user_id)
+                except Exception as exc:  # 名单读失败按没屏蔽处理，别把人全静音
+                    _log.warning(f"blocklist lookup failed err={type(exc).__name__}: {exc}")
+            if blocked_level:
+                _log.info(
+                    f"blocked user level={blocked_level} channel={context.channel_id} "
+                    f"user={context.user_id} trigger={trigger}"
+                )
+                if blocked_level == "drop":
+                    return None
+                if watcher is not None:
+                    watcher.observe(context.channel_id, context, blocked=True)
+                return None
+
             # 群风格采样搭的是「接收群消息」这条通路：ambient.enabled=false 时
             # 非 @ 消息在 classify 就判 ignore，只剩 @ 与叫名字的能进样本。
             # observe 只做内存操作，异常不能影响消息处理。

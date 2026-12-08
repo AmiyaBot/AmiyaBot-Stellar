@@ -22,7 +22,7 @@ from weakref import WeakValueDictionary
 from stellar.agent.agent import Agent, AgentResult
 from stellar.agent.pool import AgentPool, AgentRoute
 from stellar.agent.prompt import SILENT_TOKEN, build_group_context, build_join_prompt
-from stellar.config import AmbientConfig, BotConfig, ImageConfig, ReplyConfig
+from stellar.config import AmbientConfig, Blocklist, BotConfig, ImageConfig, ReplyConfig
 from stellar.conversation.ambient import (
     AmbientBuffer,
     AmbientEntry,
@@ -748,6 +748,7 @@ class Pipeline:
         image_cfg: ImageConfig | None = None,
         ambient_cfg: AmbientConfig | None = None,
         ambient_cfg_of: Callable[[str], AmbientConfig] | None = None,
+        blocklist: Blocklist | None = None,
         tickets: ButtonTicketStore | None = None,
         limiter: ConcurrencyLimiter | None = None,
         ambient_buffer: AmbientBuffer | None = None,
@@ -774,6 +775,8 @@ class Pipeline:
         self.ambient_cfg = ambient_cfg or AmbientConfig()
         # 分群覆盖：有的群更安静、有的群允许它叫别的名字，按群解析一次再取字段
         self._ambient_cfg_of = ambient_cfg_of
+        # 屏蔽名单：网关已经挡过一刀，这里是主链路自己的兜底（引用、按钮、命令都可能绕过网关）
+        self.blocklist = blocklist
         # 旁听缓冲：主链路（@ / 叫名字）的回复也要写进去，否则旁听侧不知道机器人说过什么。
         self.ambient_buffer = ambient_buffer
         # 群风格档案：回复路径只读内存，归纳由网关侧的 observe 触发。
@@ -918,6 +921,19 @@ class Pipeline:
             log.info("empty text, skipped")
             self._mark(rec, MODE_SKIP, STATUS_SKIPPED, "空消息：没有文字也没有图片")
             return
+
+        # 屏蔽用户兜底：正常路径网关已经把它降级成上下文，这里防的是引用/按钮/命令等旁路。
+        if self.blocklist is not None and ctx.channel == "group" and ctx.channel_id:
+            level = self.blocklist.level(ctx.channel_id, ctx.user_id)
+            if level:
+                log.info(f"blocked user level={level} user={ctx.user_id}")
+                self._mark(
+                    rec,
+                    MODE_SKIP,
+                    STATUS_SKIPPED,
+                    "屏蔽用户：" + ("不接收消息" if level == "drop" else "接收但不回应"),
+                )
+                return
 
         # 群级静默：命中「闭嘴」就写静默期，且**一个字都不回**——
         # 「好的我闭嘴」本身就是又一次开口。反过来，静默期内任何一条

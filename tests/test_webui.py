@@ -14,6 +14,7 @@ import json
 import os
 import re
 import stat
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,6 +27,7 @@ import pytest
 import yaml
 
 from stellar.config import BehaviorConfig, Secrets, check_config
+from stellar.core.billing import BillingStore, day_of
 from stellar.core.contracts import RequestContext
 from stellar.core.journal import ReplyJournal
 from stellar.webui import server as console
@@ -618,6 +620,33 @@ def test_dashboard_reports_features_stats_and_recent(work_dir: Path) -> None:
     assert data["system"]["config_path"].endswith("config.yaml")
     # 控制台首页不再展示模型参数：模型只在这一页之外（模型配置）看
     assert "model" not in data
+
+
+def test_dashboard_reports_total_billing(work_dir: Path) -> None:
+    """首屏的总费用是账单全量求和，今日另给一份。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    store = BillingStore(work_dir / "billing")
+    now = time.time()
+    for cost in ("0.0012", "0.0034"):
+        store.append({
+            "timestamp": now, "day": day_of(now), "cost": cost,
+            "billing_status": "known", "status": "success", "attempt": 1, "latency_ms": 10,
+            "channel": "group", "channel_id": "g-1", "key_id": "k", "key_label": "K",
+            "provider": "deepseek", "model": "deepseek-chat", "purpose": "answer",
+            "usage": {}, "pricing": {},
+        })
+    state.billing = store
+
+    data = state.dashboard()
+    assert data["billing"] == {
+        "available": True, "total": "0.0046", "requests": 2,
+        "today": "0.0046", "today_requests": 2, "unknown": 0, "unpriced": 0,
+    }
+
+
+def test_dashboard_without_billing_reports_unavailable(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+    assert state.dashboard()["billing"] == {"available": False}
 
 
 def test_dashboard_survives_missing_settings(work_dir: Path) -> None:
@@ -1407,3 +1436,63 @@ def test_delete_group_requires_id(work_dir: Path) -> None:
     state = _state(_write(work_dir))
     status, body = state.delete_group({"group": " "})
     assert status == 400 and body["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# 屏蔽用户：名单接口与群列表计数
+# ---------------------------------------------------------------------------
+
+from stellar.config import Blocklist  # noqa: E402
+
+
+def _blocked_state(work_dir: Path):
+    state = _state(_write(work_dir))
+    state.blocklist = Blocklist(work_dir / "group-block")
+    return state
+
+
+def test_group_detail_exposes_blocklist(work_dir: Path) -> None:
+    state = _blocked_state(work_dir)
+    state.blocklist.set_level("g1", "u-1", "drop")
+
+    status, detail = state.group_detail("g1")
+
+    assert status == 200
+    assert detail["blocked"]["levels"] == ["ignore", "drop"]
+    assert detail["blocked"]["users"][0]["user_id"] == "u-1"
+    assert detail["blocked"]["users"][0]["level"] == "drop"
+
+
+def test_save_blocked_round_trip(work_dir: Path) -> None:
+    state = _blocked_state(work_dir)
+
+    status, body = state.save_blocked({"group": "g1", "user_id": "u-1", "level": "ignore"})
+    assert status == 200 and body["ok"] and body["blocked_count"] == 1
+    assert body["users"][0]["level"] == "ignore"
+    # 只被屏蔽过的群也要出现在列表里
+    assert [item["id"] for item in state.groups_view()["groups"]] == ["g1"]
+
+    status, body = state.save_blocked({"group": "g1", "user_id": "u-1", "level": "drop"})
+    assert status == 200 and body["users"][0]["level"] == "drop"
+
+    status, body = state.save_blocked({"group": "g1", "user_id": "u-1", "action": "remove"})
+    assert status == 200 and body["blocked_count"] == 0
+    assert state.blocklist.level("g1", "u-1") == ""
+
+
+def test_save_blocked_validates(work_dir: Path) -> None:
+    state = _blocked_state(work_dir)
+
+    assert state.save_blocked({"group": "g1", "user_id": "u-1", "level": "mute"})[0] == 422
+    assert state.save_blocked({"group": "", "user_id": "u-1", "level": "ignore"})[0] == 400
+    assert state.save_blocked({"group": "g1", "user_id": "", "level": "ignore"})[0] == 400
+
+
+def test_delete_group_clears_blocklist(work_dir: Path) -> None:
+    state = _blocked_state(work_dir)
+    state.blocklist.set_level("g1", "u-1", "ignore")
+
+    status, body = state.delete_group({"group": "g1"})
+
+    assert status == 200 and body["cleared_blocked"] is True
+    assert state.blocklist.groups() == []

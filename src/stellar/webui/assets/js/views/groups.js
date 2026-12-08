@@ -116,6 +116,11 @@
       const globalDraft = ref({});
       const advancedOpen = ref(false);
       const styleOpen = ref(false);
+      const activeTab = ref("join");
+      // 屏蔽名单：输入框、选中的档位、提交中的锁
+      const blockInput = ref("");
+      const blockLevel = ref("ignore");
+      const blocking = ref(false);
 
       const groups = computed(() => view.value?.groups || []);
       const allGroups = computed(() => {
@@ -403,6 +408,84 @@
         }
       }
 
+      // ---------------------------------------------------------- 屏蔽名单
+
+      function shortUser(user) {
+        return user.length > 14 ? `${user.slice(0, 6)}…${user.slice(-4)}` : user;
+      }
+
+      function applyBlocked(users) {
+        const list = users || [];
+        if (detail.value) {
+          detail.value.blocked = { ...(detail.value.blocked || {}), users: list };
+        }
+        const item = allGroups.value.find((entry) => entry.id === selected.value);
+        if (item) item.blocked_count = list.length;
+      }
+
+      async function blockRequest(action, user, level) {
+        if (!selected.value) return null;
+        const body = { group: selected.value, user_id: user, action };
+        if (level) body.level = level;
+        const { status, data } = await S.request("/api/groups/blocked", {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+        if (status === 401) return null;
+        if (!data.ok) {
+          S.toast("屏蔽名单没保存", "error", data.message || `HTTP ${status}`);
+          return null;
+        }
+        return data;
+      }
+
+      async function addBlocked() {
+        const user = blockInput.value.trim();
+        if (!user || blocking.value) return;
+        blocking.value = true;
+        try {
+          const data = await blockRequest("set", user, blockLevel.value);
+          if (!data) return;
+          applyBlocked(data.users);
+          blockInput.value = "";
+          S.toast("已加入屏蔽名单", "success", `${shortUser(user)} · ${BLOCK_LABELS[blockLevel.value]}`);
+        } catch (err) {
+          S.toast("屏蔽名单没保存", "error", String(err));
+        } finally {
+          blocking.value = false;
+        }
+      }
+
+      async function setBlockedLevel(user, level) {
+        if (blocking.value) return;
+        blocking.value = true;
+        try {
+          const data = await blockRequest("set", user, level);
+          if (!data) return;
+          applyBlocked(data.users);
+          S.toast("已更新屏蔽等级", "success", `${shortUser(user)} · ${BLOCK_LABELS[level]}`);
+        } catch (err) {
+          S.toast("屏蔽名单没保存", "error", String(err));
+        } finally {
+          blocking.value = false;
+        }
+      }
+
+      async function removeBlocked(user) {
+        if (blocking.value) return;
+        blocking.value = true;
+        try {
+          const data = await blockRequest("remove", user);
+          if (!data) return;
+          applyBlocked(data.users);
+          S.toast("已从屏蔽名单移除", "success", shortUser(user));
+        } catch (err) {
+          S.toast("屏蔽名单没保存", "error", String(err));
+        } finally {
+          blocking.value = false;
+        }
+      }
+
       // ---------------------------------------------------------- 记忆与风格与删除
 
       async function deleteGroup() {
@@ -488,11 +571,11 @@
         const surface = styleInfo.value.surface || {};
         const labels = {
           avg_chars: "平均字数",
-          short_ratio: "短句",
-          emoji_ratio: "表情",
-          split_ratio: "分条",
-          question_ratio: "问句",
-          exclaim_ratio: "感叹",
+          short_ratio: "短句比例",
+          emoji_ratio: "表情比例",
+          split_ratio: "分条比例",
+          question_ratio: "问句比例",
+          exclaim_ratio: "感叹比例",
         };
         return Object.entries(surface).map(([key, value]) => ({
           label: labels[key] || key,
@@ -507,17 +590,46 @@
           .filter((bucket) => bucket.items.length);
       });
       const notes = computed(() => detail.value?.kb?.notes || []);
+      const levelPercent = computed(() => {
+        const item = styleInfo.value;
+        if (!item.messages_seen) return 0;
+        if (item.level >= 2) return 100;
+        const config = view.value?.style?.config || {};
+        const total = item.level === 0 ? config.min_messages : config.full_after_messages;
+        if (!total) return 0;
+        return Math.min(100, Math.round((item.messages_seen / total) * 100));
+      });
+      const levelGap = computed(() => {
+        const item = styleInfo.value;
+        if (!item.messages_seen || item.level >= 2) return "";
+        const target = item.next_level_at || 0;
+        if (!target) return "";
+        return `距下一档还差 ${Math.max(0, target - item.messages_seen)} 条`;
+      });
+
+      const BLOCK_LABELS = { ignore: "接收但不回应", drop: "不接收消息" };
+      const blockedUsers = computed(() => detail.value?.blocked?.users || []);
+      const blockLevelOptions = [
+        { value: "ignore", label: "接收但不回应" },
+        { value: "drop", label: "不接收消息" },
+      ];
+      const blockHint = computed(() =>
+        blockLevel.value === "drop"
+          ? "消息不进上下文、不学风格与记忆、不回复，附图也不会抓取。"
+          : "消息仍进上下文（旁听与记录照旧），但不学风格与记忆，也不会回复这个人。",
+      );
 
       return {
         view, detail, loading, detailLoading, saving, error, query, selected, manualOpenid,
         draft, globalDraft, advancedOpen, styleOpen,
         groups, presets, fields, coreFields, advancedFields, filtered, isDefault, editable,
         dirtyCount, presetOptions, valueOf, isOverridden,
+        activeTab, blockInput, blockLevel, blocking, blockedUsers, blockLevelOptions, blockHint, BLOCK_LABELS,
         load, refresh, loadMembership, selectGroup, saveGroupAmbient, saveGlobalAmbient, resetGlobalAmbient,
         resetGroupAmbient, toggleField, setField, setPreset, setActivePreset, resetArchive,
-        deleteGroup,
+        deleteGroup, addBlocked, setBlockedLevel, removeBlocked, shortUser,
         addManualGroup, avatarText, info, botState, infoTags, fmtJoined,
-        styleInfo, styleSurface, styleTraits, notes,
+        styleInfo, styleSurface, styleTraits, notes, levelPercent, levelGap,
         S,
       };
     },
@@ -660,7 +772,7 @@
                     <template #trigger>
                       <n-button size="tiny" quaternary type="error">删除这个群</n-button>
                     </template>
-                    删除后不可撤销：模型绑定、分群接话覆盖、群风格与群记忆都会一起清掉。
+                    删除后不可撤销：模型绑定、分群覆盖、群风格、群记忆与屏蔽名单都会一起清掉。
                   </n-popconfirm>
                   <n-button quaternary size="tiny" :loading="detailLoading" @click="refresh">刷新</n-button>
                 </div>
@@ -676,7 +788,7 @@
                 <div class="row-between" style="gap: 12px; align-items: center; flex-wrap: wrap">
                   <div style="min-width: 0">
                     <div style="font-size: 12.5px">
-                      它收不到这里的消息，也不会再回复。可以删掉这个群：解绑模型组合，并清掉分群覆盖、群风格与群记忆。
+                      它收不到这里的消息，也不会再回复。可以删掉这个群：解绑模型组合，并清掉分群覆盖、群风格、群记忆与屏蔽名单。
                     </div>
                     <div v-if="detail.info_error" class="mono" style="font-size: 11px; margin-top: 4px; opacity: .8">
                       {{ detail.info_error }}
@@ -686,7 +798,7 @@
                     <template #trigger>
                       <n-button size="small" type="error" secondary>删除这个群</n-button>
                     </template>
-                    删除后不可撤销：模型绑定、分群接话覆盖、群风格与群记忆都会一起清掉。
+                    删除后不可撤销：模型绑定、分群覆盖、群风格、群记忆与屏蔽名单都会一起清掉。
                   </n-popconfirm>
                 </div>
               </n-alert>
@@ -717,148 +829,267 @@
               </dl>
             </n-card>
 
-            <n-card size="small" title="模型组合">
-              <template #header-extra>
-                <span class="muted" style="font-size: 11.5px">调用失败由链尾默认模型接手</span>
-              </template>
-              <n-select
-                size="small"
-                style="max-width: 340px"
-                :value="detail.preset || ''"
-                :options="presetOptions()"
-                :loading="saving"
-                @update:value="setPreset"
-              />
-            </n-card>
+            <n-card size="small" class="gm-tabs-card">
+              <n-tabs v-model:value="activeTab" type="line" animated pane-style="padding-top: 14px">
+                <n-tab-pane name="join">
+                  <template #tab>
+                    <span>接话配置</span><n-tag v-if="dirtyCount" size="tiny" type="warning" :bordered="false" style="margin-left: 6px">{{ dirtyCount }}</n-tag>
+                  </template>
 
-            <n-card size="small">
-              <template #header>
-                <div class="row" style="gap: 8px">
-                  <span style="font-weight: 620">接话配置</span>
-                  <n-tag size="tiny" :bordered="false" :type="Object.keys(draft).length ? 'info' : 'default'">
-                    {{ Object.keys(draft).length ? Object.keys(draft).length + ' 项覆盖' : '全部继承全局' }}
-                  </n-tag>
-                </div>
-              </template>
-              <template #header-extra>
-                <div class="row" style="gap: 8px">
-                  <n-popconfirm @positive-click="resetGroupAmbient">
-                    <template #trigger>
-                      <n-button size="tiny" quaternary>恢复全部继承</n-button>
+                  <div class="stack">
+                    <div class="row-between" style="gap: 12px; align-items: flex-end; flex-wrap: wrap">
+                      <div style="min-width: 220px; flex: 1; max-width: 360px">
+                        <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">模型组合</div>
+                        <n-select
+                          size="small"
+                          :value="detail.preset || ''"
+                          :options="presetOptions()"
+                          :loading="saving"
+                          @update:value="setPreset"
+                        />
+                      </div>
+                      <span class="muted" style="font-size: 11.5px">调用失败由链尾默认模型接手</span>
+                    </div>
+
+                    <n-alert v-if="!editable" type="warning" :bordered="false">
+                      分群配置未就绪（救援模式或没装配接话组件），现在只能看全局值。
+                    </n-alert>
+
+                    <div class="gm-fields">
+                      <gm-field
+                        v-for="field in coreFields"
+                        :key="field.key"
+                        :field="field"
+                        :value="valueOf(field)"
+                        :overridden="isOverridden(field)"
+                        @toggle="toggleField(field)"
+                        @update:value="(v) => setField(field, v)"
+                      />
+                    </div>
+
+                    <div v-if="advancedFields.length" class="advanced-block" style="margin-top: 4px">
+                      <button class="advanced-toggle" type="button" :aria-expanded="String(advancedOpen)" @click="advancedOpen = !advancedOpen">
+                        <span class="caret" :class="{ 'is-open': advancedOpen }">›</span>
+                        更多参数<span class="advanced-count">{{ advancedFields.length }}</span>
+                      </button>
+                      <div v-show="advancedOpen" class="gm-fields" style="margin-top: 8px">
+                        <gm-field
+                          v-for="field in advancedFields"
+                          :key="field.key"
+                          :field="field"
+                          :value="valueOf(field)"
+                          :overridden="isOverridden(field)"
+                          @toggle="toggleField(field)"
+                          @update:value="(v) => setField(field, v)"
+                        />
+                      </div>
+                    </div>
+
+                    <div class="gm-tab-actions">
+                      <n-tag size="tiny" :bordered="false" :type="Object.keys(draft).length ? 'info' : 'default'">
+                        {{ Object.keys(draft).length ? Object.keys(draft).length + ' 项覆盖' : '全部继承全局' }}
+                      </n-tag>
+                      <n-popconfirm @positive-click="resetGroupAmbient">
+                        <template #trigger>
+                          <n-button size="small" quaternary>恢复全部继承</n-button>
+                        </template>
+                        清掉这个群的全部覆盖？之后它重新跟随全局默认。
+                      </n-popconfirm>
+                      <n-button type="primary" size="small" :loading="saving" :disabled="!dirtyCount || !editable" @click="saveGroupAmbient">
+                        保存本群配置
+                      </n-button>
+                    </div>
+                  </div>
+                </n-tab-pane>
+
+                <n-tab-pane name="style">
+                  <template #tab>
+                    <span>群风格</span>
+                    <n-tag v-if="styleInfo.level_text" size="tiny" :bordered="false" :type="styleInfo.level >= 2 ? 'success' : styleInfo.level === 1 ? 'info' : 'default'" style="margin-left: 6px">
+                      {{ styleInfo.level_text }}
+                    </n-tag>
+                  </template>
+
+                  <div class="stack">
+                    <div class="row-between" style="gap: 12px; align-items: center; flex-wrap: wrap">
+                      <span class="muted" style="font-size: 12px">
+                        观察 {{ S.fmtNumber(styleInfo.messages_seen || 0) }} 条 · 归纳 {{ styleInfo.distilled || 0 }} 次
+                        <template v-if="styleInfo.inflight"> · 归纳中</template>
+                      </span>
+                      <n-popconfirm @positive-click="resetArchive('style')">
+                        <template #trigger><n-button size="tiny" quaternary type="error">忘掉风格</n-button></template>
+                        清空这个群学到的风格？等价于群里发 /style reset，不可撤销。
+                      </n-popconfirm>
+                    </div>
+
+                    <div v-if="!styleInfo.messages_seen" class="empty-line">
+                      还没学到风格：观察期满（默认 {{ view?.style?.config?.min_messages ?? '若干' }} 条）后才会形成档案。
+                    </div>
+                    <template v-else>
+                      <dl class="kv-list">
+                        <dt>消息</dt><dd>{{ S.fmtNumber(styleInfo.messages_seen) }} 条</dd>
+                        <dt>归纳</dt><dd>{{ styleInfo.distilled }} 次</dd>
+                        <dt>档位</dt><dd>{{ styleInfo.level_text }}（{{ styleInfo.level }}/2）</dd>
+                        <dt>更新时间</dt><dd>{{ styleInfo.updated_at ? S.fmtClock(styleInfo.updated_at) : '—' }}</dd>
+                        <template v-if="styleInfo.pending">
+                          <dt>待归纳</dt><dd>{{ styleInfo.pending }} 条</dd>
+                        </template>
+                      </dl>
+
+                      <div class="level-progress">
+                        <n-progress
+                          type="line"
+                          :percentage="levelPercent"
+                          :height="8"
+                          :show-indicator="false"
+                          :color="styleInfo.level >= 2 ? 'var(--mint)' : 'var(--accent)'"
+                        />
+                        <div class="muted" style="font-size: 11.5px">
+                          <span v-if="styleInfo.level >= 2">已到最高档：称呼与口癖都会进注入块</span>
+                          <span v-else>
+                            {{ levelGap || '继续观察中' }}（{{ styleInfo.messages_seen }} / {{ styleInfo.level === 0 ? (view?.style?.config?.min_messages ?? '—') : (view?.style?.config?.full_after_messages ?? '—') }} 条）
+                          </span>
+                        </div>
+                      </div>
+
+                      <div>
+                        <div class="gm-subhead">表层统计</div>
+                        <div v-if="!styleSurface.length" class="empty-line">还没有统计：观察期的消息不进表层。</div>
+                        <div v-else class="surface-grid">
+                          <div v-for="row in styleSurface" :key="row.label">
+                            <span class="muted" style="font-size: 11px; display: block">{{ row.label }}</span>
+                            <span class="mono">{{ row.value }}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div>
+                        <div class="gm-subhead">特征权重</div>
+                        <div class="stack" style="gap: 8px">
+                          <div v-for="bucket in styleTraits" :key="bucket.key">
+                            <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">{{ bucket.label }}</div>
+                            <div class="trait-row">
+                              <n-tag v-for="item in bucket.items" :key="item.value" size="small" :bordered="false">
+                                {{ item.value }}<span class="trait-weight">{{ item.weight }}</span>
+                              </n-tag>
+                            </div>
+                          </div>
+                          <div v-if="!styleTraits.length" class="muted" style="font-size: 12px">还没有稳定特征：需要连续多轮出现才会进权重表。</div>
+                        </div>
+                      </div>
+
+                      <div>
+                        <div class="gm-subhead">
+                          此刻会注入的那段文本
+                          <span class="muted" style="font-weight: 400; font-size: 11px">「为什么它说话变味了」看这里</span>
+                        </div>
+                        <pre class="code-block tall">{{ styleInfo.block || '（观察期不注入）' }}</pre>
+                      </div>
                     </template>
-                    清掉这个群的全部覆盖？之后它重新跟随全局默认。
-                  </n-popconfirm>
-                  <n-button type="primary" size="tiny" :loading="saving" :disabled="!dirtyCount || !editable" @click="saveGroupAmbient">
-                    保存本群配置
-                  </n-button>
-                </div>
-              </template>
-
-              <n-alert v-if="!editable" type="warning" :bordered="false" style="margin-bottom: 10px">
-                分群配置未就绪（救援模式或没装配接话组件），现在只能看全局值。
-              </n-alert>
-
-              <div class="gm-fields">
-                <gm-field
-                  v-for="field in coreFields"
-                  :key="field.key"
-                  :field="field"
-                  :value="valueOf(field)"
-                  :overridden="isOverridden(field)"
-                  @toggle="toggleField(field)"
-                  @update:value="(v) => setField(field, v)"
-                />
-              </div>
-
-              <div v-if="advancedFields.length" class="advanced-block" style="margin-top: 8px">
-                <button class="advanced-toggle" type="button" :aria-expanded="String(advancedOpen)" @click="advancedOpen = !advancedOpen">
-                  <span class="caret" :class="{ 'is-open': advancedOpen }">›</span>
-                  更多参数<span class="advanced-count">{{ advancedFields.length }}</span>
-                </button>
-                <div v-show="advancedOpen" class="gm-fields" style="margin-top: 8px">
-                  <gm-field
-                    v-for="field in advancedFields"
-                    :key="field.key"
-                    :field="field"
-                    :value="valueOf(field)"
-                    :overridden="isOverridden(field)"
-                    @toggle="toggleField(field)"
-                    @update:value="(v) => setField(field, v)"
-                  />
-                </div>
-              </div>
-            </n-card>
-
-            <n-card size="small">
-              <template #header>
-                <div class="row" style="gap: 8px">
-                  <span style="font-weight: 620">群风格</span>
-                  <n-tag v-if="styleInfo.level_text" size="tiny" :bordered="false" :type="styleInfo.level >= 2 ? 'success' : styleInfo.level === 1 ? 'info' : 'default'">
-                    {{ styleInfo.level_text }}
-                  </n-tag>
-                </div>
-              </template>
-              <template #header-extra>
-                <n-popconfirm @positive-click="resetArchive('style')">
-                  <template #trigger><n-button size="tiny" quaternary type="error">忘掉风格</n-button></template>
-                  清空这个群学到的风格？等价于群里发 /style reset，不可撤销。
-                </n-popconfirm>
-              </template>
-
-              <div v-if="!styleInfo.messages_seen" class="empty-line">还没学到风格：观察期满（默认 {{ view?.style?.config?.min_messages ?? '若干' }} 条）后才会形成档案。</div>
-              <div v-else class="stack" style="gap: 10px">
-                <dl class="kv-list">
-                  <dt>消息</dt><dd>{{ S.fmtNumber(styleInfo.messages_seen) }} 条</dd>
-                  <dt>归纳</dt><dd>{{ styleInfo.distilled }} 次</dd>
-                  <dt>档位</dt><dd>{{ styleInfo.level_text }}（{{ styleInfo.level }}/2）</dd>
-                </dl>
-                <div v-if="styleSurface.length" class="surface-grid">
-                  <div v-for="row in styleSurface" :key="row.label">
-                    <span class="muted" style="font-size: 11px; display: block">{{ row.label }}</span>
-                    <span class="mono">{{ row.value }}</span>
                   </div>
-                </div>
-                <div v-if="styleTraits.length" class="trait-row">
-                  <n-tag v-for="bucket in styleTraits" :key="bucket.key" size="small" :bordered="false">
-                    {{ bucket.label }} {{ bucket.items.map((item) => item.value).slice(0, 3).join(' / ') }}
-                  </n-tag>
-                </div>
-                <n-collapse-transition :show="styleOpen">
-                  <pre v-if="styleInfo.block" class="code-block tall">{{ styleInfo.block }}</pre>
-                  <div v-else class="muted" style="font-size: 12px">观察期不注入。</div>
-                </n-collapse-transition>
-                <n-button text size="tiny" style="align-self: flex-start" @click="styleOpen = !styleOpen">
-                  {{ styleOpen ? '收起注入文本' : '看此刻会注入的那段文本' }}
-                </n-button>
-              </div>
-            </n-card>
+                </n-tab-pane>
 
-            <n-card size="small">
-              <template #header>
-                <div class="row" style="gap: 8px">
-                  <span style="font-weight: 620">群知识库</span>
-                  <n-tag size="tiny" :bordered="false">{{ notes.length }} 条记忆</n-tag>
-                </div>
-              </template>
-              <template #header-extra>
-                <n-popconfirm @positive-click="resetArchive('kb')">
-                  <template #trigger><n-button size="tiny" quaternary type="error">忘掉这个群</n-button></template>
-                  清空这个群的全部记忆？等价于群里发 /memory reset，不可撤销。
-                </n-popconfirm>
-              </template>
+                <n-tab-pane name="kb">
+                  <template #tab>
+                    <span>群知识库</span>
+                    <n-tag v-if="notes.length" size="tiny" :bordered="false" style="margin-left: 6px">{{ notes.length }}</n-tag>
+                  </template>
 
-              <div v-if="!notes.length" class="empty-line">
-                这个群还没有归纳出记忆。一段对话至少 {{ view?.kb?.config?.min_messages ?? '若干' }} 条才会总结出一条。
-              </div>
-              <div v-else class="stack" style="gap: 10px">
-                <div v-for="note in notes" :key="note.note_id" class="note-card">
-                  <div class="row-between">
-                    <div style="font-weight: 600; font-size: 13px">{{ note.title || '（无标题）' }}</div>
-                    <span class="muted" style="font-size: 11px">{{ S.fmtClock(note.start_at) }}</span>
+                  <div class="stack">
+                    <div class="row-between" style="gap: 12px; align-items: center; flex-wrap: wrap">
+                      <span class="muted" style="font-size: 12px">
+                        {{ notes.length }} 条记忆 · 观察 {{ S.fmtNumber(detail?.kb?.group?.messages_seen || 0) }} 条
+                      </span>
+                      <n-popconfirm @positive-click="resetArchive('kb')">
+                        <template #trigger><n-button size="tiny" quaternary type="error">忘掉这个群</n-button></template>
+                        清空这个群的全部记忆？等价于群里发 /memory reset，不可撤销。
+                      </n-popconfirm>
+                    </div>
+
+                    <div v-if="!notes.length" class="empty-line">
+                      这个群还没有归纳出记忆。一段对话至少 {{ view?.kb?.config?.min_messages ?? '若干' }} 条才会总结出一条。
+                    </div>
+                    <div v-else class="stack" style="gap: 10px">
+                      <div v-for="note in notes" :key="note.note_id" class="note-card">
+                        <div class="row-between">
+                          <div style="font-weight: 600; font-size: 13px">{{ note.title || '（无标题）' }}</div>
+                          <span class="muted" style="font-size: 11px">
+                            {{ S.fmtClock(note.start_at) }}<template v-if="note.end_at"> — {{ S.fmtClock(note.end_at) }}</template>
+                          </span>
+                        </div>
+                        <div style="margin-top: 5px; font-size: 12.5px">{{ note.summary }}</div>
+                        <ul v-if="note.points && note.points.length" class="note-points">
+                          <li v-for="(point, index) in note.points" :key="index">{{ point }}</li>
+                        </ul>
+                        <div class="row row-wrap" style="margin-top: 6px; gap: 6px; align-items: center">
+                          <n-tag v-for="word in note.keywords || []" :key="word" size="tiny" :bordered="false">{{ word }}</n-tag>
+                          <span v-if="note.speakers && note.speakers.length" class="muted" style="font-size: 11px">
+                            发言者 {{ note.speakers.join('、') }}
+                          </span>
+                          <span v-if="note.messages" class="muted" style="font-size: 11px">覆盖 {{ note.messages }} 条</span>
+                        </div>
+                      </div>
+                    </div>
                   </div>
-                  <div style="margin-top: 5px; font-size: 12.5px">{{ note.summary }}</div>
-                </div>
-              </div>
+                </n-tab-pane>
+
+                <n-tab-pane name="blocked">
+                  <template #tab>
+                    <span>用户屏蔽</span>
+                    <n-tag v-if="blockedUsers.length" size="tiny" type="error" :bordered="false" style="margin-left: 6px">{{ blockedUsers.length }}</n-tag>
+                  </template>
+
+                  <div class="stack">
+                    <div class="gm-block-intro">
+                      <div><code class="mono">接收但不回应</code>：消息仍进上下文，但这个人永远不会得到回复，也不参与风格与记忆的学习。</div>
+                      <div><code class="mono">不接收消息</code>：消息不进上下文、不学习、不回复，附图也不会抓取。</div>
+                    </div>
+
+                    <div class="gm-block-form">
+                      <n-input
+                        v-model:value="blockInput"
+                        size="small"
+                        placeholder="群成员 openid（回复记录里的 user_id）"
+                        clearable
+                        @keyup.enter="addBlocked"
+                      />
+                      <n-select
+                        v-model:value="blockLevel"
+                        size="small"
+                        :options="blockLevelOptions"
+                        style="width: 150px"
+                      />
+                      <n-button type="primary" size="small" :loading="blocking" :disabled="!blockInput.trim()" @click="addBlocked">
+                        添加
+                      </n-button>
+                    </div>
+                    <div class="muted" style="font-size: 11.5px">{{ blockHint }}</div>
+
+                    <div v-if="!blockedUsers.length" class="empty-line">
+                      还没有屏蔽任何人。被屏蔽的人不会收到回复，也不会出现在风格与记忆里。
+                    </div>
+                    <div v-else class="stack" style="gap: 8px">
+                      <div v-for="user in blockedUsers" :key="user.user_id" class="gm-block-row">
+                        <div class="gm-block-id">
+                          <span class="mono" :title="user.user_id">{{ shortUser(user.user_id) }}</span>
+                          <span class="muted">加入于 {{ S.fmtClock(user.added_at) }}</span>
+                        </div>
+                        <n-select
+                          size="tiny"
+                          :value="user.level"
+                          :options="blockLevelOptions"
+                          :loading="blocking"
+                          style="width: 140px"
+                          @update:value="(v) => setBlockedLevel(user.user_id, v)"
+                        />
+                        <n-button size="tiny" quaternary type="error" :loading="blocking" @click="removeBlocked(user.user_id)">
+                          移除
+                        </n-button>
+                      </div>
+                    </div>
+                  </div>
+                </n-tab-pane>
+              </n-tabs>
             </n-card>
           </div>
 

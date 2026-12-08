@@ -440,7 +440,7 @@
       };
     },
     template: `
-      <div class="stack">
+      <div class="view">
         <div class="page-head">
           <div>
             <p style="margin: 0">

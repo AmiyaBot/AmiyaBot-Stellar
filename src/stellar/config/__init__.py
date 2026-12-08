@@ -4,6 +4,13 @@
 数据模型在 :mod:`stellar.config.models`，加载与校验在 :mod:`stellar.config.loader`。
 """
 
+from stellar.config.blocklist import (
+    BLOCK_LEVELS,
+    BlockedUser,
+    Blocklist,
+    BlocklistError,
+    block_root,
+)
 from stellar.config.groupconfig import (
     GROUP_AMBIENT_FIELDS,
     GroupConfigError,
@@ -57,6 +64,11 @@ from stellar.config.models import (
 from stellar.config.reload import ReloadPlan, apply_hot, changed_paths, paths_of
 
 __all__ = [
+    "BLOCK_LEVELS",
+    "BlockedUser",
+    "Blocklist",
+    "BlocklistError",
+    "block_root",
     "DEFAULT_CONFIG_PATH",
     "DEFAULT_MCP_NAME",
     "EXAMPLE_CONFIG_PATH",

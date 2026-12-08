@@ -83,6 +83,13 @@
       const recent = computed(() => data.value?.recent || []);
       const concurrency = computed(() => live.value.concurrency || {});
       const mcpServers = computed(() => mcp.value.servers || []);
+      // 累计费用由 /api/dashboard 一并给出（服务端 30 秒缓存），不为一个数字再拉一次账单
+      const billing = computed(() => data.value?.billing || {});
+      const costNote = computed(() => {
+        const value = billing.value;
+        if (!value.available) return "计费未装配";
+        return `今日 ${S.fmtMoney(value.today, 4)} · 累计 ${value.requests || 0} 次请求`;
+      });
 
       const share = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
       // 5/8 与 3/8 各自四舍五入会凑成 101%，宁可留一位小数也不要假合计
@@ -325,6 +332,7 @@
 
       return {
         data, error, loading, status, stats, live, system, mcp, mcpServers, features, recent, concurrency,
+        billing, costNote,
         tiles, health, series, chart, strip, donut, modes, featureSummary, infoRows,
         openRecord, go,
         refresh: () => load(),
@@ -334,11 +342,6 @@
     },
     template: `
       <div class="dash">
-        <div class="dash-toolbar">
-          <span class="muted mono" style="font-size: 11px">每 5 秒刷新</span>
-          <n-button quaternary size="tiny" :loading="loading" @click="refresh">立即刷新</n-button>
-        </div>
-
         <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
 
         <div class="dash-row">
@@ -352,6 +355,9 @@
                 <span class="mono">v{{ data && data.version }}</span>
                 <span>已运行 {{ S.fmtUptime(status.uptime_s) }}</span>
                 <span v-if="system.started_at">{{ S.fmtClock(system.started_at) }} 启动</span>
+                <button class="info-link" type="button" :disabled="loading" @click="refresh">
+                  {{ loading ? '刷新中…' : '刷新' }}
+                </button>
               </div>
             </div>
             <div class="hero-facts">
@@ -366,6 +372,10 @@
               <div class="fact">
                 <span class="fact-k">最近活动</span>
                 <span class="fact-v">{{ stats.last_ts ? S.fmtAgo(stats.last_ts) : '—' }}</span>
+              </div>
+              <div class="fact" :title="costNote">
+                <span class="fact-k">总费用</span>
+                <span class="fact-v mono">{{ billing.available ? S.fmtMoney(billing.total, 2) : '—' }}</span>
               </div>
             </div>
           </section>
@@ -391,7 +401,7 @@
           </div>
         </div>
 
-        <div class="dash-row">
+        <div class="dash-row is-chart">
           <section class="dash-card dash-chart">
             <div class="card-head">
               <span class="card-title">延迟趋势</span>
@@ -461,7 +471,7 @@
           </section>
         </div>
 
-        <div class="dash-row">
+        <div class="dash-row is-grow">
           <section class="dash-card dash-activity">
             <div class="card-head">
               <span class="card-title">最近活动</span>
@@ -479,40 +489,38 @@
             </div>
           </section>
 
-          <div class="dash-side">
-            <section class="dash-card dash-info">
-              <div class="card-head"><span class="card-title">运行信息</span></div>
-              <dl class="kv-list info-kv">
-                <template v-for="row in infoRows" :key="row[0]">
-                  <dt>{{ row[0] }}</dt>
-                  <dd class="mono truncate" :title="row[1]">{{ row[1] }}</dd>
-                </template>
-              </dl>
-              <div class="info-foot">
-                <button v-if="featureSummary.total" class="info-link" @click="go('config')">能力 {{ featureSummary.on }}/{{ featureSummary.total }} 项启用</button>
-                <span v-if="featureSummary.off.length" class="info-off">
-                  未启用 {{ featureSummary.off.map((item) => item.name).join('、') }}
-                </span>
-              </div>
-            </section>
+          <section class="dash-card dash-info">
+            <div class="card-head"><span class="card-title">运行信息</span></div>
+            <dl class="kv-list info-kv">
+              <template v-for="row in infoRows" :key="row[0]">
+                <dt>{{ row[0] }}</dt>
+                <dd class="mono truncate" :title="row[1]">{{ row[1] }}</dd>
+              </template>
+            </dl>
+            <div class="info-foot">
+              <button v-if="featureSummary.total" class="info-link" @click="go('config')">能力 {{ featureSummary.on }}/{{ featureSummary.total }} 项启用</button>
+              <span v-if="featureSummary.off.length" class="info-off">
+                未启用 {{ featureSummary.off.map((item) => item.name).join('、') }}
+              </span>
+            </div>
+          </section>
 
-            <section class="dash-card dash-servers">
-              <div class="card-head">
-                <span class="card-title">MCP 服务端</span>
-                <span class="spacer"></span>
-                <span class="card-note">{{ mcpServers.length }} 个</span>
+          <section class="dash-card dash-servers">
+            <div class="card-head">
+              <span class="card-title">MCP 服务端</span>
+              <span class="spacer"></span>
+              <span class="card-note">{{ mcpServers.length }} 个</span>
+            </div>
+            <div v-if="!mcpServers.length" class="empty-line">未配置服务端。</div>
+            <div v-else class="server-list">
+              <div v-for="server in mcpServers" :key="server.name" class="server-item">
+                <span class="server-dot" :class="server.ok === true ? 'is-ok' : server.ok === false ? 'is-bad' : 'is-idle'"></span>
+                <span class="server-name mono">{{ server.name }}</span>
+                <span class="server-state mono">{{ server.ok === true ? server.tools + ' 工具' : server.ok === false ? '不可用' : '未探测' }}</span>
+                <span class="server-url truncate" :title="server.error || server.url">{{ server.url || '地址未填' }}</span>
               </div>
-              <div v-if="!mcpServers.length" class="empty-line">未配置服务端。</div>
-              <div v-else class="server-list">
-                <div v-for="server in mcpServers" :key="server.name" class="server-item">
-                  <span class="server-dot" :class="server.ok === true ? 'is-ok' : server.ok === false ? 'is-bad' : 'is-idle'"></span>
-                  <span class="server-name mono">{{ server.name }}</span>
-                  <span class="server-state mono">{{ server.ok === true ? server.tools + ' 工具' : server.ok === false ? '不可用' : '未探测' }}</span>
-                  <span class="server-url truncate" :title="server.error || server.url">{{ server.url || '地址未填' }}</span>
-                </div>
-              </div>
-            </section>
-          </div>
+            </div>
+          </section>
         </div>
       </div>
     `,

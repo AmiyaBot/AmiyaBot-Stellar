@@ -75,6 +75,7 @@ def entry(
     at_target: Sequence[str] = (),
     origin: str = "ambient",
     image_urls: Sequence[str] = (),
+    blocked: bool = False,
 ) -> AmbientEntry:
     """构造一条旁听条目（默认时间对齐 ``FakeClock`` 的 1000.0）。"""
     ctx = make_ctx(
@@ -86,7 +87,7 @@ def entry(
         has_image=bool(image_urls) or "〔图片〕" in text,
         image_urls=list(image_urls),
     )
-    return AmbientEntry(ts=ts, ctx=ctx)
+    return AmbientEntry(ts=ts, ctx=ctx, blocked=blocked)
 
 
 # ---------------------------------------------------------------------------
@@ -2526,3 +2527,50 @@ def test_watcher_respects_per_group_enabled() -> None:
 
     assert buffer.recent("g-off") == []
     assert len(buffer.recent("g-on")) == 1
+
+
+# ---------------------------------------------------------------------------
+# 屏蔽用户：进上下文但不接；整条丢弃的路径在网关
+# ---------------------------------------------------------------------------
+
+
+def test_gate_silences_blocked_focus() -> None:
+    gate, _clock = build_gate(join_confidence=0.1)
+    messages = [entry("H12-4 掉什么材料啊", blocked=True, ts=1000.0)]
+
+    decision = gate.evaluate("g1", messages)
+
+    assert decision.action == "silent"
+    assert decision.reason == "blocked_user"
+
+
+def test_gate_still_answers_later_speaker_after_blocked() -> None:
+    """屏蔽的人说完、别人接话：焦点换成别人，照常评估。"""
+    gate, _clock = build_gate(join_confidence=0.1)
+    messages = [
+        entry("H12-4 掉什么材料啊", blocked=True, ts=1000.0),
+        entry("这关我也想知道，掉什么材料", user="u3", nickname="丙", ts=1001.0),
+    ]
+
+    assert gate.evaluate("g1", messages).action == "join"
+
+
+@pytest.mark.asyncio
+async def test_watcher_records_blocked_message_without_joining() -> None:
+    """ignore 档：消息进上下文，但不评估、不接话。"""
+    cfg = AmbientConfig(quiet_gap_s=0.0, join_confidence=0.1)
+    buffer = AmbientBuffer(cfg)
+    gate = ParticipationGate(cfg)
+    calls: list[str] = []
+
+    async def on_join(ctx, decision, transcript):
+        calls.append("joined")
+        return "不该出现"
+
+    watcher = AmbientWatcher(buffer, gate, cfg, on_join=on_join)
+    watcher.observe("g1", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"), blocked=True)
+    await watcher.drain()
+
+    assert calls == []
+    assert buffer.recent("g1")[-1].blocked is True
+    assert buffer.recent("g1")[-1].ctx.text == "H12-4 掉什么材料啊"

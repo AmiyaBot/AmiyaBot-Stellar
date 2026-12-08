@@ -621,9 +621,9 @@ npm --prefix frontend run build
 ```
 
 - 路由是 hash（`#/config`），刷新保持当前视图。主题默认跟随系统，也可手动切换，选择存在 `localStorage`。
-- 「群聊管理」是群级配置的唯一入口：左侧群列表，右侧依次是群档案（`/v2/groups/{openid}/info`
-  与 `/bot_state`）、模型组合、接话覆盖、群风格与群记忆。群名与档案读不到时只降级那一块，
-  配置照常可改；「所有群 · 默认」那一项写的是全局 `ambient`。
+- 「群聊管理」是群级配置的唯一入口：左侧群列表，右侧是群档案（`/v2/groups/{openid}/info`
+  与 `/bot_state`）加四个页签——接话配置（含模型组合）、群风格、群知识库、用户屏蔽。
+  群名与档案读不到时只降级那一块，配置照常可改；「所有群 · 默认」那一项写的是全局 `ambient`。
 - 字段控件由 `schema.py` 的 `kind` 决定：`bool`→开关、`int/float`→数字框、≤4 个选项默认用分段按钮、
   更多选项或 `dropdown=True`（如语音合成方式的长选项名）用下拉，避免控件超出列宽；
   `tags`→标签编辑器、`lines`→多行、`json`→带校验的多行、`secret`→密码框 +
@@ -639,10 +639,19 @@ npm --prefix frontend run build
   再在 `webui/schema.py` 对应段加一行 `Field(...)`。出现新的 `kind` 时在 `core.js` 的 `StField` 里加一个分支。
 - 静态资源带 ETag（`no-cache` + 304）与 `Vary: Accept-Encoding`；vendor 同时提供 `.gz`，
   由服务端按请求头决定发哪份。
-- **控制台首屏**是「状态 + 体检 + 指标 + 趋势 + 活动」一屏：`/api/dashboard` 给运行态与聚合，
-  延迟趋势与状态条另取 `/api/records?limit=120`（只画最近 40 条），两者同频轮询。
+- **外壳锁一屏**：`body` 与 `main` 都不滚动，滚动只发生在各视图自己的列表与表格里。
+  新增视图时根节点要带 `class="view"`（或 `view-scroll`），并用 `flex: 1; min-height: 0`
+  圈出内部滚动区，否则内容会被裁掉。已有的滚动区：`.view-scroll`、`.list-scroll`、
+  `.split-main`、`.config-body`、`.gm-list`、`.gm-main`、`.bill-table`。
+- **控制台首屏**是「状态 + 体检 + 指标 + 趋势 + 活动」一屏：`/api/dashboard` 给运行态、聚合
+  与累计费用，延迟趋势与状态条另取 `/api/records?limit=120`（只画最近 40 条），两者同频轮询。
+  状态条右侧四项读数（并发、会话、最近活动、总费用）排 2×2；总费用来自 `billing` 段的
+  全量求和与今日值，服务端缓存 30 秒，不为 5 秒轮询反复扫账单。
   阈值与图表尺寸在 `views/dashboard.js` 顶部常量区，配色只取 `console.css` 的变量；
-  图表坐标固定 720×168，靠 `preserveAspectRatio` 横向拉伸，所以只画线与面、不画圆点。
+  图表坐标固定 720×168，靠 `preserveAspectRatio` 拉伸，所以只画线与面、不画圆点。
+  三排卡片的高度按「首行体检、末行三卡、中间图表吃剩余」分配，卡片变矮时列表自己滚。
+- **费用页**顶部只有一行筛选：日期范围、聚合方式、API Key、渠道常驻，其余维度收进
+  「更多筛选」；统计行与分页同排，表格用 Naive 的 `flex-height` 占满剩余高度并自己滚动。
 - **事件详情按类型分块**：长文本（提示词 / 正文 / 工具回填）先显示；`http` / `wire`
   这类报文拆成「请求 / 响应 / 尝试记录」三块；其余对象各自成块；最后才是标量字段。
   折叠行右侧的 `HTTP 200` 是这一轮的实际状态码。

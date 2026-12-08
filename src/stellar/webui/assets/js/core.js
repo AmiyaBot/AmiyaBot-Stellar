@@ -258,6 +258,16 @@
     return String(number);
   }
 
+  // 费用金额：小额单次调用会低到 0.0003，最少两位、最多十二位，别把它抹成 0
+  function fmtMoney(value, maxDigits = 12) {
+    const amount = Number(value || 0);
+    if (!Number.isFinite(amount)) return "—";
+    return `¥${amount.toLocaleString("zh-CN", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: maxDigits,
+    })}`;
+  }
+
   function fmtBytes(bytes) {
     const value = Number(bytes) || 0;
     if (!value) return "";
@@ -331,6 +341,9 @@
       borderRadiusSmall: "7px",
       fontFamily: "var(--font)",
       fontSize: "13.5px",
+      // 34/28 的默认高度在配置页一屏放不下几行：整体压 4px，组件间比例不变
+      heightSmall: "26px",
+      heightMedium: "30px",
     },
     Button: {
       textColorPrimary: "#1f2937",
@@ -376,6 +389,13 @@
     Select: { peers: { InternalSelection: { borderRadius: "9px" } } },
     Alert: { borderRadius: "12px" },
     Tag: { borderRadius: "6px" },
+    // 表格行高：明细页一屏多放几行，表头与单元格同高才不显头重
+    DataTable: {
+      thPaddingSmall: "6px",
+      tdPaddingSmall: "6px",
+      thPaddingMedium: "9px",
+      tdPaddingMedium: "9px",
+    },
   };
 
   // 深色：中性炭灰 + 提亮的淡紫；薄荷在深底上要更亮才看得清
@@ -413,6 +433,9 @@
       borderRadiusSmall: "7px",
       fontFamily: "var(--font)",
       fontSize: "13.5px",
+      // 34/28 的默认高度在配置页一屏放不下几行：整体压 4px，组件间比例不变
+      heightSmall: "26px",
+      heightMedium: "30px",
     },
     Button: {
       textColorPrimary: "#1f2937",
@@ -454,8 +477,16 @@
     },
     Input: { borderRadius: "9px" },
     InputNumber: { borderRadius: "9px" },
+    Select: { peers: { InternalSelection: { borderRadius: "9px" } } },
     Alert: { borderRadius: "12px" },
     Tag: { borderRadius: "6px" },
+    // 表格行高：明细页一屏多放几行，表头与单元格同高才不显头重
+    DataTable: {
+      thPaddingSmall: "6px",
+      tdPaddingSmall: "6px",
+      thPaddingMedium: "9px",
+      tdPaddingMedium: "9px",
+    },
   };
 
   function readScheme() {
@@ -798,6 +829,7 @@
     fmtAgo,
     fmtMs,
     fmtNumber,
+    fmtMoney,
     fmtBytes,
     truncate,
     statusMeta,

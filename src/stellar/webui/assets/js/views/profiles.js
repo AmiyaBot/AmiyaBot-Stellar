@@ -552,7 +552,7 @@
       };
     },
     template: `
-      <div class="stack">
+      <div class="stack view-scroll">
         <div class="page-head">
           <div class="page-head-actions" style="margin-left: auto">
             <n-button quaternary size="small" :loading="loading" @click="load">刷新</n-button>

@@ -42,11 +42,14 @@ from pydantic import ValidationError
 
 from stellar import __version__
 from stellar.config import (
+    BLOCK_LEVELS,
     DEFAULT_CONFIG_PATH,
     GROUP_AMBIENT_FIELDS,
     LLM_ROLES,
     ROLE_LABELS,
     AmbientConfig,
+    Blocklist,
+    BlocklistError,
     GroupConfigError,
     GroupConfigStore,
     LLMConfig,
@@ -57,7 +60,7 @@ from stellar.config import (
     fold_profiles,
 )
 from stellar.config.models import TTS_DEFAULT_BASE_URLS, ServerConfig, WebUIConfig
-from stellar.core.billing import BillingStore
+from stellar.core.billing import BillingStore, day_of
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger
 from stellar.integrations.tts import ModelVerseVoiceAdmin, ModelVerseVoiceError
@@ -126,6 +129,7 @@ _POST_ROUTES = (
     "/api/profiles/test",
     "/api/groups/ambient",
     "/api/groups/delete",
+    "/api/groups/blocked",
     "/api/records/clear",
     "/api/kb/reset",
     "/api/style/reset",
@@ -485,6 +489,8 @@ class _State:
     # 回复记录：装配根创建的同一个实例（管线写、控制台读）。None = 记录关闭。
     journal: ReplyJournal | None = None
     billing: BillingStore | None = None
+    # 首屏的累计费用：账单按天存盘，全量扫一遍不便宜，5 秒轮询下缓存一会儿
+    _billing_cache: tuple[float, dict[str, Any]] | None = None
     # 实时运行态（并发占用、活跃会话数、MCP 探测结果）：由装配根注入的只读回调，
     # 控制台不反向 import 会话层，读不到也只是少一块信息。
     live: Callable[[], dict[str, Any]] | None = None
@@ -496,6 +502,8 @@ class _State:
     group_directory: Any | None = None
     # 分群接话覆盖：与运行期共用的同一份 store，写盘后立即影响判定。
     group_config: GroupConfigStore | None = None
+    # 分群屏蔽名单：与网关、主链路共用同一个实例
+    blocklist: Blocklist | None = None
     # 热重载：保存成功后由装配根提供的回调（内部投递回事件循环）。
     # None = 救援模式（没有运行中的组件），改动只能重启生效。
     reloader: Callable[[], dict[str, Any]] | None = None
@@ -617,7 +625,36 @@ class _State:
             "stats": stats,
             "recent": recent,
             "system": self._system_view(),
+            "billing": self._billing_view(),
         }
+
+    def _billing_view(self) -> dict[str, Any]:
+        """首屏的总费用：全量累计 + 今日。30 秒内复用上一次结果。
+
+        账单是按天的 JSONL，全量求和要把所有文件读一遍；首屏每 5 秒轮询，
+        不缓存的话等于每 5 秒扫一次历史。
+        """
+        store = self.billing
+        if store is None:
+            return {"available": False}
+        now = time.time()
+        cached = self._billing_cache
+        if cached is not None and now - cached[0] < 30:
+            return cached[1]
+        today = day_of(now)
+        total = store.query(group_by="day", limit=1)
+        current = store.query(start=today, end=today, group_by="day", limit=1)
+        view = {
+            "available": True,
+            "total": total["cost"],
+            "requests": total["requests"],
+            "today": current["cost"],
+            "today_requests": current["requests"],
+            "unknown": total["unknown"],
+            "unpriced": total["unpriced"],
+        }
+        self._billing_cache = (now, view)
+        return view
 
     def expenses(self, params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
         def one(key: str, default: str = "") -> str:
@@ -1370,8 +1407,12 @@ class _State:
         }
 
         store = self.group_config
+        block_store = self.blocklist
         overrides = {group: store.override(group) for group in store.groups()} if store is not None else {}
         ids = set(profile["bindings"]) | set(style_groups) | set(kb_groups) | set(overrides)
+        if block_store is not None:
+            # 只被屏蔽过、还没学到东西的群也要列出来，否则名单没有入口管理
+            ids |= set(block_store.groups())
 
         preset_names = {item["id"]: item["name"] for item in profile["presets"]}
         groups: list[dict[str, Any]] = []
@@ -1391,6 +1432,7 @@ class _State:
                     "preset": preset,
                     "preset_name": preset_names.get(preset, preset) or "默认模型",
                     "override_count": len(overrides.get(group_id) or {}),
+                    "blocked_count": len(block_store.users(group_id)) if block_store is not None else 0,
                 }
             )
         groups.sort(key=lambda item: (-item["messages"], item["id"]))
@@ -1462,6 +1504,12 @@ class _State:
         effective = store.ambient_for(target).model_dump() if store is not None else ambient.model_dump()
         # None = 判不出来（无权限 / 超时），页面只对 False 做「已退群」处理
         in_group = info.get("in_group") if isinstance(info, dict) else None
+        blocked_users: list[dict[str, Any]] = []
+        if self.blocklist is not None:
+            blocked_users = [
+                {"user_id": item.user_id, "level": item.level, "added_at": item.added_at}
+                for item in self.blocklist.users(target)
+            ]
 
         style = self._archive_snapshot("style")
         style_item = next(
@@ -1509,6 +1557,7 @@ class _State:
             },
             "style": style_item,
             "kb": {"notes": notes, "group": kb_item},
+            "blocked": {"users": blocked_users, "levels": list(BLOCK_LEVELS)},
         }
 
     def save_group_ambient(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1571,6 +1620,12 @@ class _State:
                 cleared = store.clear(group)
             except OSError as exc:
                 return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"删分群覆盖失败：{exc}"}
+        blocked_cleared = False
+        if self.blocklist is not None:
+            try:
+                blocked_cleared = self.blocklist.clear(group)
+            except BlocklistError as exc:
+                return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": str(exc)}
 
         removed: dict[str, bool] = {}
         for name in ("style", "kb"):
@@ -1591,8 +1646,45 @@ class _State:
             "group": group,
             "unbound": unbound,
             "cleared_overrides": cleared,
+            "cleared_blocked": blocked_cleared,
             "archives": removed,
             "view": self.groups_view(),
+        }
+
+    def save_blocked(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """增删改一个群的屏蔽名单；只有 ignore / drop 两档。"""
+        store = self.blocklist
+        if store is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "message": "屏蔽名单未就绪（救援模式）"}
+        group = str(payload.get("group") or "").strip()
+        user_id = str(payload.get("user_id") or "").strip()
+        if not group:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少群标识"}
+        if not user_id:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少用户标识"}
+
+        action = str(payload.get("action") or "set").strip().lower()
+        try:
+            if action == "remove":
+                removed = store.remove(group, user_id)
+                _log.info(f"blocked user removed group={group[:8]}… removed={removed}")
+            else:
+                entry = store.set_level(group, user_id, str(payload.get("level") or ""))
+                removed = False
+                _log.info(f"blocked user saved group={group[:8]}… level={entry.level}")
+        except BlocklistError as exc:
+            return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "message": str(exc)}
+
+        users = [
+            {"user_id": item.user_id, "level": item.level, "added_at": item.added_at}
+            for item in store.users(group)
+        ]
+        return HTTPStatus.OK, {
+            "ok": True,
+            "group": group,
+            "removed": removed,
+            "users": users,
+            "blocked_count": len(users),
         }
 
     def _style_groups(self) -> list[dict[str, Any]]:
@@ -2161,6 +2253,10 @@ class _Handler(BaseHTTPRequestHandler):
             status, body = self.state.delete_group(payload)
             self._json(status, body)
             return
+        if route == "/api/groups/blocked":
+            status, body = self.state.save_blocked(payload)
+            self._json(status, body)
+            return
         if route == "/api/profiles/save":
             status, body = self.state.save_profiles(payload)
             self._json(status, body)
@@ -2270,6 +2366,10 @@ class ConsoleHandle:
     def attach_group_config(self, store: GroupConfigStore) -> None:
         """注入分群配置 store：与运行期共用同一实例，写盘即生效。"""
         self.server.state.group_config = store  # type: ignore[attr-defined]
+
+    def attach_blocklist(self, store: Blocklist) -> None:
+        """注入屏蔽名单：网关与主链路用的是同一份内存。"""
+        self.server.state.blocklist = store  # type: ignore[attr-defined]
 
     def attach_reload(self, reloader: Callable[[], dict[str, Any]]) -> None:
         """注入热重载回调；保存成功后同步调用，返回值原样给前端。"""

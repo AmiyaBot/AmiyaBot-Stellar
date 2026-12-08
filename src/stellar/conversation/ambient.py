@@ -229,6 +229,8 @@ class AmbientEntry:
     ts: float
     ctx: RequestContext
     is_self: bool = False
+    # 被屏蔽用户的消息只当上下文：留在 transcript 里，但不该成为接话对象
+    blocked: bool = False
 
     @property
     def name(self) -> str:
@@ -482,7 +484,14 @@ class AmbientBuffer:
 
     # ---------- 写 ----------
 
-    def push(self, group_id: str, ctx: RequestContext, *, is_self: bool = False) -> int:
+    def push(
+        self,
+        group_id: str,
+        ctx: RequestContext,
+        *,
+        is_self: bool = False,
+        blocked: bool = False,
+    ) -> int:
         """写入一条消息（用户或机器人自己），返回该群当前缓冲条数。"""
         if not group_id:
             return 0
@@ -493,7 +502,7 @@ class AmbientBuffer:
             bucket = deque(maxlen=max(2, int(self._cfg.window_size)))
             self._groups[group_id] = bucket
 
-        bucket.append(AmbientEntry(ts=self._clock(), ctx=ctx, is_self=is_self))
+        bucket.append(AmbientEntry(ts=self._clock(), ctx=ctx, is_self=is_self, blocked=blocked))
         self._groups.move_to_end(group_id)
         self._pushed += 1
         self._enforce_group_limit()
@@ -746,6 +755,10 @@ class ParticipationGate:
         focus = self._merge(messages[start : end + 1])
         focus_text = _clip(focus.ctx.text)
         chain = state.reply_chain
+
+        if focus.blocked:
+            # 屏蔽用户：消息进上下文是为了别接断，但它不能成为「该回应的人」
+            return _silent(reason="blocked_user")
 
         if self._looks_addressed(focus, cfg):
             # 被点名不吃冷却/配额/比例：人家在问你，装没听见才不正常。
@@ -1072,7 +1085,12 @@ class ParticipationGate:
             at_target=targets,
         )
         # ts 取这一段最后一条：判定「新不新」看的是他说完的时间
-        return AmbientEntry(ts=entries[-1].ts, ctx=ctx, is_self=first.is_self)
+        return AmbientEntry(
+            ts=entries[-1].ts,
+            ctx=ctx,
+            is_self=first.is_self,
+            blocked=any(item.blocked for item in entries),
+        )
 
     def _pick_candidate(
         self,
@@ -1467,11 +1485,15 @@ class AmbientWatcher:
         except Exception:  # 覆盖文件损坏、并发写盘等
             return self._cfg
 
-    def observe(self, group_id: str, ctx: RequestContext) -> None:
-        """旁听到一条消息：入缓冲并重置该群的评估计时器。"""
+    def observe(self, group_id: str, ctx: RequestContext, *, blocked: bool = False) -> None:
+        """旁听到一条消息：入缓冲并重置该群的评估计时器。
+
+        ``blocked=True`` 表示发言人在本群被「接收但不回应」：消息照样进上下文，
+        但闸门会跳过它，不会拿它当接话对象。
+        """
         if self._closed or not group_id or not self._cfg_for(group_id).enabled:
             return
-        self._buffer.push(group_id, ctx)
+        self._buffer.push(group_id, ctx, blocked=blocked)
         # 参与率闸的分母：只记时间戳，不记内容
         self._gate.note_observed(group_id)
         self._reschedule(group_id)
