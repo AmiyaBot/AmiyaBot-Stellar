@@ -10,7 +10,7 @@ QQ 群消息只带 ``group_openid``，控制台里直接显示它，用户不知
 - 在群状态缓存 10 分钟：列表每个群只问一次 bot_state，超过 24 个群的尾部不探测；
 - 失败也缓存 5 分钟：一次网络抖动不该让下一次翻页再等一遍；
 - 11253 全局熔断 30 分钟：所有群都会失败，逐个试只是把同一份错误重复 N 次；
-- 只有平台明确说「非群成员」才判「已退群」，超时与无权限一律「判不出来」；
+- 只有平台明确说「非群成员」（实测 11293）才判「已退群」，超时与无权限一律「判不出来」；
 - 任何失败都只返回空——群名是展示层信息，不能影响机器人回消息。
 """
 
@@ -35,9 +35,9 @@ _FAIL_TTL_S = 300.0
 _DETAIL_TTL_S = 600.0
 # 在群状态 TTL：退群/重新入群不会很频繁，10 分钟足够；比档案短，重新拉回来能较快恢复
 _MEMBERSHIP_TTL_S = 600.0
-# 「机器人不在群」的错误码与文案：官方发送接口用这两组码表达「非群成员」，
-# bot_state 退群后拒绝请求多半也落在同一类信号上；其余失败一律当「状态未知」。
-_LEFT_CODES = frozenset({"40034101", "40054003", "404"})
+# 「机器人不在群」的错误码与文案：11293 是实测的群接口拒绝码（「鉴权失败，机器人非群成员」），
+# 40034101 / 40054003 是官方发送接口的「非群成员」。其余失败一律当「状态未知」，不误报。
+_LEFT_CODES = frozenset({"11293", "40034101", "40054003", "404"})
 _LEFT_WORDS = ("非群成员", "不是群成员", "不在群", "not in group", "群不存在", "已解散", "group not found")
 # 11253 全局限流：所有群都没权限，继续请求只是刷同一份错误
 _PERMISSION_TTL_S = 1800.0
@@ -288,7 +288,8 @@ class GroupInfoCache:
             # 无权限、超时、适配器太老：判不出来就不下结论，页面不该误报「已退群」
             data["in_group"] = None
 
-        errors = [item for item in (info_error, state_error) if item]
+        # 两个接口在退群时会返回同一句 11293：去重后再拼，别让页面重复两遍
+        errors = list(dict.fromkeys(item for item in (info_error, state_error) if item))
         return data, "；".join(errors)
 
     async def membership(self, group_id: str) -> tuple[bool | None, str]:

@@ -323,3 +323,31 @@ async def test_membership_is_cached_and_batchable() -> None:
     api.calls = 0
     assert await cache.membership("g1") == (True, "")
     assert api.calls == 0, "缓存期内不再请求"
+
+
+@pytest.mark.asyncio
+async def test_membership_false_on_real_11293_signal() -> None:
+    """线上实测：机器人被移出群后，群接口返回 11293「鉴权失败，机器人非群成员」。"""
+    cache = GroupInfoCache()
+    cache.bind(_StateAPI({"code": 11293, "message": "鉴权失败，机器人非群成员"}))
+
+    state, reason = await cache.membership("g1")
+
+    assert state is False
+    assert reason.startswith("11293")
+
+
+@pytest.mark.asyncio
+async def test_detail_does_not_repeat_same_error() -> None:
+    """退群时 info 与 bot_state 返回同一句 11293：详情只该显示一遍。"""
+    cache = GroupInfoCache()
+    api = _DetailAPI(
+        {"code": 11293, "message": "鉴权失败，机器人非群成员"},
+        {"code": 11293, "message": "鉴权失败，机器人非群成员"},
+    )
+    cache.bind(api)
+
+    data, error = await cache.detail("g1")
+
+    assert data["in_group"] is False
+    assert error.count("11293") == 1
