@@ -210,10 +210,13 @@
       async function loadDetail(group) {
         if (!group) return;
         detailLoading.value = true;
+        // 先清掉上一个群：否则网络慢时右侧会拿旧群的档案配新群的标题
+        detail.value = null;
         try {
           const { data } = await S.request(`/api/groups/detail?group=${encodeURIComponent(group)}`);
+          // 期间又切了群：这次的结果过期了，丢掉，别覆盖新群
+          if (selected.value !== group) return;
           if (!data.ok) {
-            detail.value = null;
             error.value = data.message || "读取这个群的配置失败";
             return;
           }
@@ -222,10 +225,9 @@
           if (data.info?.name) S.store.groupNames[group] = data.info.name;
           error.value = "";
         } catch (err) {
-          detail.value = null;
-          error.value = String(err);
+          if (selected.value === group) error.value = String(err);
         } finally {
-          detailLoading.value = false;
+          if (selected.value === group) detailLoading.value = false;
         }
       }
 
