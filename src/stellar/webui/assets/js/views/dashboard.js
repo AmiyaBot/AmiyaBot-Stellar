@@ -210,7 +210,7 @@
             label: "知识库",
             state: lv.kb_ok ? "ok" : "warn",
             text: lv.kb_ok ? "可用" : "未装配",
-            to: "kb",
+            to: "groups",
           });
         }
 
@@ -299,6 +299,7 @@
             label: S.modeMeta(key).label,
             count: value,
             pct: shareText(value, total),
+            pctNum: share(value, total),
           }));
       });
 
@@ -373,10 +374,10 @@
                 <span class="fact-k">最近活动</span>
                 <span class="fact-v">{{ stats.last_ts ? S.fmtAgo(stats.last_ts) : '—' }}</span>
               </div>
-              <div class="fact" :title="costNote">
+              <button type="button" class="fact fact-btn" :title="costNote" @click="go('billing')">
                 <span class="fact-k">总费用</span>
                 <span class="fact-v mono">{{ billing.available ? S.fmtMoney(billing.total, 2) : '—' }}</span>
-              </div>
+              </button>
             </div>
           </section>
 
@@ -414,7 +415,7 @@
               <svg class="chart-svg" :viewBox="'0 0 720 168'" preserveAspectRatio="none" role="img" aria-label="最近回复延迟">
                 <defs>
                   <linearGradient id="dash-area" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.3"/>
+                    <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.22"/>
                     <stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>
                   </linearGradient>
                 </defs>
@@ -437,11 +438,11 @@
             <div v-if="!donut.total" class="empty-line">还没有记录。</div>
             <div v-else class="donut-body">
               <svg class="donut" viewBox="0 0 140 140" role="img" aria-label="回复状态构成">
-                <circle cx="70" cy="70" :r="donut.radius" class="donut-rail" fill="none" stroke-width="14"/>
+                <circle cx="70" cy="70" :r="donut.radius" class="donut-rail" fill="none" stroke-width="12"/>
                 <circle
                   v-for="seg in donut.segments"
                   :key="seg.key"
-                  cx="70" cy="70" :r="donut.radius" fill="none" stroke-width="14"
+                  cx="70" cy="70" :r="donut.radius" fill="none" stroke-width="12"
                   :class="'donut-seg ' + seg.cls"
                   :stroke-dasharray="seg.dash"
                   :stroke-dashoffset="seg.offset"
@@ -457,14 +458,14 @@
                   <i :class="seg.cls"></i>
                   <span class="legend-name">{{ seg.label }}</span>
                   <span class="legend-count mono">{{ seg.count }}</span>
-                  <span class="legend-pct mono">{{ seg.pct }}%</span>
+                  <span class="legend-pct mono">{{ seg.pct }}</span>
                 </div>
               </div>
             </div>
             <div v-if="modes.length" class="mode-bars">
               <div v-for="item in modes" :key="item.key" class="mode-row">
                 <span class="mode-name">{{ item.label }}</span>
-                <span class="mode-track"><i :style="{ width: Math.max(item.pct, 2) + '%' }"></i></span>
+                <span class="mode-track"><i :style="{ width: Math.max(item.pctNum, 2) + '%' }"></i></span>
                 <span class="mode-count mono">{{ item.count }}</span>
               </div>
             </div>

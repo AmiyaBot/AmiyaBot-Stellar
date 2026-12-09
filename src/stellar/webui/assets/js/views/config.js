@@ -489,6 +489,9 @@
                   </svg>
                 </n-icon>
               </template>
+              <template v-if="!query" #suffix>
+                <span class="kbd hide-sm">⌘K</span>
+              </template>
             </n-input>
             <n-select
               class="config-select"
@@ -508,8 +511,8 @@
 
           <div class="config-body">
             <div class="page-head">
-              <div>
-                <p class="mono truncate" style="font-size: 11.5px; margin: 0; max-width: 62vw">{{ fileNote.join(' · ') }}</p>
+              <div class="config-file-chip mono truncate" :title="fileNote.join(' · ')">
+                {{ fileNote.join(' · ') }}
               </div>
               <div class="page-head-actions">
                 <n-button quaternary size="small" @click="openRaw">查看原文</n-button>
@@ -524,7 +527,6 @@
               v-if="totalIssues"
               type="warning"
               :bordered="false"
-              style="margin-bottom: 14px"
               title="有配置项会让下次启动失败"
             >
               <div class="row row-wrap">
@@ -629,7 +631,8 @@
             <div class="row">
               <span class="pulse" aria-hidden="true"></span>
               <span>{{ isDirty }} 项未保存</span>
-              <span class="muted" style="font-size: 12px">保存后立即生效</span>
+              <span class="muted hide-sm" style="font-size: 12px">保存后立即生效</span>
+              <span class="kbd hide-sm">⌘S</span>
             </div>
             <div class="row">
               <n-button quaternary size="small" @click="discard">放弃更改</n-button>

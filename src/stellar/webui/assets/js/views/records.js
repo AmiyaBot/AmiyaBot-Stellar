@@ -561,18 +561,22 @@
                 </div>
               </n-card>
 
-              <div class="row row-wrap" style="gap: 6px">
-                <n-button
-                  v-for="option in viewOptions"
-                  :key="option.value"
-                  size="small"
-                  :type="view === option.value ? 'primary' : 'default'"
-                  :quaternary="view !== option.value"
-                  @click="view = option.value"
-                >
-                  {{ option.label }}
-                </n-button>
-                <span class="muted" style="font-size: 11.5px; margin-left: auto">
+              <div class="row-between row-wrap" style="gap: 8px">
+                <div class="seg-bar" role="tablist">
+                  <button
+                    v-for="option in viewOptions"
+                    :key="option.value"
+                    type="button"
+                    role="tab"
+                    class="seg-btn"
+                    :class="{ 'is-active': view === option.value }"
+                    :aria-selected="String(view === option.value)"
+                    @click="view = option.value"
+                  >
+                    {{ option.label }}
+                  </button>
+                </div>
+                <span class="muted mono" style="font-size: 11.5px">
                   {{ trace.length }} 个事件
                 </span>
               </div>

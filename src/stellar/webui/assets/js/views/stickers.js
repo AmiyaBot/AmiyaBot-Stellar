@@ -185,9 +185,9 @@
       <div class="view">
         <div class="page-head">
           <div class="sticker-stats">
-            <span>队列 <strong class="num">{{ stats.queue_size || 0 }}</strong></span>
-            <span>今日学习 <strong class="num">{{ stats.learned_today || 0 }}</strong></span>
-            <span>连续失败 <strong class="num">{{ stats.consecutive_failures || 0 }}</strong></span>
+            <span class="sticker-stat-pill">队列 <strong class="num">{{ stats.queue_size || 0 }}</strong></span>
+            <span class="sticker-stat-pill">今日学习 <strong class="num">{{ stats.learned_today || 0 }}</strong></span>
+            <span class="sticker-stat-pill">连续失败 <strong class="num">{{ stats.consecutive_failures || 0 }}</strong></span>
           </div>
           <div class="page-head-actions">
             <n-button quaternary size="small" :loading="loading" @click="load">立即刷新</n-button>

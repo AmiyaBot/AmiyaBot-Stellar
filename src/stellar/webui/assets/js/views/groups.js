@@ -42,7 +42,7 @@
       },
     },
     template: `
-      <div class="gm-field" :class="{ 'is-inherited': toggleable && !overridden }">
+      <div class="gm-field" :class="{ 'is-inherited': toggleable && !overridden, 'is-global': !toggleable }">
         <div class="gm-field-head">
           <span class="gm-field-label">{{ field.label }}</span>
           <span class="gm-field-key mono">{{ field.key }}</span>
@@ -821,7 +821,7 @@
                 {{ detail.info_error }}
               </n-alert>
 
-              <dl class="kv-list">
+              <dl class="kv-list kv-compact">
                 <dt>群名称</dt><dd>{{ info.name || '—' }}</dd>
                 <dt>成员数</dt><dd>{{ info.member_num ?? '—' }}</dd>
                 <dt>分类</dt><dd>{{ info.class_text || '—' }}</dd>
@@ -934,7 +934,7 @@
                       还没学到风格：观察期满（默认 {{ view?.style?.config?.min_messages ?? '若干' }} 条）后才会形成档案。
                     </div>
                     <template v-else>
-                      <dl class="kv-list">
+                      <dl class="kv-list kv-compact">
                         <dt>消息</dt><dd>{{ S.fmtNumber(styleInfo.messages_seen) }} 条</dd>
                         <dt>归纳</dt><dd>{{ styleInfo.distilled }} 次</dd>
                         <dt>档位</dt><dd>{{ styleInfo.level_text }}（{{ styleInfo.level }}/2）</dd>

@@ -69,7 +69,7 @@
       return { value, set, mono, options, number, precision };
     },
     template: `
-      <n-form-item :label="field.label" :show-feedback="!field.help" :feedback="field.help">
+      <n-form-item :label="field.label" :show-feedback="Boolean(field.help)" :feedback="field.help || undefined">
         <n-switch v-if="field.kind === 'bool'" :value="Boolean(value)" @update:value="set" />
         <n-input-number
           v-else-if="field.kind === 'int' || field.kind === 'float'"
@@ -157,6 +157,7 @@
         note: "",
         noteType: "",
         busy: false,
+        billingOpen: false,
       });
 
       const presetModal = reactive({
@@ -321,6 +322,7 @@
         modelModal.clearKey = false;
         modelModal.note = "";
         modelModal.noteType = "";
+        modelModal.billingOpen = false;
       }
 
       const editingTitle = computed(() => {
@@ -338,6 +340,7 @@
         modelModal.clearKey = false;
         modelModal.note = "";
         modelModal.noteType = "";
+        modelModal.billingOpen = false;
       }
 
       function openModel(item) {
@@ -350,6 +353,7 @@
         modelModal.clearKey = false;
         modelModal.note = "";
         modelModal.noteType = "";
+        modelModal.billingOpen = false;
       }
 
       const editingMask = computed(() => {
@@ -553,15 +557,18 @@
     },
     template: `
       <div class="stack view-scroll">
-        <div class="page-head">
-          <div class="page-head-actions" style="margin-left: auto">
-            <n-button quaternary size="small" :loading="loading" @click="load">刷新</n-button>
-          </div>
-        </div>
-
         <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
 
-        <n-card size="small" title="默认模型配置">
+        <n-card size="small" class="profile-anchor">
+          <template #header>
+            <div class="row">
+              <span>默认模型配置</span>
+              <n-tag size="tiny" :bordered="false" type="info">兜底默认</n-tag>
+            </div>
+          </template>
+          <template #header-extra>
+            <n-button quaternary size="tiny" :loading="loading" @click="load">刷新</n-button>
+          </template>
           <div class="profile-grid">
             <div><span class="muted">模型</span><div class="mono">{{ base.model || '—' }}</div></div>
             <div><span class="muted">提供商</span><div>{{ providerLabel(base.provider) }}</div></div>
@@ -649,10 +656,10 @@
               <template #header-extra>
                 <span class="muted mono" style="font-size: 11px">{{ item.id }}</span>
               </template>
-              <div class="stack" style="gap: 4px">
-                <div v-for="role in roleLabels" :key="role.id" class="row" style="gap: 8px">
-                  <span class="muted" style="min-width: 84px; font-size: 12px">{{ role.label }}</span>
-                  <span class="mono" style="font-size: 12px">{{ modelName(item.roles[role.id]) }}</span>
+              <div class="role-map-list">
+                <div v-for="role in roleLabels" :key="role.id" class="role-map-row">
+                  <span class="muted">{{ role.label }}</span>
+                  <span class="mono">{{ modelName(item.roles[role.id]) }}</span>
                 </div>
               </div>
               <template #action>
@@ -690,9 +697,17 @@
                 :llm="modelModal.llm"
               />
             </div>
-            <details style="margin-bottom: 12px">
-              <summary>高级设置 · 费用计价</summary>
-              <div class="field-grid">
+            <div class="advanced-block" style="margin-top: 8px; margin-bottom: 12px">
+              <button
+                class="advanced-toggle"
+                type="button"
+                :aria-expanded="String(modelModal.billingOpen)"
+                @click="modelModal.billingOpen = !modelModal.billingOpen"
+              >
+                <span class="caret" :class="{ 'is-open': modelModal.billingOpen }">›</span>
+                费用计价
+              </button>
+              <div v-show="modelModal.billingOpen" class="field-grid">
                 <st-profile-field
                   v-for="field in fields.filter((item) => item.key.startsWith('billing_'))"
                   :key="field.key"
@@ -700,7 +715,7 @@
                   :llm="modelModal.llm"
                 />
               </div>
-            </details>
+            </div>
             <div class="stack" style="gap: 6px; margin-top: 4px">
               <div class="row">
                 <n-input

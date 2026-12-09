@@ -222,17 +222,19 @@
           />
         </div>
 
-        <n-modal :show="Boolean(detail)" preset="card" title="请求计费详情" style="width:min(720px,94vw)"
+        <n-modal :show="Boolean(detail)" preset="card" title="请求计费详情" style="width:min(680px,94vw)"
           @update:show="value => { if (!value) detail = null; }">
-          <div v-if="detail" class="stack">
-            <div>{{ dateTime(detail) }} · {{ scope(detail) }}</div>
-            <div>{{ detail.key_label }} · {{ detail.provider }} · {{ detail.model }}</div>
-            <div>用途：{{ labels[detail.purpose] || detail.purpose }} · 重试序号：{{ detail.attempt }}</div>
-            <div>费用：{{ money(detail.cost) }}（{{ labels[detail.billing_status] || detail.billing_status }}）</div>
-            <div>单价快照：{{ displayPrice(detail) }} · {{ detail.pricing?.period || "" }} · {{ detail.pricing?.source }}</div>
-            <div>用量：{{ JSON.stringify(detail.usage) }}</div>
-            <div>计费数量：{{ detail.quantity ?? "—" }} · 耗时：{{ detail.latency_ms }} ms</div>
-          </div>
+          <dl v-if="detail" class="kv-list">
+            <dt>时间</dt><dd class="mono">{{ dateTime(detail) }}</dd>
+            <dt>归属</dt><dd>{{ scope(detail) }}</dd>
+            <dt>模型</dt><dd class="mono">{{ detail.provider }} · {{ detail.model }}</dd>
+            <dt>API Key</dt><dd class="mono">{{ detail.key_label || '—' }}</dd>
+            <dt>用途</dt><dd>{{ labels[detail.purpose] || detail.purpose }}（第 {{ detail.attempt }} 次尝试）</dd>
+            <dt>费用</dt><dd class="mono">{{ money(detail.cost) }} · {{ labels[detail.billing_status] || detail.billing_status }}</dd>
+            <dt>单价快照</dt><dd class="mono">{{ displayPrice(detail) }}<template v-if="detail.pricing?.period"> · {{ detail.pricing.period }}</template><template v-if="detail.pricing?.source"> · {{ detail.pricing.source }}</template></dd>
+            <dt>计费数量</dt><dd class="mono">{{ detail.quantity ?? '—' }} · {{ detail.latency_ms }} ms</dd>
+            <dt>用量</dt><dd><pre class="code-block" style="max-height: 180px">{{ JSON.stringify(detail.usage, null, 2) }}</pre></dd>
+          </dl>
         </n-modal>
       </div>
     `,
