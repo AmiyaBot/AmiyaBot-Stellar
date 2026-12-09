@@ -46,6 +46,15 @@ from stellar.webui.yamlpatch import (
     write_config,
 )
 
+
+@pytest.fixture(autouse=True)
+def _reset_gate() -> None:
+    """限流计数是模块级字典，用例之间必须清干净，否则顺序会影响断言。"""
+    console._GATE_FAILS.clear()
+    yield
+    console._GATE_FAILS.clear()
+
+
 SAMPLE = """\
 # 顶部说明：这份文件的注释比字段值值钱
 secrets:
@@ -783,6 +792,40 @@ def test_console_http_rejects_wrong_token(work_dir: Path) -> None:
         assert body["auth"] is True
     finally:
         handle.close()
+
+
+def test_gate_locks_source_after_repeated_failures() -> None:
+    """连续输错到上限后封禁，口令正确会清空计数。"""
+    console._GATE_FAILS.clear()
+    try:
+        for _ in range(console._GATE_MAX_FAILS - 1):
+            assert console.gate_failed("1.2.3.4", now=1000.0) == 0
+        assert console.gate_failed("1.2.3.4", now=1000.0) > 0
+        assert console.gate_failed("1.2.3.4", now=1001.0) > 0
+        # 别的来源不受牵连
+        assert console.gate_failed("5.6.7.8", now=1001.0) == 0
+        console.gate_reset("1.2.3.4")
+        assert console.gate_failed("1.2.3.4", now=1002.0) == 0
+        # 解封后重新计数，而不是继续保持封禁
+        assert console.gate_failed("1.2.3.4", now=2000.0) == 0
+    finally:
+        console._GATE_FAILS.clear()
+
+
+@pytest.mark.integration
+def test_console_http_returns_429_after_wrong_password_burst(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+    handle = console._build(state, "127.0.0.1", 0, "amiya168")
+    handle.start()
+    try:
+        codes = [_get(handle.url + "/api/bootstrap", token="wrong")[0] for _ in range(console._GATE_MAX_FAILS)]
+        assert codes[: console._GATE_MAX_FAILS - 1] == [401] * (console._GATE_MAX_FAILS - 1)
+        assert codes[-1] == 429
+        # 封禁窗口内不带口令的请求直接 429，不再走比对
+        assert _get(handle.url + "/api/bootstrap")[0] == 429
+    finally:
+        handle.close()
+        console._GATE_FAILS.clear()
 
 
 # ---------------------------------------------------------------------------

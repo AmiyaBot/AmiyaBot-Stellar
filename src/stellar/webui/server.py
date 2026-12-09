@@ -201,6 +201,45 @@ def token_matches(expected: str, supplied: str) -> bool:
     return bool(supplied) and hmac.compare_digest(supplied, expected)
 
 
+# 公网暴露时短口令撑不过几小时字典扫：按来源 IP 记失败次数，超限先锁一段时间。
+# 只认对端地址不读 X-Forwarded-For——那个头可伪造；套反向代理时要在这里换成可信来源。
+_GATE_LOCK = threading.Lock()
+_GATE_FAILS: dict[str, tuple[int, float]] = {}
+_GATE_MAX_FAILS = 5
+_GATE_LOCK_S = 300.0
+_GATE_TRACK_MAX = 4096
+
+
+def _gate_prune(stamp: float) -> None:
+    """清掉已解封的来源，防止字典被扫端口的人越撑越大。"""
+    for ip, (_, until) in list(_GATE_FAILS.items()):
+        if until <= stamp:
+            _GATE_FAILS.pop(ip, None)
+
+
+def gate_failed(ip: str, *, now: float | None = None) -> int:
+    """记一次口令失败，返回剩余封禁秒数；0 表示这次照常按 401 处理。"""
+    stamp = time.monotonic() if now is None else now
+    with _GATE_LOCK:
+        if len(_GATE_FAILS) >= _GATE_TRACK_MAX:
+            _gate_prune(stamp)
+        count, until = _GATE_FAILS.get(ip, (0, 0.0))
+        if until > stamp:
+            return int(until - stamp) + 1
+        count += 1
+        if count >= _GATE_MAX_FAILS:
+            _GATE_FAILS[ip] = (0, stamp + _GATE_LOCK_S)
+            return int(_GATE_LOCK_S) + 1
+        _GATE_FAILS[ip] = (count, 0.0)
+        return 0
+
+
+def gate_reset(ip: str) -> None:
+    """口令正确时清空计数，免得正常用户被自己之前打错的几次拖累。"""
+    with _GATE_LOCK:
+        _GATE_FAILS.pop(ip, None)
+
+
 def _mask(value: str) -> dict[str, Any]:
     """生成「已设置」的展示信息：只给尾 4 位，够核对、不够泄露。"""
     text = value or ""
@@ -2121,9 +2160,32 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _authorized(self, query: dict[str, list[str]]) -> bool:
+    @property
+    def _client_ip(self) -> str:
+        """对端地址；单测里手搓的 handler 没有 socket 信息，按空来源处理。"""
+        addr = getattr(self, "client_address", None)
+        return addr[0] if addr else ""
+
+    def _gate(self, query: dict[str, list[str]]) -> bool:
+        """口令校验 + 失败限流；拒绝时响应已经发出去了，调用方直接 return。"""
+        if not self.token:
+            return True
         supplied = self.headers.get("X-Stellar-Token") or (query.get("token") or [""])[0]
-        return token_matches(self.token, supplied)
+        if token_matches(self.token, supplied):
+            gate_reset(self._client_ip)
+            return True
+        # 没有来源地址就无从按 IP 记账（单测里手搓的 handler），照旧只回 401
+        ip = self._client_ip
+        wait = gate_failed(ip) if ip else 0
+        if wait:
+            _log.warning(f"console gate locked ip={ip} wait={wait}s")
+            self._json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"ok": False, "message": f"尝试过于频繁，{wait} 秒后再试", "auth": True, "retry_after": wait},
+            )
+            return False
+        self._json(HTTPStatus.UNAUTHORIZED, {"ok": False, "message": "需要访问口令", "auth": True})
+        return False
 
     # ------------------------------------------------------------------
 
@@ -2146,8 +2208,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not route.startswith("/api/"):
             self._json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "没有这个页面"})
             return
-        if not self._authorized(query):
-            self._json(HTTPStatus.UNAUTHORIZED, {"ok": False, "message": "需要访问口令", "auth": True})
+        if not self._gate(query):
             return
 
         if route == "/api/bootstrap":
@@ -2213,8 +2274,7 @@ class _Handler(BaseHTTPRequestHandler):
         if route not in _POST_ROUTES:
             self._json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "没有这个接口"})
             return
-        if not self._authorized(query):
-            self._json(HTTPStatus.UNAUTHORIZED, {"ok": False, "message": "需要访问口令", "auth": True})
+        if not self._gate(query):
             return
 
         if route == "/api/stickers/import":

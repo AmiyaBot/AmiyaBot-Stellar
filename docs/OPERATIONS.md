@@ -66,11 +66,41 @@ make logs                            # 跟日志
 | 事项 | 说明 |
 |---|---|
 | 凭据 | 在 `config.yaml` 的 `secrets` 段，挂载进去，**不进镜像**（`.dockerignore` 已排除） |
-| 配置控制台 | 容器内绑 `0.0.0.0:8787`（`webui.host`），compose 只把它映射到宿主机 `127.0.0.1:8787`；口令是唯一防线。`config.yaml` 必须**可写**挂载（单文件挂载不能 rename，保存会走原地写）；`webui.backup_dir` 要指向 `data` 卷，否则备份随容器重建丢失 |
+| 配置控制台 | 容器内绑 `0.0.0.0:8787`（`webui.host`）。compose 默认映射到宿主机全部网卡 `8787`；只想本机访问改成 `127.0.0.1:8787:8787`。口令之外还有按来源 IP 的失败限流：连错 5 次锁 5 分钟（`webui.token` 为空时等于不鉴权，非环回地址会被 `loader` 拒绝启动）。`config.yaml` 必须**可写**挂载（单文件挂载不能 rename，保存会走原地写）；`webui.backup_dir` 要指向 `data` 卷，否则备份随容器重建丢失 |
+| 公网部署 | HTTP 明文，口令在链路上裸奔。要 TLS 就在前面挂反向代理，并把限流那层的来源地址换成可信的 `X-Forwarded-For`（当前只认 TCP 对端） |
 | 换 MCP 地址 | 改 `config.yaml` 的 `mcp.servers[0].url`，再 `make restart` |
 | 日志 | 命名卷 `stellar-logs` / `stellar-resource`；`docker compose exec stellar tail -f /app/logs/*.log` |
 | 运行期数据 | 命名卷 `stellar-data`（`/app/data` 下的会话记忆、旁听窗口、群风格、群记忆、表情库与回复记录）。不挂卷则重建容器后全部丢失 |
 | 8086 端口 | 媒体服务只绑容器内 `127.0.0.1`，不需要 `ports`；要对外先把 `media.host` 改 `0.0.0.0` |
+| MCP 同机部署 | 见下节；`mcp.servers[0].url` 填容器名，跨容器靠 docker 内建 DNS 解析 |
+
+## MCP 与机器人同机部署
+
+MCP 服务（`AmiyaBot/Amiya-Bot-mcp-server`）单独一个 compose，放在 `/opt/amiyabot-mcp`，
+用 external 网络接进机器人所在的 `amiya-stellar_default`，不经过宿主机端口：
+
+```yaml
+services:
+  mcp:
+    image: hsyhhssyy/amiyabot-mcp:v1.1.3
+    container_name: amiyabot-mcp
+    volumes:
+      - ./resources:/app/resources      # 游戏资源 + 卡片缓存 + 日志，4 GiB 起
+      - ./config.json:/app/config.json  # 覆盖镜像内置 BaseUrl
+    networks: [stellar]
+    ports: ["127.0.0.1:9000:9000"]      # 只给宿主机调试
+networks:
+  stellar: { external: true, name: amiya-stellar_default }
+```
+
+`config.json` 的 `BaseUrl` 必须是 **`http://amiyabot-mcp:9000/`**：卡片接口返回的是
+`BaseUrl` 拼出来的绝对地址，写 `127.0.0.1` 时机器人容器会去下自己的回环，图片必然失败。
+机器人侧 `mcp.servers[0].url` 对应填 `http://amiyabot-mcp:9000/mcp`。
+
+资源目录为空时 entrypoint 会从 gitee 全量初始化（数 GiB，按网络情况几十分钟）；
+已有旧实例时直接 rsync 它的 `/app/resources` 过去，容器启动只做增量校验。
+两个细节：`resources/` 属主要改成容器内 `1000:1000`；`docker compose down` 删掉
+`amiya-stellar_default` 后，MCP 会因网络缺失重启失败，先把机器人那栈起回来。
 
 ## 配置控制台
 
