@@ -7,6 +7,7 @@
   const { ref, reactive, computed, watch, onMounted, h } = Vue;
   const S = window.Stellar;
   const LIMIT = 100;
+  const costTitles = { detail: "费用（人民币）", total: "总费用（人民币）" };
   const groupings = [
     ["key_scope", "每日 · API Key · 群/私聊"],
     ["key", "每日 · API Key"],
@@ -23,7 +24,7 @@
     success: "成功", rejected: "拒绝",
   };
   const filterDefs = [
-    ["key_id", "API Key"], ["channel", "渠道"], ["channel_id", "群号 / 私聊 ID"],
+    ["key_id", "API Key"], ["channel", "渠道"], ["channel_id", "群聊 / 私聊 ID"],
     ["provider", "供应商"], ["model", "模型"], ["purpose", "调用用途"],
     ["status", "请求状态"], ["billing_status", "计费状态"],
   ];
@@ -35,9 +36,13 @@
   function localDay(offset = 0) {
     return new Date(Date.now() + 8 * 3600000 + offset * 86400000).toISOString().slice(0, 10);
   }
+  function billingGroupLabel(id) {
+    return `${S.store.groupNames[id] || labels.group}(${id.slice(0, 5)})`;
+  }
   function scope(row) {
     if (row.channel === "public") return "公共任务";
     if (!row.channel) return "—";
+    if (row.channel === "group" && row.channel_id) return billingGroupLabel(row.channel_id);
     return (labels[row.channel] || row.channel) + (row.channel_id ? " · " + row.channel_id : "");
   }
   function dateTime(row) {
@@ -58,7 +63,11 @@
       const range = ref([localDay(-6), localDay()]);
       const groupBy = ref("key_scope");
       const moreOpen = ref(false);
-      const result = ref({ items: [], total: 0, cost: "0", requests: 0, unknown: 0, unpriced: 0, options: {}, keys: {} });
+      const result = ref({
+        items: [], total: 0, cost: "0", requests: 0, unknown: 0, unpriced: 0,
+        options: {}, keys: {}, group_ids: [],
+      });
+      const groupIds = computed(() => new Set(result.value.group_ids));
       const page = ref(1);
       const loading = ref(false);
       const error = ref("");
@@ -66,9 +75,12 @@
       let requestNo = 0;
       const moreCount = computed(() => moreDefs.filter(([key]) => filters[key]).length);
       function options(key) {
-        return (result.value.options[key] || []).map(value => ({
-          value, label: key === "key_id" ? result.value.keys[value] || value.slice(0, 8) : labels[value] || value,
-        }));
+        return (result.value.options[key] || []).map(value => {
+          let label = labels[value] || value;
+          if (key === "key_id") label = result.value.keys[value] || value.slice(0, 8);
+          if (key === "channel_id") label = groupIds.value.has(value) ? billingGroupLabel(value) : value;
+          return { value, label };
+        });
       }
       async function load(reset = false) {
         if (reset) page.value = 1;
@@ -91,6 +103,7 @@
             return;
           }
           result.value = data;
+          S.needGroupNames(data.group_ids || []);
         } catch (err) {
           if (current === requestNo) error.value = String(err);
         } finally {
@@ -135,17 +148,21 @@
           { title: "未知费用", key: "unknown", width: 84 },
           { title: "未定价", key: "unpriced", width: 70 },
         );
-        cols.push({ title: "费用（人民币）", key: "cost", width: 116, render: row => money(row.cost) });
+        cols.push({
+          title: isDetail ? costTitles.detail : costTitles.total, key: "cost", width: 136,
+          fixed: isDetail ? undefined : "right", render: row => money(row.cost),
+        });
         if (isDetail) cols.push({
           title: "详情", key: "detail", width: 75,
           render: row => h("button", { class: "link", onClick: () => { detail.value = row; } }, "查看"),
         });
         return cols;
       });
+      const scrollWidth = computed(() => columns.value.reduce((width, col) => width + (col.width ?? col.minWidth), 0));
       onMounted(() => load(true));
       return {
         filters, primaryDefs, moreDefs, moreCount, moreOpen, range, groupBy, groupings, result, page,
-        loading, error, detail, options, load, reset, setPage, columns, money, scope, dateTime,
+        loading, error, detail, options, load, reset, setPage, columns, scrollWidth, money, scope, dateTime,
         displayPrice, labels, LIMIT,
       };
     },
@@ -216,7 +233,7 @@
             :data="result.items"
             :loading="loading"
             :pagination="false"
-            :scroll-x="groupBy === 'detail' ? 1100 : 990"
+            :scroll-x="scrollWidth"
             size="small"
             flex-height
           />
