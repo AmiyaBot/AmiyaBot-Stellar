@@ -104,10 +104,11 @@ networks:
 
 ## 日常更新
 
-线上代码是 git 检出，不从本机整目录覆盖。发布需传入必填环境变量 `STELLAR_REMOTE`（SSH 主机或别名）与 `STELLAR_DIR`（远端仓库目录）：
+线上代码是 git 检出，不从本机整目录覆盖。默认 SSH 主机为 `esim-new`，远端仓库目录为
+`/opt/amiya-stellar`，可以通过 `STELLAR_REMOTE` 和 `STELLAR_DIR` 分别覆盖。
 
 ```bash
-STELLAR_REMOTE=<ssh-host> STELLAR_DIR=/path/to/repo make deploy
+make deploy        # 等价于 ./scripts/deploy.sh
 ```
 
 它依次做四件事：本地工作区必须干净（有未提交改动直接拒绝并列出）→ `git push` →
@@ -120,6 +121,13 @@ STELLAR_REMOTE=<ssh-host> STELLAR_DIR=/path/to/repo make deploy
   `STELLAR_BRANCH=v1.2.0 make deploy`，这也是回滚方式。
 - 依赖层有缓存，日常只改 `src/` 时构建是几十秒级；`pyproject.toml` 变了才会重装依赖，
   脚本默认走 `pypi.org`（海外机别用阿里云源）。
+
+### 发布到 GHCR
+
+GitHub Actions 在 `main` 收到推送时构建 `linux/amd64` 镜像，
+发布到 `ghcr.io/<所有者>/<仓库名>`（均为小写）。镜像提供 `latest` 和
+`sha-<完整提交 SHA>` 标签，固定部署版本时使用后者。
+可在 **Actions → Publish to GHCR → Run workflow** 选择 `main` 手动发布。
 
 ## 配置控制台
 
