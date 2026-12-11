@@ -656,6 +656,11 @@ npm --prefix frontend run build
   再在 `webui/schema.py` 对应段加一行 `Field(...)`。出现新的 `kind` 时在 `core.js` 的 `StField` 里加一个分支。
 - 静态资源带 ETag（`no-cache` + 304）与 `Vary: Accept-Encoding`；vendor 同时提供 `.gz`，
   由服务端按请求头决定发哪份。
+- **`template:` 的模板字符串只放结构**：它是模板字符串，`\r` `\n` 在解析时就被换成真换行，
+  写进内联正则（`split(/\r?\n/)`）就成了跨行的半截正则，Vue 编译模板抛 SyntaxError、
+  整个视图空白、只在控制台留一行 `Invalid regular expression`。切分、正则、格式化都写成方法，
+  模板里只留 `@update:value="onLinesUpdate"`；确实要写在模板里就转义成 `\\n`。
+  守卫是 `tests/test_webui_assets.py`。
 - **外壳锁一屏**：`body` 与 `main` 都不滚动，滚动只发生在各视图自己的列表与表格里。
   新增视图时根节点要带 `class="view"`（或 `view-scroll`），并用 `flex: 1; min-height: 0`
   圈出内部滚动区，否则内容会被裁掉。已有的滚动区：`.view-scroll`、`.list-scroll`、
