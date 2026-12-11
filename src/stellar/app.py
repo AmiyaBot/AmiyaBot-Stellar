@@ -936,7 +936,12 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
                         reset=context.groupkb.reset,
                         detail=context.groupkb.notes_of,
                     ),
-                    "style": PageSource(snapshot=context.style.snapshot, reset=context.style.reset),
+                    "style": PageSource(
+                        snapshot=context.style.snapshot,
+                        reset=context.style.reset,
+                        drop_trait=context.style.drop_trait,
+                        set_block=context.style.set_block,
+                    ),
                 }
             )
             # 群名解析：控制台线程 → 机器人事件循环；API 未绑定或没白名单时返回空，

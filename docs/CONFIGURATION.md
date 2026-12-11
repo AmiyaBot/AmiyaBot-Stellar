@@ -641,6 +641,8 @@ npm --prefix frontend run build
 - 「群聊管理」是群级配置的唯一入口：左侧群列表，右侧是群档案（`/v2/groups/{openid}/info`
   与 `/bot_state`）加四个页签——接话配置（含模型组合）、群风格、群知识库、用户屏蔽。
   群名与档案读不到时只降级那一块，配置照常可改；「所有群 · 默认」那一项写的是全局 `ambient`。
+  群风格页可手改：特征 tag 点 × 删这一条权重，注入文本可整段编辑（留空保存 = 恢复自动）。
+  两者写进 `data/style/` 的档案（`block_override` 与 `traits`），规则见 `BEHAVIOR.md` §11。
 - 字段控件由 `schema.py` 的 `kind` 决定：`bool`→开关、`int/float`→数字框、≤4 个选项默认用分段按钮、
   更多选项或 `dropdown=True`（如语音合成方式的长选项名）用下拉，避免控件超出列宽；
   `tags`→标签编辑器、`lines`→多行、`json`→带校验的多行、`secret`→密码框 +

@@ -947,6 +947,66 @@ def test_reset_handler_failure_returns_500(work_dir: Path) -> None:
     assert payload["ok"] is False
 
 
+def test_style_trait_delete_passes_through(work_dir: Path) -> None:
+    """删特征：三个参数齐全才转发给组件，缺一个就 400。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    calls: list[tuple[str, str, str]] = []
+    state.sources["style"] = console.PageSource(
+        snapshot=lambda: {"enabled": True},
+        drop_trait=lambda group, bucket, value: calls.append((group, bucket, value)) or True,
+    )
+
+    status, payload = state.delete_style_trait({"group_id": "g1", "bucket": "fillers", "value": "佬"})
+    assert status == 200
+    assert payload["removed"] is True
+    assert calls == [("g1", "fillers", "佬")]
+
+    assert state.delete_style_trait({"group_id": "g1", "bucket": "fillers"})[0] == 400
+    assert state.delete_style_trait({"bucket": "fillers", "value": "佬"})[0] == 400
+
+
+def test_style_trait_delete_failure_is_reported(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+
+    def boom(_group: str, _bucket: str, _value: str) -> bool:
+        raise OSError("磁盘只读")
+
+    state.sources["style"] = console.PageSource(snapshot=lambda: {}, drop_trait=boom)
+    status, payload = state.delete_style_trait({"group_id": "g1", "bucket": "fillers", "value": "佬"})
+    assert status == 500
+    assert payload["ok"] is False
+
+
+def test_style_block_save_replaces_text(work_dir: Path) -> None:
+    """存注入文本：空串是「交还自动」，非字符串直接拒。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    saved: list[tuple[str, str]] = []
+    state.sources["style"] = console.PageSource(
+        snapshot=lambda: {"enabled": True},
+        set_block=lambda group, text: saved.append((group, text)) or True,
+    )
+
+    status, payload = state.save_style_block({"group_id": "g1", "text": "这个群说话像打电报。"})
+    assert status == 200
+    assert payload["manual"] is True
+
+    status, payload = state.save_style_block({"group_id": "g1", "text": ""})
+    assert status == 200
+    assert payload["manual"] is False
+    assert saved == [("g1", "这个群说话像打电报。"), ("g1", "")]
+
+    assert state.save_style_block({"group_id": "g1", "text": 5})[0] == 400
+    assert state.save_style_block({"text": "x"})[0] == 400
+
+
+def test_style_edit_needs_handler(work_dir: Path) -> None:
+    """只读装配（没有手改回调）时返回 404，而不是假装成功。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    state.sources["style"] = console.PageSource(snapshot=lambda: {"enabled": True})
+    assert state.delete_style_trait({"group_id": "g1", "bucket": "fillers", "value": "佬"})[0] == 404
+    assert state.save_style_block({"group_id": "g1", "text": "x"})[0] == 404
+
+
 def test_page_detail_is_fetched_only_when_asked(work_dir: Path) -> None:
     """列表不带正文：只有带 group 的请求才附详情，避免轮询搬大包。"""
     state, _ = _state_with_journal(_write(work_dir))

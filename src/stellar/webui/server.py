@@ -156,6 +156,8 @@ _POST_ROUTES = (
     "/api/records/clear",
     "/api/kb/reset",
     "/api/style/reset",
+    "/api/style/trait/delete",
+    "/api/style/block",
     "/api/tts/voices/create",
     "/api/tts/voices/delete",
     "/api/stickers/import",
@@ -430,6 +432,9 @@ class PageSource:
     reset: Callable[[str], bool] | None = None
     # 单群正文（列表不带正文的页面用；返回条目数组）
     detail: Callable[[str], list[dict[str, Any]]] | None = None
+    # 控制台手改：删一条特征 / 整段替换注入块；为 ``None`` 时页面只读
+    drop_trait: Callable[[str, str, str], bool] | None = None
+    set_block: Callable[[str, str], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -761,6 +766,43 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"重置失败：{type(exc).__name__}"}
         _log.info(f"page reset name={name} group={target} removed={removed}")
         return HTTPStatus.OK, {"ok": True, "removed": removed, "group_id": target}
+
+    def delete_style_trait(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """删掉某群一条特征权重：控制台「这条不像我们说话」的唯一修法。"""
+        target = str(payload.get("group_id") or "").strip()
+        bucket = str(payload.get("bucket") or "").strip()
+        value = str(payload.get("value") or "").strip()
+        if not target or not bucket or not value:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少 group_id / bucket / value"}
+        source = self.sources.get("style")
+        if source is None or source.drop_trait is None:
+            return HTTPStatus.NOT_FOUND, {"ok": False, "message": "群风格页不支持编辑"}
+        try:
+            removed = bool(source.drop_trait(target, bucket, value))
+        except Exception as exc:
+            _log.warning(f"style trait drop failed group={target} err={type(exc).__name__}: {exc}")
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"删除失败：{type(exc).__name__}"}
+        _log.info(f"style trait dropped group={target} bucket={bucket} removed={removed}")
+        return HTTPStatus.OK, {"ok": True, "removed": removed, "bucket": bucket, "value": value}
+
+    def save_style_block(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """整段替换注入块；空串等于交还给自动渲染。"""
+        target = str(payload.get("group_id") or "").strip()
+        if not target:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少 group_id"}
+        text = payload.get("text")
+        if text is not None and not isinstance(text, str):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "text 必须是字符串"}
+        source = self.sources.get("style")
+        if source is None or source.set_block is None:
+            return HTTPStatus.NOT_FOUND, {"ok": False, "message": "群风格页不支持编辑"}
+        try:
+            saved = bool(source.set_block(target, text or ""))
+        except Exception as exc:
+            _log.warning(f"style block save failed group={target} err={type(exc).__name__}: {exc}")
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"保存失败：{type(exc).__name__}"}
+        _log.info(f"style block saved group={target} manual={bool(text)}")
+        return HTTPStatus.OK, {"ok": True, "saved": saved, "manual": bool(text)}
 
 
     def _live(self) -> dict[str, Any]:
@@ -1395,6 +1437,14 @@ class _Handler(BaseHTTPRequestHandler):
                 route.split("/")[2],
                 str(payload.get("group_id") or ""),
             )
+            self._json(status, body)
+            return
+        if route == "/api/style/trait/delete":
+            status, body = self.state.delete_style_trait(payload)
+            self._json(status, body)
+            return
+        if route == "/api/style/block":
+            status, body = self.state.save_style_block(payload)
             self._json(status, body)
             return
 

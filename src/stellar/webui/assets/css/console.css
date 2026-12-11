@@ -1184,6 +1184,12 @@ body {
 }
 .trait-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .trait-weight { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); margin-left: 4px; }
+/* 注入文本编辑态与只读的 pre 块同字体同字号，进出编辑时不跳字 */
+.gm-style-block-input textarea {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.65;
+}
 
 .note-card {
   padding: 13px 15px;

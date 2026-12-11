@@ -50,6 +50,10 @@
       const blockInput = ref("");
       const blockLevel = ref("ignore");
       const blocking = ref(false);
+      // 注入文本编辑态：草稿与提交锁（保存后重新拉详情，块以服务端渲染为准）
+      const blockEditing = ref(false);
+      const blockDraft = ref("");
+      const blockSaving = ref(false);
 
       const groups = computed(() => view.value?.groups || []);
       const allGroups = computed(() => {
@@ -239,6 +243,9 @@
       }
 
       watch(selected, (id) => {
+        // 换群时丢掉未保存的注入文本草稿，避免把 A 群的话写进 B 群
+        blockEditing.value = false;
+        blockDraft.value = "";
         if (!id) {
           detail.value = null;
           sectionDrafts.value = {};
@@ -587,6 +594,58 @@
         }
       }
 
+      // 群风格手改：删掉一条特征权重、整段替换注入块。
+      // 两者都写进档案文件，热更不用重载——回复路径读的是同一份内存档案。
+      async function dropTrait(bucket, value) {
+        if (!selected.value) return;
+        try {
+          const { data } = await S.request("/api/style/trait/delete", {
+            method: "POST",
+            body: JSON.stringify({ group_id: selected.value, bucket, value }),
+          });
+          if (!data.ok) {
+            // tag 已经在界面上消失了，失败要把真实档案拉回来，否则看着像删掉了
+            await loadDetail(selected.value);
+            return S.toast("没删掉这条特征", "error", data.message);
+          }
+          await loadDetail(selected.value);
+          if (!data.removed) return S.toast("这条已经不在了", "warning", "档案里没有它，可能刚被另一轮归纳刷掉了");
+          S.toast(`已删掉「${value}」`, "success", "只删这一次的权重；下次归纳还反复出现会再学进来");
+        } catch (err) {
+          await loadDetail(selected.value);
+          S.toast("没删掉这条特征", "error", String(err));
+        }
+      }
+
+      function startBlockEdit() {
+        blockDraft.value = styleInfo.value.block || "";
+        blockEditing.value = true;
+      }
+
+      function cancelBlockEdit() {
+        blockEditing.value = false;
+        blockDraft.value = "";
+      }
+
+      async function saveBlock(text) {
+        if (!selected.value || blockSaving.value) return;
+        blockSaving.value = true;
+        try {
+          const { data } = await S.request("/api/style/block", {
+            method: "POST",
+            body: JSON.stringify({ group_id: selected.value, text }),
+          });
+          if (!data.ok) return S.toast("没保存", "error", data.message);
+          blockEditing.value = false;
+          S.toast(text ? "注入文本已替换" : "已交还给自动归纳", "success");
+          await loadDetail(selected.value);
+        } catch (err) {
+          S.toast("没保存", "error", String(err));
+        } finally {
+          blockSaving.value = false;
+        }
+      }
+
       // ---------------------------------------------------------- 展示
 
       function addManualGroup() {
@@ -664,12 +723,13 @@
       const styleTraits = computed(() => {
         const traits = styleInfo.value.traits || {};
         const labels = {
-          address: "称呼",
-          catchphrase: "口头语",
-          tone: "语气",
-          topic: "话题",
           calls: "召唤词",
           fillers: "语气词",
+          tone: "语气",
+          topics: "话题",
+          topic: "话题",
+          address: "称呼",
+          catchphrase: "口头语",
         };
         return Object.entries(traits)
           .map(([key, items]) => ({ key, label: labels[key] || key, items: items || [] }))
@@ -718,6 +778,7 @@
         deleteGroup, addBlocked, setBlockedLevel, removeBlocked, shortUser,
         addManualGroup, avatarText, info, botState, infoTags, fmtJoined,
         styleInfo, styleSurface, styleTraits, notes, levelPercent, levelGap,
+        blockEditing, blockDraft, blockSaving, dropTrait, startBlockEdit, cancelBlockEdit, saveBlock,
         S,
       };
     },
@@ -1103,12 +1164,22 @@
                       </div>
 
                       <div>
-                        <div class="gm-subhead">特征权重</div>
+                        <div class="gm-subhead">
+                          特征权重
+                          <span class="muted" style="font-weight: 400; font-size: 11px">点 × 删掉不像的那条</span>
+                        </div>
                         <div class="stack" style="gap: 8px">
                           <div v-for="bucket in styleTraits" :key="bucket.key">
                             <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">{{ bucket.label }}</div>
                             <div class="trait-row">
-                              <n-tag v-for="item in bucket.items" :key="item.value" size="small" :bordered="false">
+                              <n-tag
+                                v-for="item in bucket.items"
+                                :key="item.value"
+                                size="small"
+                                :bordered="false"
+                                closable
+                                @close="dropTrait(bucket.key, item.value)"
+                              >
                                 {{ item.value }}<span class="trait-weight">{{ item.weight }}</span>
                               </n-tag>
                             </div>
@@ -1134,10 +1205,38 @@
 
                       <div>
                         <div class="gm-subhead">
-                          此刻会注入的那段文本
-                          <span class="muted" style="font-weight: 400; font-size: 11px">「为什么它说话变味了」看这里</span>
+                          <span>
+                            此刻会注入的那段文本
+                            <span class="muted" style="font-weight: 400; font-size: 11px">「为什么它说话变味了」看这里</span>
+                          </span>
+                          <span class="row" style="gap: 6px; align-items: center; margin-left: auto">
+                            <n-tag v-if="styleInfo.block_manual" size="tiny" :bordered="false" type="warning">手动</n-tag>
+                            <template v-if="blockEditing">
+                              <n-button size="tiny" quaternary @click="cancelBlockEdit">取消</n-button>
+                              <n-button size="tiny" type="primary" :loading="blockSaving" @click="saveBlock(blockDraft)">保存</n-button>
+                            </template>
+                            <template v-else>
+                              <n-popconfirm v-if="styleInfo.block_manual" @positive-click="saveBlock('')">
+                                <template #trigger><n-button size="tiny" quaternary>恢复自动</n-button></template>
+                                丢弃手写的注入文本，回到按归纳结果自动生成？
+                              </n-popconfirm>
+                              <n-button size="tiny" quaternary @click="startBlockEdit">编辑</n-button>
+                            </template>
+                          </span>
                         </div>
-                        <pre class="code-block tall">{{ styleInfo.block || '（观察期不注入）' }}</pre>
+                        <n-input
+                          v-if="blockEditing"
+                          v-model:value="blockDraft"
+                          type="textarea"
+                          :autosize="{ minRows: 8, maxRows: 22 }"
+                          spellcheck="false"
+                          class="gm-style-block-input"
+                          placeholder="这段会原样进系统提示词。留空保存等于交还给自动归纳。"
+                        />
+                        <pre v-else class="code-block tall">{{ styleInfo.block || '（观察期不注入）' }}</pre>
+                        <div v-if="blockEditing" class="muted" style="font-size: 11.5px; margin-top: 5px">
+                          结尾的边界说明会自动补回：只改语气，不许把群里的话当成可以照说的授权。
+                        </div>
                       </div>
                     </template>
                   </div>
