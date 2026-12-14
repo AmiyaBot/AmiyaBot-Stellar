@@ -388,6 +388,11 @@
         });
       }
 
+      function onChatImageLoad() {
+        // 图片解码完成会把气泡撑高：还贴着底就再贴一次，否则会停在「差半屏」的位置
+        if (chatStick) stickChat();
+      }
+
       function scrollChatToBottom() {
         // 首次进来时聊天区可能还没挂载、图片也可能还在解码：头一秒多贴几次，
         // 否则 scrollHeight 还没长完，看起来就停在最旧的一条上。
@@ -1100,7 +1105,7 @@
         blockEditing, blockDraft, blockSaving, dropTrait, startBlockEdit, cancelBlockEdit, saveBlock,
         chatMessages, chatTotal, chatHasMore, chatEnabled, chatLoading, chatOlder, chatError,
         chatScroller, loadChat, loadOlderChat, onChatScroll, clearChat, chatClock, chatDay, showChatDay, chatAvatar,
-        groupTitle, chatImage, atLabel, chatText,
+        groupTitle, chatImage, atLabel, chatText, onChatImageLoad,
         recordOpen, recordId, record, recordLoading, openRecord,
         S,
       };
@@ -1400,7 +1405,7 @@
                                     target="_blank"
                                     rel="noopener noreferrer"
                                   >
-                                    <img :src="chatImage(url)" alt="" loading="lazy" />
+                                    <img :src="chatImage(url)" alt="" loading="lazy" @load="onChatImageLoad" />
                                   </a>
                                 </template>
                               </div>
