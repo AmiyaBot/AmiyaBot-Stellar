@@ -1,6 +1,6 @@
 /* ==========================================================================
    群聊管理：左侧群列表、右侧当前群。
-   一个群能配四件事：用哪套模型组合、接话倾向（本页的覆盖值）、群风格、群记忆。
+   一个群能配五件事：聊天记录、群风格、群记忆、按群配置（接话倾向 / 模型组合）、屏蔽用户。
    接话参数的全局默认留在「所有群」这一项；单个群只记录**显式改过**的字段，
    删掉覆盖即恢复继承——这与 data/group-config 的存储约定一致。
    ========================================================================== */
@@ -8,7 +8,7 @@
 (() => {
   "use strict";
 
-  const { ref, computed, watch, onMounted } = Vue;
+  const { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } = Vue;
   const S = window.Stellar;
 
 
@@ -22,6 +22,12 @@
     GmField,
   } = window.StellarGroupField;
   const PRESET_NONE = "";
+  // 聊天记录一页多少条：够铺两三屏，翻页时一次补一屏
+  const CHAT_PAGE = 60;
+  // 距离顶部多少像素就开始补更早的消息：留一点提前量，滚动才不会顿在顶上
+  const CHAT_PRELOAD_PX = 56;
+  // 窗口自动刷新间隔：有人正在打字时，隔几秒进来一条比整页刷新自然
+  const CHAT_POLL_MS = 5000;
 
   const StGroupsView = {
     name: "StGroupsView",
@@ -45,7 +51,22 @@
       const globalDraft = ref({});
       const advancedOpen = ref(false);
       const styleOpen = ref(false);
-      const activeTab = ref("join");
+      const activeTab = ref("chat");
+      // 聊天记录：当前群的消息（旧→新）、是否还有更早的、是否已关闭记录
+      const chatMessages = ref([]);
+      const chatTotal = ref(0);
+      const chatHasMore = ref(false);
+      const chatEnabled = ref(true);
+      const chatLoading = ref(false);
+      const chatOlder = ref(false);
+      const chatError = ref("");
+      const chatScroller = ref(null);
+      // 机器人消息对应的回复记录：抽屉里复用的就是「回复记录」页那个详情组件
+      const recordOpen = ref(false);
+      const recordId = ref("");
+      const record = ref(null);
+      const recordLoading = ref(false);
+      let chatTimer = 0;
       // 屏蔽名单：输入框、选中的档位、提交中的锁
       const blockInput = ref("");
       const blockLevel = ref("ignore");
@@ -169,7 +190,7 @@
         return Object.prototype.hasOwnProperty.call(sectionDrafts.value[sectionId] || {}, field.key);
       }
 
-      async function load() {
+      async function load(options = {}) {
         loading.value = true;
         try {
           const { data } = await S.request("/api/groups");
@@ -179,7 +200,7 @@
           }
           view.value = data;
           error.value = "";
-          S.needGroupNames((data.groups || []).map((item) => item.id));
+          S.needGroupNames((data.groups || []).map((item) => item.id), { force: Boolean(options.forceNames) });
           if (!selected.value && data.groups?.length) selected.value = data.groups[0].id;
           if (isDefault.value) globalDraft.value = { ...(data.ambient?.global || {}) };
           else if (detail.value?.group === selected.value) {
@@ -208,8 +229,187 @@
         }
       }
 
-      async function loadDetail(group) {
-        if (!group) return;
+      // ---------------------------------------------------------- 聊天记录
+
+      function chatPath(extra = {}) {
+        const query = new URLSearchParams({ group: selected.value, limit: String(CHAT_PAGE), ...extra });
+        return `/api/groups/chat?${query.toString()}`;
+      }
+
+      async function loadChat() {
+        const group = selected.value;
+        if (!group || chatLoading.value) return;
+        chatLoading.value = true;
+        try {
+          const { data } = await S.request(chatPath());
+          if (selected.value !== group) return;
+          if (!data.ok) {
+            chatError.value = data.message || "读取聊天记录失败";
+            return;
+          }
+          chatEnabled.value = data.enabled !== false;
+          chatMessages.value = data.messages || [];
+          chatTotal.value = data.total || 0;
+          chatHasMore.value = Boolean(data.has_more);
+          chatError.value = "";
+          scrollChatToBottom();
+        } catch (err) {
+          if (selected.value === group) chatError.value = String(err);
+        } finally {
+          // 必须无条件复位：切群时上面那次请求的结果早已作废，卡着 loading
+          // 会让新群的聊天记录永远读不出来（下一轮轮询也被这道锁挡住）
+          chatLoading.value = false;
+          // 切群那一刻的请求被跳过时，这里替新群补一次
+          if (selected.value && selected.value !== group && activeTab.value === "chat" && !chatMessages.value.length) {
+            loadChat();
+          }
+        }
+      }
+
+      async function loadOlderChat() {
+        const group = selected.value;
+        const first = chatMessages.value[0];
+        // has_more 为假时不再问服务端：滚动与按钮共用这条路，重复请求只是白花一次往返
+        if (!group || !first || !chatHasMore.value || chatOlder.value) return;
+        chatOlder.value = true;
+        const box = chatScroller.value;
+        const height = box ? box.scrollHeight : 0;
+        try {
+          const { data } = await S.request(chatPath({ before: String(first.seq) }));
+          if (selected.value !== group || !data.ok) return;
+          chatMessages.value = [...(data.messages || []), ...chatMessages.value];
+          chatHasMore.value = Boolean(data.has_more);
+          chatTotal.value = data.total ?? chatTotal.value;
+          // 旧消息把内容顶下去了：把视口带回原位置，否则看着像凭空跳了一屏
+          await nextTick();
+          if (box) box.scrollTop = box.scrollHeight - height;
+        } catch (err) {
+          S.toast("更早的消息没读到", "error", String(err));
+        } finally {
+          chatOlder.value = false;
+        }
+      }
+
+      function onChatScroll() {
+        // 懒加载：滚到接近顶部就补一页，不必再点按钮。chatOlder 同时挡住滚动事件
+        // 连续触发时的重复请求。
+        const box = chatScroller.value;
+        if (!box || chatOlder.value || !chatHasMore.value) return;
+        if (box.scrollTop <= CHAT_PRELOAD_PX) loadOlderChat();
+      }
+
+      async function pollChat() {
+        if (activeTab.value !== "chat" || !selected.value || chatLoading.value) return;
+        const last = chatMessages.value[chatMessages.value.length - 1];
+        if (!last) {
+          loadChat();
+          return;
+        }
+        const group = selected.value;
+        try {
+          const { data } = await S.request(chatPath({ after: String(last.seq) }));
+          if (selected.value !== group || !data.ok || !(data.messages || []).length) return;
+          if (activeTab.value !== "chat") return;
+          const stick = chatAtBottom();
+          chatMessages.value = [...chatMessages.value, ...data.messages];
+          chatTotal.value = data.total ?? chatTotal.value;
+          if (stick) scrollChatToBottom();
+        } catch (err) {
+          // 自动刷新失败不打扰：下一轮还会试，页面上仍是上一屏
+        }
+      }
+
+      function chatAtBottom() {
+        const box = chatScroller.value;
+        if (!box) return true;
+        return box.scrollHeight - box.scrollTop - box.clientHeight < 32;
+      }
+
+      function scrollChatToBottom() {
+        nextTick(() => {
+          const box = chatScroller.value;
+          if (box) box.scrollTop = box.scrollHeight;
+        });
+      }
+
+      async function openRecord(msg) {
+        // 只有机器人消息带 record；用户消息、记录关闭时点上去什么也不发生
+        const id = msg && msg.record;
+        if (!id || recordLoading.value) return;
+        recordId.value = id;
+        record.value = null;
+        recordOpen.value = true;
+        recordLoading.value = true;
+        try {
+          const { status, data } = await S.request(`/api/records/${encodeURIComponent(id)}`);
+          if (recordId.value !== id) return;
+          if (status === 404) {
+            S.toast("这条回复记录不在了", "warning", data.message || "");
+            return;
+          }
+          if (!data.ok) {
+            S.toast("回复记录没读到", "error", data.message || `HTTP ${status}`);
+            return;
+          }
+          record.value = data.record || null;
+        } catch (err) {
+          if (recordId.value === id) S.toast("回复记录没读到", "error", String(err));
+        } finally {
+          if (recordId.value === id) recordLoading.value = false;
+        }
+      }
+
+      async function clearChat() {
+        if (!selected.value) return;
+        try {
+          const { status, data } = await S.request("/api/groups/chat/clear", {
+            method: "POST",
+            body: JSON.stringify({ group: selected.value }),
+          });
+          if (status === 401) return;
+          if (!data.ok) return S.toast("没清掉", "error", data.message || `HTTP ${status}`);
+          chatMessages.value = [];
+          chatTotal.value = 0;
+          chatHasMore.value = false;
+          S.toast("已清空聊天记录", "success");
+        } catch (err) {
+          S.toast("没清掉", "error", String(err));
+        }
+      }
+
+      function chatClock(ts) {
+        if (!ts) return "";
+        return new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+      }
+
+      function chatDayKey(ts) {
+        const date = new Date(ts * 1000);
+        return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+      }
+
+      function chatDay(ts) {
+        const date = new Date(ts * 1000);
+        const today = new Date();
+        const sameDay = (a, b) =>
+          a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+        if (sameDay(date, today)) return "今天";
+        if (sameDay(date, new Date(today.getTime() - 86400000))) return "昨天";
+        return date.toLocaleDateString("zh-CN", { month: "long", day: "numeric" });
+      }
+
+      function showChatDay(index) {
+        if (!index) return true;
+        const prev = chatMessages.value[index - 1];
+        const current = chatMessages.value[index];
+        return !prev || chatDayKey(prev.ts) !== chatDayKey(current.ts);
+      }
+
+      function chatAvatar(msg) {
+        const name = String(msg.name || "");
+        return name.slice(0, 1).toUpperCase() || (msg.role === "bot" ? "机" : "?");
+      }
+
+      async function loadDetail(group) {        if (!group) return;
         detailLoading.value = true;
         // 先清掉上一个群：否则网络慢时右侧会拿旧群的档案配新群的标题
         detail.value = null;
@@ -240,12 +440,19 @@
 
       function selectGroup(id) {
         selected.value = id;
+        // 点开哪个群，先把它自己的名字要回来：首屏批量解析可能要几秒，
+        // 用户已经点进去了还在标题上看到一串 openid，会以为没生效。
+        if (id) S.preferGroupName(id);
       }
 
       watch(selected, (id) => {
         // 换群时丢掉未保存的注入文本草稿，避免把 A 群的话写进 B 群
         blockEditing.value = false;
         blockDraft.value = "";
+        chatMessages.value = [];
+        chatTotal.value = 0;
+        chatHasMore.value = false;
+        chatError.value = "";
         if (!id) {
           detail.value = null;
           sectionDrafts.value = {};
@@ -253,12 +460,32 @@
           return;
         }
         loadDetail(id);
+        if (activeTab.value === "chat") loadChat();
+      });
+
+      watch(recordOpen, (open) => {
+        if (open) return;
+        record.value = null;
+        recordId.value = "";
+      });
+
+      watch(activeTab, (tab) => {
+        // 轮询只在这一个页签里跑：切回来时补一次，别让窗口停在上次的画面
+        if (tab === "chat" && selected.value && !chatMessages.value.length) loadChat();
       });
 
       onMounted(load);
+      onMounted(() => {
+        chatTimer = window.setInterval(pollChat, CHAT_POLL_MS);
+      });
+      onBeforeUnmount(() => {
+        if (chatTimer) window.clearInterval(chatTimer);
+        chatTimer = 0;
+      });
 
       async function refresh() {
-        await load();
+        // 刷新包含「立刻重问没解析出来的群名」：只重拉列表的话，短标识会一直留在那儿
+        await load({ forceNames: true });
         if (selected.value) await loadDetail(selected.value);
       }
 
@@ -659,6 +886,13 @@
         manualOpenid.value = "";
       }
 
+      function groupTitle(group) {
+        if (group.in_group === false) return "机器人已不在这个群";
+        const reason = S.groupNameReason(group.id);
+        // 群名为什么没出来：没白名单、群已注销、还是超时。原因写在悬停里就够，不占版面
+        return reason ? `群名没取到：${reason}` : "";
+      }
+
       function avatarText(id) {
         const name = String(S.groupLabel(id) || "");
         return name.slice(0, 1).toUpperCase() || "#";
@@ -779,6 +1013,10 @@
         addManualGroup, avatarText, info, botState, infoTags, fmtJoined,
         styleInfo, styleSurface, styleTraits, notes, levelPercent, levelGap,
         blockEditing, blockDraft, blockSaving, dropTrait, startBlockEdit, cancelBlockEdit, saveBlock,
+        chatMessages, chatTotal, chatHasMore, chatEnabled, chatLoading, chatOlder, chatError,
+        chatScroller, loadChat, loadOlderChat, onChatScroll, clearChat, chatClock, chatDay, showChatDay, chatAvatar,
+        groupTitle,
+        recordOpen, recordId, record, recordLoading, openRecord,
         S,
       };
     },
@@ -789,6 +1027,7 @@
             <n-input v-model:value="query" size="small" placeholder="搜索群名或 openid" clearable />
             <n-button quaternary size="small" :loading="loading" @click="refresh">刷新</n-button>
           </div>
+          <div v-if="S.store.groupNameError" class="gm-name-hint">{{ S.store.groupNameError }}</div>
 
           <div class="list-scroll gm-list">
             <div
@@ -818,7 +1057,7 @@
               role="button"
               tabindex="0"
               :aria-current="group.id === selected ? 'true' : undefined"
-              :title="group.in_group === false ? '机器人已不在这个群' : ''"
+              :title="groupTitle(group)"
               @click="selectGroup(group.id)"
               @keydown.enter.prevent="selectGroup(group.id)"
               @keydown.space.prevent="selectGroup(group.id)"
@@ -841,6 +1080,7 @@
                 <div class="gm-item-sub">
                   <span v-if="group.in_group === false" class="gm-left-note">机器人已不在群内</span>
                   <template v-else>
+                    <span v-if="S.groupNameReason(group.id)" class="gm-name-bad" :title="S.groupNameReason(group.id)">群名未取到</span>
                     <span>{{ group.preset ? group.preset_name : '默认组合' }}</span>
                     <span v-if="group.messages"> · {{ S.fmtNumber(group.messages) }} 条</span>
                   </template>
@@ -910,7 +1150,7 @@
                 <div class="gm-head">
                   <div class="gm-avatar is-large" :class="{ 'is-left': detail.in_group === false }">{{ avatarText(selected) }}</div>
                   <div class="gm-head-text">
-                    <div class="gm-head-title">{{ S.groupLabel(selected) }}</div>
+                    <div class="gm-head-title" :title="S.groupNameReason(selected) || ''">{{ S.groupLabel(selected) }}</div>
                     <div class="mono muted" style="font-size: 11px">{{ selected }}</div>
                     <div class="row row-wrap" style="gap: 6px; margin-top: 4px">
                       <n-tag v-if="detail.in_group === false" size="tiny" type="error" :bordered="false">机器人已退群</n-tag>
@@ -992,114 +1232,104 @@
 
             <n-card size="small" class="gm-tabs-card">
               <n-tabs v-model:value="activeTab" type="line" animated pane-style="padding-top: 14px">
-                <n-tab-pane name="join">
+                <n-tab-pane name="chat">
                   <template #tab>
-                    <span>分群配置</span><n-tag v-if="dirtyCount" size="tiny" type="warning" :bordered="false" style="margin-left: 6px">{{ dirtyCount }}</n-tag>
+                    <span>聊天记录</span>
+                    <n-tag v-if="chatTotal" size="tiny" :bordered="false" style="margin-left: 6px">{{ S.fmtNumber(chatTotal) }}</n-tag>
                   </template>
 
                   <div class="stack">
-                    <div class="row-between" style="gap: 12px; align-items: flex-end; flex-wrap: wrap">
-                      <div style="min-width: 220px; flex: 1; max-width: 360px">
-                        <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">模型组合</div>
-                        <n-select
-                          size="small"
-                          :value="detail.preset || ''"
-                          :options="presetOptions()"
-                          :loading="saving"
-                          @update:value="setPreset"
-                        />
+                    <div class="row-between gm-chat-bar">
+                      <span class="muted" style="font-size: 12px">
+                        最近 {{ S.fmtNumber(chatMessages.length) }} 条<template v-if="chatTotal > chatMessages.length"> · 共 {{ S.fmtNumber(chatTotal) }} 条</template>
+                      </span>
+                      <div class="row" style="gap: 6px">
+                        <n-popconfirm @positive-click="clearChat">
+                          <template #trigger>
+                            <n-button size="tiny" quaternary type="error" :disabled="!chatMessages.length">清空</n-button>
+                          </template>
+                          清空这个群的聊天记录？只影响控制台这一页，归档随轮转自然淘汰。
+                        </n-popconfirm>
+                        <n-button size="tiny" quaternary :loading="chatLoading" @click="loadChat">刷新</n-button>
                       </div>
-                      <span class="muted" style="font-size: 11.5px">调用失败由链尾默认模型接手</span>
                     </div>
 
-                    <div v-if="groupSections.length > 1" class="row-between" style="gap: 12px; align-items: flex-end; flex-wrap: wrap">
-                      <div style="min-width: 220px; flex: 1; max-width: 360px">
-                        <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">配置段</div>
-                        <n-select
-                          v-model:value="activeSection"
-                          size="small"
-                          :options="sectionOptions"
-                        />
-                      </div>
-                      <span class="muted" style="font-size: 11.5px">共 {{ totalOverrideCount }} 项分群覆盖</span>
-                    </div>
-
-                    <n-alert v-if="!editable" type="warning" :bordered="false">
-                      分群配置未就绪（救援模式或没装配接话组件），现在只能看全局值。
+                    <n-alert v-if="!chatEnabled" type="info" :bordered="false">
+                      聊天记录已关闭（webui.chat_capacity = 0）。
                     </n-alert>
+                    <n-alert v-else-if="chatError" type="error" :bordered="false">{{ chatError }}</n-alert>
 
                     <div
-                      v-if="currentSection?.id === 'ambient' && (selfTune.enabled || selfTuneCanReset)"
-                      class="surface-grid"
-                      style="padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; display: block"
+                      ref="chatScroller"
+                      class="gm-chat"
+                      role="log"
+                      aria-live="polite"
+                      @scroll.passive="onChatScroll"
                     >
-                      <div class="row-between" style="gap: 8px; align-items: center; flex-wrap: wrap">
-                        <div class="row" style="gap: 6px; align-items: center; flex-wrap: wrap">
-                          <span style="font-weight: 600; font-size: 12.5px">工具自调节状态</span>
-                          <n-tag size="tiny" :bordered="false" :type="selfTune.enabled ? 'success' : 'default'">
-                            {{ selfTune.enabled ? '已开启' : '未开启' }}
-                          </n-tag>
-                          <n-tag v-for="item in selfTuneLevels" :key="item.key" size="tiny" :bordered="false">
-                            {{ item.label }} {{ item.value }}
-                          </n-tag>
-                        </div>
-                        <n-popconfirm v-if="selfTuneCanReset" @positive-click="resetSelfTune">
-                          <template #trigger>
-                            <n-button size="tiny" secondary type="warning" :loading="saving">撤销自动调节</n-button>
-                          </template>
-                          只清除工具写入的调节参数，保留其余手工配置？
-                        </n-popconfirm>
-                      </div>
-                      <div v-if="selfTuneHistory.length" class="muted" style="font-size: 11.5px; margin-top: 6px">
-                        最近记录：<span v-for="(entry, idx) in selfTuneHistory" :key="idx" style="margin-right: 10px">{{ entry.action || 'set' }} · {{ entry.reason || '无说明' }}</span>
-                      </div>
-                    </div>
-
-                    <div class="gm-fields">
-                      <gm-field
-                        v-for="field in coreFields"
-                        :key="currentSection.id + '.' + field.key"
-                        :field="field"
-                        :value="valueOf(field)"
-                        :overridden="isOverridden(field)"
-                        @toggle="toggleField(field)"
-                        @update:value="(v) => setField(field, v)"
-                      />
-                    </div>
-
-                    <div v-if="advancedFields.length" class="advanced-block" style="margin-top: 4px">
-                      <button class="advanced-toggle" type="button" :aria-expanded="String(advancedOpen)" @click="advancedOpen = !advancedOpen">
-                        <span class="caret" :class="{ 'is-open': advancedOpen }">›</span>
-                        更多参数<span class="advanced-count">{{ advancedFields.length }}</span>
-                      </button>
-                      <div v-show="advancedOpen" class="gm-fields" style="margin-top: 8px">
-                        <gm-field
-                          v-for="field in advancedFields"
-                          :key="currentSection.id + '.' + field.key"
-                          :field="field"
-                          :value="valueOf(field)"
-                          :overridden="isOverridden(field)"
-                          @toggle="toggleField(field)"
-                          @update:value="(v) => setField(field, v)"
-                        />
-                      </div>
-                    </div>
-
-                    <div class="gm-tab-actions">
-                      <n-tag size="tiny" :bordered="false" :type="totalOverrideCount ? 'info' : 'default'">
-                        {{ totalOverrideCount ? totalOverrideCount + ' 项覆盖' : '全部继承全局' }}
-                      </n-tag>
-                      <n-popconfirm @positive-click="resetGroupConfig">
-                        <template #trigger>
-                          <n-button size="small" quaternary>恢复全部继承</n-button>
+                      <!-- 消息少时贴底：空一块在下面是聊天软件里最别扭的一种 -->
+                      <div v-if="chatMessages.length" class="gm-chat-fill" aria-hidden="true"></div>
+                      <div v-if="chatHasMore || chatOlder" class="gm-chat-more">
+                        <template v-if="chatOlder">
+                          <n-spin :size="13" />
+                          <span class="muted" style="font-size: 11.5px">正在加载更早的消息…</span>
                         </template>
-                        清掉这个群的全部覆盖？之后它重新跟随全局默认。
-                      </n-popconfirm>
-                      <n-button type="primary" size="small" :loading="saving" :disabled="!dirtyCount || !editable" @click="saveGroupConfig">
-                        保存本群配置
-                      </n-button>
+                        <n-button v-else size="tiny" quaternary @click="loadOlderChat">加载更早的消息</n-button>
+                      </div>
+
+                      <template v-for="(msg, index) in chatMessages" :key="msg.seq">
+                        <div v-if="showChatDay(index)" class="gm-chat-day"><span>{{ chatDay(msg.ts) }}</span></div>
+                        <div class="gm-chat-row" :class="{ 'is-bot': msg.role === 'bot' }">
+                          <div class="gm-chat-avatar" :class="{ 'is-bot': msg.role === 'bot' }">{{ chatAvatar(msg) }}</div>
+                          <div class="gm-chat-body">
+                            <div class="gm-chat-meta">
+                              <span class="gm-chat-name">{{ msg.name }}</span>
+                              <span class="gm-chat-time">{{ chatClock(msg.ts) }}</span>
+                            </div>
+                            <div
+                              class="gm-chat-bubble"
+                              :class="{ 'is-bot': msg.role === 'bot', 'is-linked': msg.role === 'bot' && msg.record }"
+                              :role="msg.role === 'bot' && msg.record ? 'button' : null"
+                              :tabindex="msg.role === 'bot' && msg.record ? 0 : null"
+                              :title="msg.role === 'bot' && msg.record ? '查看这条回复的记录' : null"
+                              @click="openRecord(msg)"
+                              @keydown.enter.prevent="openRecord(msg)"
+                            >
+                              <span v-if="msg.voice" class="gm-chat-tag">语音</span>
+                              <span v-if="msg.sticker" class="gm-chat-tag">表情</span>
+                              <span v-if="msg.text" class="gm-chat-text">{{ msg.text }}</span>
+                              <div v-if="msg.images && msg.images.length" class="gm-chat-images">
+                                <a
+                                  v-for="(url, imageIndex) in msg.images"
+                                  :key="imageIndex"
+                                  :href="url"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  <img :src="url" alt="" loading="lazy" />
+                                </a>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </template>
+
+                      <div v-if="!chatLoading && !chatMessages.length" class="empty-line">
+                        还没有聊天记录：这个群收到消息后才会出现在这里。
+                      </div>
                     </div>
                   </div>
+
+                  <n-drawer v-model:show="recordOpen" placement="right" width="min(920px, 94vw)">
+                    <n-drawer-content title="回复记录" closable>
+                      <n-spin
+                        v-if="recordLoading"
+                        size="large"
+                        style="display: block; margin: 60px auto; width: 40px"
+                      />
+                      <st-record-detail v-else-if="record" :record="record" />
+                      <div v-else class="empty-line">这条回复记录不在了（可能已被挤掉或清空）。</div>
+                    </n-drawer-content>
+                  </n-drawer>
                 </n-tab-pane>
 
                 <n-tab-pane name="style">
@@ -1286,9 +1516,119 @@
                   </div>
                 </n-tab-pane>
 
+                <n-tab-pane name="join">
+                  <template #tab>
+                    <span>群配置</span><n-tag v-if="dirtyCount" size="tiny" type="warning" :bordered="false" style="margin-left: 6px">{{ dirtyCount }}</n-tag>
+                  </template>
+
+                  <div class="stack">
+                    <div class="row-between" style="gap: 12px; align-items: flex-end; flex-wrap: wrap">
+                      <div style="min-width: 220px; flex: 1; max-width: 360px">
+                        <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">模型组合</div>
+                        <n-select
+                          size="small"
+                          :value="detail.preset || ''"
+                          :options="presetOptions()"
+                          :loading="saving"
+                          @update:value="setPreset"
+                        />
+                      </div>
+                      <span class="muted" style="font-size: 11.5px">调用失败由链尾默认模型接手</span>
+                    </div>
+
+                    <div v-if="groupSections.length > 1" class="row-between" style="gap: 12px; align-items: flex-end; flex-wrap: wrap">
+                      <div style="min-width: 220px; flex: 1; max-width: 360px">
+                        <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">配置段</div>
+                        <n-select
+                          v-model:value="activeSection"
+                          size="small"
+                          :options="sectionOptions"
+                        />
+                      </div>
+                      <span class="muted" style="font-size: 11.5px">共 {{ totalOverrideCount }} 项分群覆盖</span>
+                    </div>
+
+                    <n-alert v-if="!editable" type="warning" :bordered="false">
+                      分群配置未就绪（救援模式或没装配接话组件），现在只能看全局值。
+                    </n-alert>
+
+                    <div
+                      v-if="currentSection?.id === 'ambient' && (selfTune.enabled || selfTuneCanReset)"
+                      class="surface-grid"
+                      style="padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; display: block"
+                    >
+                      <div class="row-between" style="gap: 8px; align-items: center; flex-wrap: wrap">
+                        <div class="row" style="gap: 6px; align-items: center; flex-wrap: wrap">
+                          <span style="font-weight: 600; font-size: 12.5px">工具自调节状态</span>
+                          <n-tag size="tiny" :bordered="false" :type="selfTune.enabled ? 'success' : 'default'">
+                            {{ selfTune.enabled ? '已开启' : '未开启' }}
+                          </n-tag>
+                          <n-tag v-for="item in selfTuneLevels" :key="item.key" size="tiny" :bordered="false">
+                            {{ item.label }} {{ item.value }}
+                          </n-tag>
+                        </div>
+                        <n-popconfirm v-if="selfTuneCanReset" @positive-click="resetSelfTune">
+                          <template #trigger>
+                            <n-button size="tiny" secondary type="warning" :loading="saving">撤销自动调节</n-button>
+                          </template>
+                          只清除工具写入的调节参数，保留其余手工配置？
+                        </n-popconfirm>
+                      </div>
+                      <div v-if="selfTuneHistory.length" class="muted" style="font-size: 11.5px; margin-top: 6px">
+                        最近记录：<span v-for="(entry, idx) in selfTuneHistory" :key="idx" style="margin-right: 10px">{{ entry.action || 'set' }} · {{ entry.reason || '无说明' }}</span>
+                      </div>
+                    </div>
+
+                    <div class="gm-fields">
+                      <gm-field
+                        v-for="field in coreFields"
+                        :key="currentSection.id + '.' + field.key"
+                        :field="field"
+                        :value="valueOf(field)"
+                        :overridden="isOverridden(field)"
+                        @toggle="toggleField(field)"
+                        @update:value="(v) => setField(field, v)"
+                      />
+                    </div>
+
+                    <div v-if="advancedFields.length" class="advanced-block" style="margin-top: 4px">
+                      <button class="advanced-toggle" type="button" :aria-expanded="String(advancedOpen)" @click="advancedOpen = !advancedOpen">
+                        <span class="caret" :class="{ 'is-open': advancedOpen }">›</span>
+                        更多参数<span class="advanced-count">{{ advancedFields.length }}</span>
+                      </button>
+                      <div v-show="advancedOpen" class="gm-fields" style="margin-top: 8px">
+                        <gm-field
+                          v-for="field in advancedFields"
+                          :key="currentSection.id + '.' + field.key"
+                          :field="field"
+                          :value="valueOf(field)"
+                          :overridden="isOverridden(field)"
+                          @toggle="toggleField(field)"
+                          @update:value="(v) => setField(field, v)"
+                        />
+                      </div>
+                    </div>
+
+                    <div class="gm-tab-actions">
+                      <n-tag size="tiny" :bordered="false" :type="totalOverrideCount ? 'info' : 'default'">
+                        {{ totalOverrideCount ? totalOverrideCount + ' 项覆盖' : '全部继承全局' }}
+                      </n-tag>
+                      <n-popconfirm @positive-click="resetGroupConfig">
+                        <template #trigger>
+                          <n-button size="small" quaternary>恢复全部继承</n-button>
+                        </template>
+                        清掉这个群的全部覆盖？之后它重新跟随全局默认。
+                      </n-popconfirm>
+                      <n-button type="primary" size="small" :loading="saving" :disabled="!dirtyCount || !editable" @click="saveGroupConfig">
+                        保存本群配置
+                      </n-button>
+                    </div>
+                  </div>
+                </n-tab-pane>
+
                 <n-tab-pane name="blocked">
                   <template #tab>
-                    <span>用户屏蔽</span>
+                    <span>屏蔽用户</span>
                     <n-tag v-if="blockedUsers.length" size="tiny" type="error" :bordered="false" style="margin-left: 6px">{{ blockedUsers.length }}</n-tag>
                   </template>
 

@@ -630,6 +630,8 @@ B 站视频理解内置工具（`video_digest`），详细机制与选档规则�
 | `backup_dir` | `""` | `config.yaml.bak` 的落点；留空 = 同目录。容器里单文件挂载时同目录不持久化，应指向挂载卷 |
 | `record_capacity` | `500` | 回复记录在内存里保留多少条；`0` = 不记录（「回复记录」页会显示已关闭） |
 | `record_file` | `data/reply-log.jsonl` | 记录归档（JSONL 追加写，超过 8MB 轮转）；留空 = 只存内存，重启即丢。启动时会把归档末尾若干条读回内存，换容器后仍能翻上一次运行 |
+| `chat_capacity` | `300` | 每个群在内存里保留多少条聊天记录；`0` = 不记录（「聊天记录」页签显示已关闭） |
+| `chat_file` | `data/chat-log.jsonl` | 聊天记录归档（JSONL 追加写，超过 8MB 轮转）；留空 = 只存内存。记的是群里原话，同样只给本机看 |
 
 > 绑定 `0.0.0.0` 等于把「能改全部凭据的后台」放到网络上，所以校验层不允许它没有口令。
 
@@ -658,10 +660,17 @@ npm --prefix frontend run build
 
 - 路由是 hash（`#/config`），刷新保持当前视图。主题默认跟随系统，也可手动切换，选择存在 `localStorage`。
 - 「群聊管理」是群级配置的唯一入口：左侧群列表，右侧是群档案（`/v2/groups/{openid}/info`
-  与 `/bot_state`）加四个页签——接话配置（含模型组合）、群风格、群知识库、用户屏蔽。
+  与 `/bot_state`）加五个页签——聊天记录、群风格、群知识库、群配置（含模型组合）、屏蔽用户。
   群名与档案读不到时只降级那一块，配置照常可改；「所有群 · 默认」那一项写的是全局 `ambient`。
   群风格页可手改：特征 tag 点 × 删这一条权重，注入文本可整段编辑（留空保存 = 恢复自动）。
   两者写进 `data/style/` 的档案（`block_override` 与 `traits`），规则见 `BEHAVIOR.md` §11。
+- **聊天记录页签**是模拟聊天窗口：用户消息靠左、机器人回复靠右，每行先给名字与时间，
+  气泡里是正文（图片按缩略图平铺，语音与表情只标类型）。首屏取最近 60 条并滚到底；
+  往上滚到接近顶部就自动按 `before` 游标续翻一页（懒加载，补进来的旧消息不改变当前视口），
+  顶部同时保留「加载更早的消息」按钮作为键盘入口。窗口每 5 秒用 `after` 游标补新消息，
+  只有本来就贴着底部时才跟着滚动。机器人气泡可点：右侧抽屉打开这条回复的完整链路，
+  与「回复记录」页用的是同一个详情组件（`views/record_detail.js`），两边不会各画一版。
+  记录来自 `core/chatlog.py`，条数与归档见 `webui.chat_*`。
 - 字段控件由 `schema.py` 的 `kind` 决定：`bool`→开关、`int/float`→数字框、≤4 个选项默认用分段按钮、
   更多选项或 `dropdown=True`（如语音合成方式的长选项名）用下拉，避免控件超出列宽；
   `tags`→标签编辑器、`lines`→多行、`json`→带校验的多行、`secret`→密码框 +
@@ -685,7 +694,7 @@ npm --prefix frontend run build
 - **外壳锁一屏**：`body` 与 `main` 都不滚动，滚动只发生在各视图自己的列表与表格里。
   新增视图时根节点要带 `class="view"`（或 `view-scroll`），并用 `flex: 1; min-height: 0`
   圈出内部滚动区，否则内容会被裁掉。已有的滚动区：`.view-scroll`、`.list-scroll`、
-  `.split-main`、`.config-body`、`.gm-list`、`.gm-main`、`.bill-table`、`.log-scroll`。
+  `.split-main`、`.config-body`、`.gm-list`、`.gm-main`、`.gm-chat`、`.bill-table`、`.log-scroll`。
 - **控制台首屏**是「状态 + 体检 + 指标 + 趋势 + 活动」一屏：`/api/dashboard` 给运行态、聚合
   与累计费用，延迟趋势与状态条另取 `/api/records?limit=120`（只画最近 40 条），两者同频轮询。
   状态条右侧四项读数（并发、会话、最近活动、总费用）排 2×2；总费用来自 `billing` 段的
@@ -699,7 +708,8 @@ npm --prefix frontend run build
   这类报文拆成「请求 / 响应 / 尝试记录」三块；其余对象各自成块；最后才是标量字段。
   折叠行右侧的 `HTTP 200` 是这一轮的实际状态码。
 - **回复记录页**按事件流组织（结构见 `ARCHITECTURE.md` §一次群消息的处理）：详情有
-  时间线 / 消息 / 上下文 / 原始四个页签。新增打点用 `core.journal.event(rec, stage, name, ...)`，
+  时间线 / 消息 / 上下文 / 原始四个页签。详情是独立组件 `views/record_detail.js`，
+  「群聊管理 → 聊天记录」里点机器人消息弹的抽屉复用的就是它。新增打点用 `core.journal.event(rec, stage, name, ...)`，
   `stage` 与 `name` 用短名（前端按 `stage` 过滤、按级别高亮），给人读的说明只放 `summary`；
   单步的输入输出放 `data`，键名保持稳定。打点是旁路，任何异常都由 `event` 内部吞掉。
 - **运行日志页**一行一条、按新到旧：默认读内存日志环（本次进程最近 1500 行，框架日志也在里面），

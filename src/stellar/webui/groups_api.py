@@ -1,4 +1,4 @@
-"""控制台群聊管理（分群配置、观察状态、自调节与用户屏蔽）State Mixin。"""
+"""控制台群聊管理（聊天记录、按群配置、观察状态、自调节与用户屏蔽）State Mixin。"""
 
 from __future__ import annotations
 
@@ -27,6 +27,19 @@ from stellar.webui.schema import describe_group_fields, describe_group_sections
 
 _log = get_logger(stage="webui")
 GROUP_PROBE_LIMIT = 24
+# 聊天记录一页多少条：够铺满一屏多一点，再多就是一次请求里塞几百个气泡
+CHAT_PAGE_DEFAULT = 80
+CHAT_PAGE_LIMIT = 200
+
+
+def _int_query(params: dict[str, list[str]], key: str, default: int, low: int, high: int) -> int:
+    """取一个夹在 ``[low, high]`` 的整数查询参数；非法值退回默认值。"""
+    raw = (params.get(key) or [""])[0]
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, value))
 
 
 def _ambient_from_raw(raw: dict[str, Any]) -> AmbientConfig:
@@ -77,8 +90,17 @@ class _GroupsStateMixin:
         try:
             names, error = directory.resolve(group_ids)
         except Exception as exc:  # 展示层失败不该让请求 500
-            return {"ok": True, "names": {}, "error": f"群名称解析失败（{type(exc).__name__}）"}
-        return {"ok": True, "names": names, "error": error}
+            return {"ok": True, "names": {}, "error": f"群名称解析失败（{type(exc).__name__}）", "reasons": {}}
+        # 每个群为什么没有名字：11253 是没白名单、11255 是群已注销、超时是网络。
+        # 页面上用同一条「短标识」兜底，原因只能在这里带出来，否则只能翻日志。
+        reasons: dict[str, str] = {}
+        reason_of = getattr(directory, "reasons", None)
+        if callable(reason_of):
+            try:
+                reasons = {str(key): str(value) for key, value in (reason_of(group_ids) or {}).items()}
+            except Exception as exc:  # 拿不到原因不影响名字本身
+                _log.debug(f"group name reasons failed err={type(exc).__name__}: {exc}")
+        return {"ok": True, "names": names, "error": error, "reasons": reasons}
 
     def _archive_snapshot(self, name: str) -> dict[str, Any]:
         """读某个学习档案组件的快照；没装配或读失败一律当空。"""
@@ -138,6 +160,9 @@ class _GroupsStateMixin:
         if block_store is not None:
             # 只被屏蔽过、还没学到东西的群也要列出来，否则名单没有入口管理
             ids |= set(block_store.groups())
+        if self.chatlog is not None:
+            # 只在聊天记录里出现过的群也要列出来，否则那个聊天窗口没有入口
+            ids |= set(self.chatlog.groups())
 
         preset_names = {item["id"]: item["name"] for item in profile["presets"]}
         groups: list[dict[str, Any]] = []
@@ -221,6 +246,45 @@ class _GroupsStateMixin:
         except Exception as exc:  # 展示层失败不该让请求 500
             return {"ok": True, "states": {}, "error": f"在群状态解析失败（{type(exc).__name__}）"}
         return {"ok": True, "states": states, "error": error}
+
+    def group_chat(self, params: dict[str, list[str]]) -> dict[str, Any]:
+        """某个群的聊天记录（旧→新）。
+
+        两种取法：``before=<seq>`` 向前翻页（``has_more`` 说明还有更早的），
+        ``after=<seq>`` 只取增量（窗口自动刷新用）。
+        """
+        group = (params.get("group") or [""])[0].strip()
+        if not group:
+            return {"ok": False, "message": "缺少群标识", "messages": [], "total": 0}
+        log = self.chatlog
+        if log is None:
+            return {"ok": True, "enabled": False, "messages": [], "total": 0, "has_more": False}
+        messages, has_more = log.history(
+            group,
+            limit=_int_query(params, "limit", CHAT_PAGE_DEFAULT, 1, CHAT_PAGE_LIMIT),
+            before=_int_query(params, "before", 0, 0, 2**31),
+            after=_int_query(params, "after", 0, 0, 2**31),
+        )
+        return {
+            "ok": True,
+            "enabled": log.enabled,
+            "group": group,
+            "messages": messages,
+            "total": log.count(group),
+            "has_more": has_more,
+        }
+
+    def clear_group_chat(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """清空某个群的聊天记录（只清内存视图；归档随轮转淘汰）。"""
+        group = str(payload.get("group") or "").strip()
+        if not group:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少群标识"}
+        log = self.chatlog
+        if log is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "message": "聊天记录未就绪（救援模式）"}
+        removed = log.clear(group)
+        _log.info(f"group chat cleared group={group[:8]}… count={removed}")
+        return HTTPStatus.OK, {"ok": True, "group": group, "removed": removed}
 
     def group_detail(self, group_id: str) -> tuple[int, dict[str, Any]]:
         """单个群：实时档案 + 模型绑定 + 接话覆盖 + 风格/记忆明细。"""
@@ -507,8 +571,13 @@ class _GroupsStateMixin:
                 _log.warning(f"group archive reset failed name={name} group={group[:8]}… err={exc}")
                 removed[name] = False
 
+        chat_cleared = 0
+        if self.chatlog is not None:
+            chat_cleared = self.chatlog.clear(group)
+
         _log.info(
-            f"group deleted group={group[:8]}… unbound={unbound} overrides={cleared} archives={removed}"
+            f"group deleted group={group[:8]}… unbound={unbound} overrides={cleared} "
+            f"archives={removed} chat={chat_cleared}"
         )
         return HTTPStatus.OK, {
             "ok": True,
@@ -517,6 +586,7 @@ class _GroupsStateMixin:
             "cleared_overrides": cleared,
             "cleared_blocked": blocked_cleared,
             "archives": removed,
+            "cleared_chat": chat_cleared,
             "view": self.groups_view(),
         }
 

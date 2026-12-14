@@ -116,6 +116,27 @@ async def test_directory_without_loop_reports_reason() -> None:
 
 
 @pytest.mark.asyncio
+async def test_directory_timeout_keeps_already_cached_names() -> None:
+    """批量超时不能把已经拿到的名字一起丢掉：少一个就能少一个短标识。"""
+
+    class _SlowCache:
+        error = ""
+
+        async def resolve_many(self, ids: list[str]) -> dict[str, str]:
+            await asyncio.sleep(1.0)
+            return {}
+
+        def cached(self, group_id: str) -> str | None:
+            return "群一" if group_id == "g1" else None
+
+    directory = GroupNameDirectory(_SlowCache(), asyncio.get_running_loop(), timeout_s=0.05)
+
+    names, error = await asyncio.to_thread(directory.resolve, ["g1", "g2"])
+    assert names == {"g1": "群一"}
+    assert "超时" in error
+
+
+@pytest.mark.asyncio
 async def test_channel_binds_api_for_group_directory() -> None:
     """装配根只调一次 ``bind_api``：群状态与群名必须同时拿到 api。"""
     channel = AmiyaBotReplyChannel()
@@ -130,24 +151,38 @@ async def test_channel_binds_api_for_group_directory() -> None:
 
 
 class _StubDirectory:
-    def __init__(self, names: dict[str, str], error: str = "") -> None:
+    def __init__(
+        self,
+        names: dict[str, str],
+        error: str = "",
+        reasons: dict[str, str] | None = None,
+    ) -> None:
         self.names = names
         self.error = error
+        self._reasons = reasons or {}
         self.seen: list[str] = []
 
     def resolve(self, group_ids: list[str]) -> tuple[dict[str, str], str]:
         self.seen = list(group_ids)
         return self.names, self.error
 
+    def reasons(self, group_ids: list[str]) -> dict[str, str]:
+        return self._reasons
+
 
 def test_state_group_names_uses_injected_directory(tmp_path: Path) -> None:
     state = _State(config_path=tmp_path / "config.yaml", settings=None, started_at=0.0)
-    directory = _StubDirectory({"g1": "群一"})
+    directory = _StubDirectory({"g1": "群一"}, reasons={"g2": "11255 请求的资源不存在(用户/群已注销)"})
     state.group_directory = directory
 
     body = state.group_names(["g1", "g2"])
 
-    assert body == {"ok": True, "names": {"g1": "群一"}, "error": ""}
+    assert body == {
+        "ok": True,
+        "names": {"g1": "群一"},
+        "error": "",
+        "reasons": {"g2": "11255 请求的资源不存在(用户/群已注销)"},
+    }
     assert directory.seen == ["g1", "g2"]
 
 

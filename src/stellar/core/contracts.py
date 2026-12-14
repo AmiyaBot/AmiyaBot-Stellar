@@ -280,6 +280,9 @@ class RequestContext:
     # 这个标记只用于日志与统计——「语音占比」是判断要不要接真正的 ASR 的依据。
     has_voice: bool = False
     session_key: str = ""  # 由 memory.build_session_key() 填充
+    # 本次处理对应的回复记录 id（控制台「聊天记录」点机器人消息时按它开详情）。
+    # 记录关闭时为空字符串——没有记录可看，聊天窗口里那条气泡也就不该可点。
+    reply_record_id: str = ""
     origin: Origin = "mention"  # 来路：direct / mention / ambient
     at_target: list[str] = field(default_factory=list)  # 这条消息 @ 了哪些人（不含机器人）
     reference_message_id: str = ""  # 引用的消息 id（引用机器人时是「被点名」的强信号）

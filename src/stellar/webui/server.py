@@ -51,6 +51,7 @@ from stellar.config.models import (
     WebUIConfig,
 )
 from stellar.core.billing import BillingStore, day_of
+from stellar.core.chatlog import ChatLog
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger
 from stellar.webui.groups_api import (
@@ -157,6 +158,7 @@ _POST_ROUTES = (
     "/api/groups/self-tune/reset",
     "/api/groups/delete",
     "/api/groups/blocked",
+    "/api/groups/chat/clear",
     "/api/records/clear",
     "/api/kb/reset",
     "/api/style/reset",
@@ -477,6 +479,8 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
     backup_dir: Path | None = None
     # 回复记录：装配根创建的同一个实例（管线写、控制台读）。None = 记录关闭。
     journal: ReplyJournal | None = None
+    # 聊天记录：与网关、回复通道共用同一个实例。None = 记录关闭或救援模式。
+    chatlog: ChatLog | None = None
     billing: BillingStore | None = None
     # 首屏的累计费用：账单按天存盘，全量扫一遍不便宜，5 秒轮询下缓存一会儿
     _billing_cache: tuple[float, dict[str, Any]] | None = None
@@ -1333,6 +1337,8 @@ class _Handler(BaseHTTPRequestHandler):
             raw_ids = (query.get("ids") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:GROUP_PROBE_LIMIT]
             self._json(HTTPStatus.OK, self.state.group_membership(ids))
+        elif route == "/api/groups/chat":
+            self._json(HTTPStatus.OK, self.state.group_chat(query))
         elif route == "/api/group-names":
             raw_ids = (query.get("ids") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:50]
@@ -1427,6 +1433,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/groups/blocked":
             status, body = self.state.save_blocked(payload)
+            self._json(status, body)
+            return
+        if route == "/api/groups/chat/clear":
+            status, body = self.state.clear_group_chat(payload)
             self._json(status, body)
             return
         if route == "/api/profiles/save":
@@ -1546,6 +1556,10 @@ class ConsoleHandle:
     def attach_group_config(self, store: GroupConfigStore) -> None:
         """注入分群配置 store：与运行期共用同一实例，写盘即生效。"""
         self.server.state.group_config = store  # type: ignore[attr-defined]
+
+    def attach_chatlog(self, log: ChatLog | None) -> None:
+        """注入聊天记录：网关与回复通道写的是同一份内存，控制台只读。"""
+        self.server.state.chatlog = log  # type: ignore[attr-defined]
 
     def attach_observe_status(self, fn: Callable[[str], dict[str, Any]]) -> None:
         """注入分群观察期状态回调：供群聊列表与详情页展示进度。"""

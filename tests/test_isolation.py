@@ -40,6 +40,7 @@ CORE_MODULES: list[str] = [
     "stellar.conversation.ambient",
     "stellar.conversation.ambient_store",
     "stellar.conversation.ambient_watcher",
+    "stellar.conversation.chat_channel",
     "stellar.conversation.interaction",
     "stellar.conversation.pipeline",
     "stellar.conversation.pipeline_ambient",

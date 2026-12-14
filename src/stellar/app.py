@@ -29,6 +29,7 @@ from stellar.config import (
     provider_profile,
 )
 from stellar.conversation.ambient import AmbientBuffer, AmbientStore, AmbientWatcher, ParticipationGate
+from stellar.conversation.chat_channel import ChatLogChannel
 from stellar.conversation.control import GroupControl
 from stellar.conversation.groupkb import GroupKnowledge
 from stellar.conversation.judge import LLMJudge
@@ -37,6 +38,7 @@ from stellar.conversation.pipeline import ConcurrencyLimiter, Pipeline, SessionG
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import ButtonTicketStore
 from stellar.core.billing import BillingStore
+from stellar.core.chatlog import ChatLog
 from stellar.core.contracts import VIDEO_TOOL_SERVER, WEB_TOOL_SERVER, ProbeReport, ToolCallContext, tool_context_now
 from stellar.core.errors import ConfigError
 from stellar.core.journal import ReplyJournal
@@ -255,7 +257,10 @@ def _server_timeouts(settings: Settings, *, web: bool, video: bool = False) -> d
 
 
 async def assemble(
-    settings: Settings, journal: ReplyJournal | None = None, billing: BillingStore | None = None,
+    settings: Settings,
+    journal: ReplyJournal | None = None,
+    billing: BillingStore | None = None,
+    chatlog: ChatLog | None = None,
 ) -> AppContext:
     """按依赖方向装配全部组件（probe 先于装配执行）。"""
     behavior = settings.behavior
@@ -525,6 +530,14 @@ async def assemble(
     # 必须是同一个实例——两份表各记各的，过期判定就形同虚设。
     tickets = ButtonTicketStore(behavior.reply, cfg_of=group_config.reply_for)
     channel = AmiyaBotReplyChannel(behavior.reply, settings.secrets.qq_appid)
+
+    def _bot_name(group_id: str) -> str:
+        """该群生效的机器人显示名：聊天记录里显示成发言人的名字。"""
+        return (group_config.ambient_for(group_id).names or behavior.ambient.names or [""])[0]
+
+    # 所有出站消息都走通道（文本分片 / 图片 / 语音 / 表情四条出口），
+    # 外面套一层记录，聊天窗口才不用在每个发送分支各补一行。
+    recorded_channel = ChatLogChannel(channel, chatlog, name_of=_bot_name)
     # 旁听链路：buffer 存「刚才大家在聊什么」，gate 判「这轮该不该开口」，
     # watcher 用 debounce 把判定压到每个话轮一次；observe_only 时只记 would_join。
     # buffer 必须先建：主链路（@ / 叫名字）的回复也要写进去，
@@ -554,7 +567,7 @@ async def assemble(
         agent=agent,
         memory=memory,
         gate=gate,
-        channel=channel,
+        channel=recorded_channel,
         reply_cfg=behavior.reply,
         bot_cfg=behavior.bot,
         queue_wait_s=behavior.concurrency.queue_wait_s,
@@ -627,6 +640,7 @@ async def assemble(
         ambient_cfg_of=group_config.ambient_for,
         blocklist=blocklist,
         group_cfg_of=group_config.resolve,
+        chatlog=chatlog,
     )
 
     return AppContext(
@@ -1026,10 +1040,11 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
         f"effort={chat_llm.reasoning_effort or 'default'}"
     )
     journal = _build_journal(settings)
+    chatlog = _build_chatlog(settings)
     billing = BillingStore()
     console = start_console(settings, config_path, journal=journal, billing=billing)
     try:
-        context = await assemble(settings, journal, billing=billing)
+        context = await assemble(settings, journal, billing=billing, chatlog=chatlog)
         if console is not None:
             # 实时读数与两个数据页也只能在装配完成后注入：控制台先于 MCP 探测启动，
             # 那时还没有组件可读。
@@ -1058,6 +1073,8 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
             console.attach_group_config(context.group_config)
             console.attach_observe_status(context.watcher.observe_status)
             console.attach_blocklist(context.blocklist)
+            # 聊天记录：网关与回复通道写的就是这份内存
+            console.attach_chatlog(chatlog)
             # 保存即生效：控制台在 HTTP 线程里写盘，热更必须投递回这个循环
             console.attach_reload(make_reloader(context, config_path, loop))
         await context.serve()
@@ -1065,6 +1082,7 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
         if console is not None:
             console.close()
         journal.close()
+        chatlog.close()
 
 
 def _build_journal(settings: Settings) -> ReplyJournal:
@@ -1076,6 +1094,17 @@ def _build_journal(settings: Settings) -> ReplyJournal:
         f"loaded={journal.count()} file={journal.path or '-'}"
     )
     return journal
+
+
+def _build_chatlog(settings: Settings) -> ChatLog:
+    """按 ``webui.chat_*`` 创建聊天记录（容量 0 = 关闭；文件留空 = 只存内存）。"""
+    cfg = settings.behavior.webui
+    chatlog = ChatLog(capacity=cfg.chat_capacity, path=cfg.chat_file or None)
+    get_logger(stage="config").info(
+        f"chat log {'on' if chatlog.enabled else 'off'} capacity={chatlog.capacity} "
+        f"groups={len(chatlog.groups())} file={chatlog.path or '-'}"
+    )
+    return chatlog
 
 
 def _live_view(context: AppContext) -> dict[str, Any]:

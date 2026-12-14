@@ -149,6 +149,21 @@ WEBUI = Section(
             mono=True,
             advanced=True,
         ),
+        Field(
+            "chat_capacity",
+            "聊天记录条数",
+            kind="int",
+            min=0,
+            max=2000,
+            advanced=True,
+        ),
+        Field(
+            "chat_file",
+            "聊天记录归档",
+            kind="str",
+            mono=True,
+            advanced=True,
+        ),
     ),
 )
 

@@ -117,6 +117,19 @@ class GroupInfoCache:
             return None
         return entry.name
 
+    def reason(self, group_id: str) -> str:
+        """最近一次失败的原因（只在失败缓存有效期内）；成功或没请求过返回空串。
+
+        控制台拿它当 tooltip：同一个「群 + 短标识」，是没白名单、超时，还是群已注销，
+        原因不同，处理方式也不同。
+        """
+        entry = self._items.get(group_id)
+        if entry is None or not entry.error:
+            return ""
+        if time.monotonic() - entry.fetched_at >= self._fail_ttl:
+            return ""
+        return entry.error
+
     async def get(self, group_id: str) -> str:
         """取群名；任何失败都返回空串（调用方显示短标识兜底）。"""
         target = (group_id or "").strip()
@@ -378,7 +391,12 @@ class GroupNameDirectory:
         return self._cache.error
 
     def resolve(self, group_ids: Sequence[str]) -> tuple[dict[str, str], str]:
-        """返回 ``(群名映射, 全局错误)``；失败时映射为空，调用方用短标识兜底。"""
+        """返回 ``(群名映射, 错误)``；拿不到名字的群由调用方用短标识兜底。
+
+        批量等待有总时限（控制台的 HTTP 请求不能跟着网络一起拖）。**超时不全丢**：
+        并发解析时前面几个群通常已经写进缓存，这里把它们带回去，界面上少几个短标识，
+        剩下那些等下一条消息或下一次刷新再补。
+        """
         ids = [str(item or "").strip() for item in group_ids]
         ids = [item for item in ids if item]
         if not ids:
@@ -399,11 +417,36 @@ class GroupNameDirectory:
         try:
             future = asyncio.run_coroutine_threadsafe(self._cache.resolve_many(ids), loop)
             names = future.result(timeout=self._timeout)
+        except TimeoutError:
+            if future is not None:
+                future.cancel()
+            return self._cached_names(ids), self._cache.error or "群名称解析超时（先显示已取到的）"
         except Exception as exc:  # 展示层失败一律降级
             if future is not None:
                 future.cancel()
-            return {}, self._cache.error or f"群名称解析失败（{type(exc).__name__}）"
+            return self._cached_names(ids), self._cache.error or f"群名称解析失败（{type(exc).__name__}）"
         return names, self._cache.error
+
+    def reasons(self, group_ids: Sequence[str]) -> dict[str, str]:
+        """这批群里已经失败过的那些群的原因（成功或没请求过的不进结果）。"""
+        out: dict[str, str] = {}
+        for raw in group_ids:
+            target = str(raw or "").strip()
+            if not target:
+                continue
+            reason = self._cache.reason(target)
+            if reason:
+                out[target] = reason
+        return out
+
+    def _cached_names(self, ids: Sequence[str]) -> dict[str, str]:
+        """把已经缓存到的名字捞回来（失败项 ``cached`` 返回 ``None``，不进结果）。"""
+        names: dict[str, str] = {}
+        for group_id in ids:
+            name = self._cache.cached(group_id)
+            if name:
+                names[group_id] = name
+        return names
 
     def detail(self, group_id: str) -> tuple[dict[str, Any], str]:
         """单个群的档案（名称、成员数、机器人入群状态）；失败返回 ``({}, 原因)``。"""

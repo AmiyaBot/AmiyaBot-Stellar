@@ -1337,6 +1337,17 @@ class WebUIConfig(BaseModel):
         "data/reply-log.jsonl",
         description="JSONL 追加写，按大小轮转；留空 = 只存内存，重启即丢。容器里请指向挂载卷。",
     )
+    chat_capacity: int = Field(
+        300,
+        ge=0,
+        le=2000,
+        description="每个群在内存里保留最近多少条聊天记录；0 = 不记录（「聊天记录」页签显示已关闭）。",
+    )
+    # 记的是群里的原话（包括 bot 没参与的那些），同样只给本机看。
+    chat_file: str = Field(
+        "data/chat-log.jsonl",
+        description="聊天记录归档（JSONL 追加写，按大小轮转）；留空 = 只存内存，重启即丢。",
+    )
 
 
 # 云端两个 provider 的默认端点；空 base_url 时按 provider 取。

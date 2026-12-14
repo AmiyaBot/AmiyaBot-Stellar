@@ -74,6 +74,7 @@
 | 控制台前端资源 | `CONFIGURATION.md` §控制台前端 | `test_webui_assets.py` |
 | 群内状态探测与主动消息 | `BEHAVIOR.md` §6 | `test_group_state.py` |
 | 群名称 / 群档案 / 在群状态 | `OPERATIONS.md` §配置控制台 | `test_groupinfo.py` |
+| 群聊聊天记录（环形缓冲 / 分页 / 归档 / 通道抄录） | `OPERATIONS.md` §配置控制台 | `test_chatlog.py` |
 | 框架胶水层 | `UPSTREAM.md` | `test_qq_glue.py` |
 | 日志格式、框架重复输出去重、内存日志环 | `OPERATIONS.md` §排障 | `test_logging.py` |
 
