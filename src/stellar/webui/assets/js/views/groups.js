@@ -64,6 +64,8 @@
       // @ 的人在消息里只有 member_openid：按需换成昵称，换不到就显示短标识
       const memberNames = ref({});
       const memberTried = new Set();
+      // 是否要一直贴着底部：用户自己往上翻后就不再抢滚动位置
+      let chatStick = true;
       // 机器人消息对应的回复记录：抽屉里复用的就是「回复记录」页那个详情组件
       const recordOpen = ref(false);
       const recordId = ref("");
@@ -341,10 +343,12 @@
       }
 
       function onChatScroll() {
+        const box = chatScroller.value;
+        if (!box) return;
+        chatStick = box.scrollHeight - box.scrollTop - box.clientHeight < 32;
         // 懒加载：滚到接近顶部就补一页，不必再点按钮。chatOlder 同时挡住滚动事件
         // 连续触发时的重复请求。
-        const box = chatScroller.value;
-        if (!box || chatOlder.value || !chatHasMore.value) return;
+        if (chatOlder.value || !chatHasMore.value) return;
         if (box.scrollTop <= CHAT_PRELOAD_PX) loadOlderChat();
       }
 
@@ -364,7 +368,7 @@
           chatMessages.value = [...chatMessages.value, ...data.messages];
           chatTotal.value = data.total ?? chatTotal.value;
           resolveChatMembers();
-          if (stick) scrollChatToBottom();
+          if (stick) stickChat();
         } catch (err) {
           // 自动刷新失败不打扰：下一轮还会试，页面上仍是上一屏
         }
@@ -376,11 +380,21 @@
         return box.scrollHeight - box.scrollTop - box.clientHeight < 32;
       }
 
-      function scrollChatToBottom() {
+      function stickChat() {
+        if (!chatStick) return;
         nextTick(() => {
           const box = chatScroller.value;
           if (box) box.scrollTop = box.scrollHeight;
         });
+      }
+
+      function scrollChatToBottom() {
+        // 首次进来时聊天区可能还没挂载、图片也可能还在解码：头一秒多贴几次，
+        // 否则 scrollHeight 还没长完，看起来就停在最旧的一条上。
+        chatStick = true;
+        stickChat();
+        window.setTimeout(stickChat, 400);
+        window.setTimeout(stickChat, 1200);
       }
 
       async function openRecord(msg) {
