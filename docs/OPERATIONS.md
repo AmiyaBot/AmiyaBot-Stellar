@@ -137,6 +137,21 @@ STELLAR_REMOTE=<ssh-host> STELLAR_DIR=/path/to/repo make deploy
 
 控制台与回复记录列表每 5 秒刷新；群聊管理不自动轮询，点「刷新」重新读取。
 
+### 线上域名访问
+
+线上经 <https://stellar.amiyabot.com> 访问（80 跳 443）：宿主机复用已有的
+`deploy-nginx-1` 做 TLS 终止，反代到机器人容器发布在宿主机的 8787。
+
+- 站点配置：`/opt/esim-saas/config/nginx/conf.d/stellar.conf`；证书
+  `/opt/ssl/stellar.amiyabot.com.pem`（fullchain）+ `.key`（600）。免费 DV 只有三个月，
+  到期前换掉这两个文件再 `docker exec deploy-nginx-1 nginx -s reload`，不用重启机器人。
+- nginx 容器访问宿主机靠 `host.docker.internal`（`extra_hosts: host-gateway`），
+  所以机器人这边必须把 8787 发布到宿主机，不能只绑 `127.0.0.1`。
+- 8787 目前发布在 `0.0.0.0`，公网可绕过 TLS 直连；云安全组里把 8787 入站关掉，
+  只留 80/443。控制台的 `webui.token` 是唯一一道认证，nginx 侧没有再叠 basic auth。
+- 域名解析在 DNSPod（`amiyabot.com` 的 apex 指向另一个站点，别动它）：`stellar` → `47.236.68.54`。
+
+
 ### 保存与生效
 
 - **保存即热重载**：字段原地写进运行中的配置对象，不需要重启。
