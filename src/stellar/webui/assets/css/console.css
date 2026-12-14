@@ -1268,6 +1268,47 @@ body {
   line-height: 18px;
   vertical-align: 1px;
 }
+/* 合并转发卡片：标题 + 预览行 + 「查看 N 条转发消息」，点开是只读聊天弹窗 */
+.gm-chat-forward { display: flex; flex-direction: column; gap: 5px; min-width: 220px; }
+.gm-chat-forward-title { color: var(--ink); font-size: 13px; font-weight: 600; }
+.gm-chat-forward-list { display: flex; flex-direction: column; gap: 3px; }
+.gm-chat-forward-line { display: flex; gap: 2px; min-width: 0; font-size: 12px; line-height: 1.55; }
+.gm-chat-forward-name {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  color: var(--ink-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gm-chat-forward-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gm-chat-forward-more {
+  margin-top: 2px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+.gm-chat-bubble.is-linked .gm-chat-forward-more { color: var(--accent-strong); }
+.gm-forward-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: 62vh;
+  padding: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.gm-forward-view::-webkit-scrollbar { width: 6px; }
+.gm-forward-view::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 999px; }
+
 .gm-chat-images { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .gm-chat-images img {
   display: block;

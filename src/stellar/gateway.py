@@ -30,7 +30,7 @@ from stellar.conversation.interaction import (
     parse_interaction,
 )
 from stellar.conversation.loopguard import LoopGuard
-from stellar.conversation.payload import parse_quoted
+from stellar.conversation.payload import parse_forward, parse_quoted
 from stellar.conversation.pipeline import Pipeline
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import (
@@ -150,10 +150,14 @@ class QQBotGateway:
         if log is None or ctx.channel != "group" or not ctx.channel_id:
             return
         try:
+            # 合并转发在平台侧是**正文里的一段序列化**：直接铺出来就是一坨方括号，
+            # 拆成条目后前端画卡片 + 弹窗
+            forward = parse_forward(ctx.text)
             log.append(
                 ctx.channel_id,
                 ROLE_USER,
-                text=ctx.text,
+                text="" if forward else ctx.text,
+                forward=forward,
                 name=ctx.nickname or "",
                 user_id=ctx.user_id,
                 images=ctx.image_urls,

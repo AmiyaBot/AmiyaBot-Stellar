@@ -34,6 +34,7 @@ from stellar.conversation.control import GroupControl
 from stellar.conversation.groupkb import GroupKnowledge
 from stellar.conversation.judge import LLMJudge
 from stellar.conversation.memory import SessionMemory, SessionStore
+from stellar.conversation.payload import parse_forward
 from stellar.conversation.pipeline import ConcurrencyLimiter, Pipeline, SessionGate
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import ButtonTicketStore
@@ -1099,7 +1100,11 @@ def _build_journal(settings: Settings) -> ReplyJournal:
 def _build_chatlog(settings: Settings) -> ChatLog:
     """按 ``webui.chat_*`` 创建聊天记录（容量 0 = 关闭；文件留空 = 只存内存）。"""
     cfg = settings.behavior.webui
-    chatlog = ChatLog(capacity=cfg.chat_capacity, path=cfg.chat_file or None)
+    chatlog = ChatLog(
+        capacity=cfg.chat_capacity,
+        path=cfg.chat_file or None,
+        forward_parser=parse_forward,
+    )
     get_logger(stage="config").info(
         f"chat log {'on' if chatlog.enabled else 'off'} capacity={chatlog.capacity} "
         f"groups={len(chatlog.groups())} file={chatlog.path or '-'}"

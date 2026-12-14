@@ -17,7 +17,7 @@ from typing import Any
 from stellar.agent import Agent
 from stellar.config import AmbientConfig, BotConfig
 from stellar.conversation.ambient import AmbientBuffer, AmbientEntry
-from stellar.conversation.payload import format_quoted, parse_quoted
+from stellar.conversation.payload import format_quoted, parse_forward, parse_quoted
 from stellar.conversation.reply import ListReplyChannel
 from stellar.conversation.trigger import TRIGGER_MENTION, build_context
 from stellar.core.contracts import ChatMessage, RequestContext
@@ -597,3 +597,43 @@ def test_pure_quote_gets_placeholder_text() -> None:
     assert ctx.text == QUOTED_SELF_TEXT
     assert ctx.quoted_text == "银灰精二要 4 个芯片"
     assert ctx.origin == TRIGGER_MENTION
+
+
+FORWARD_SAMPLE = """[群聊的聊天记录]
+=== 消息 1 ===
+[消息内容] byzc有批啊
+[发送者] 小红帽
+[附件1] 类型:图片 文件名:a.png 尺寸:1920x1080 大小:2.7MB URL:https://multimedia.nt.qq.com.cn/download?appid=1&fileid=x
+
+=== 消息 2 ===
+[消息内容] 现在白银之城才是最强的游戏
+[发送者] 阿米娅
+
+=== 消息 3 ===
+[附件1] 类型:视频 文件名:b.mp4 URL:https://multimedia.nt.qq.com.cn/download?appid=1&fileid=v
+"""
+
+
+def test_forward_record_is_split_into_entries() -> None:
+    """合并转发在正文里是序列化文本：要拆成「谁说了什么 + 图片」，不能原样铺在气泡里。"""
+    items = parse_forward(FORWARD_SAMPLE)
+
+    assert [item["name"] for item in items] == ["小红帽", "阿米娅"]
+    assert items[0]["text"] == "byzc有批啊"
+    assert items[0]["images"] == ["https://multimedia.nt.qq.com.cn/download?appid=1&fileid=x"]
+    assert items[1]["images"] == []  # 非图片附件不当图片
+
+
+def test_forward_record_requires_segment_mark() -> None:
+    assert parse_forward("普通消息，不是转发") == []
+    assert parse_forward("") == []
+
+
+def test_forward_record_is_capped() -> None:
+    body = "[群聊的聊天记录]\n" + "\n".join(
+        f"=== 消息 {index} ===\n[消息内容] {'长' * 700} 第{index}条\n[发送者] 用户{index}" for index in range(1, 26)
+    )
+    items = parse_forward(body)
+
+    assert len(items) == 20
+    assert len(items[0]["text"]) == 600

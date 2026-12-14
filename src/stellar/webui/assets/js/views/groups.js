@@ -71,6 +71,9 @@
       const recordId = ref("");
       const record = ref(null);
       const recordLoading = ref(false);
+      // 合并转发：卡片点开后是一个只读的聊天弹窗
+      const forwardOpen = ref(false);
+      const forwardItems = ref([]);
       let chatTimer = 0;
       // 屏蔽名单：输入框、选中的档位、提交中的锁
       const blockInput = ref("");
@@ -404,6 +407,34 @@
         stickChat();
         window.setTimeout(stickChat, 400);
         window.setTimeout(stickChat, 1200);
+      }
+
+      function openBubble(msg) {
+        // 合并转发先于回复记录：它是一张卡片，点开看内容，不是排障详情
+        if (msg && msg.forward && msg.forward.length) {
+          forwardItems.value = msg.forward;
+          forwardOpen.value = true;
+          return;
+        }
+        openRecord(msg);
+      }
+
+      function forwardText(item) {
+        return chatText(item.text) || (item.images && item.images.length ? "〔图片〕" : "（空消息）");
+      }
+
+      function forwardAvatar(item) {
+        return String(item.name || "?").slice(0, 1).toUpperCase();
+      }
+
+      function bubbleClickable(msg) {
+        return Boolean((msg.forward && msg.forward.length) || (msg.role === "bot" && msg.record));
+      }
+
+      function bubbleTitle(msg) {
+        if (msg.forward && msg.forward.length) return "查看转发消息";
+        if (msg.role === "bot" && msg.record) return "查看这条回复的记录";
+        return "";
       }
 
       async function openRecord(msg) {
@@ -1111,6 +1142,7 @@
         chatScroller, loadChat, loadOlderChat, onChatScroll, clearChat, chatClock, chatDay, showChatDay, chatAvatar,
         groupTitle, chatImage, atLabel, chatText, onChatImageLoad,
         recordOpen, recordId, record, recordLoading, openRecord,
+        forwardOpen, forwardItems, openBubble, forwardText, forwardAvatar, bubbleClickable, bubbleTitle,
         S,
       };
     },
@@ -1382,13 +1414,23 @@
                             </div>
                             <div
                               class="gm-chat-bubble"
-                              :class="{ 'is-bot': msg.role === 'bot', 'is-linked': msg.role === 'bot' && msg.record }"
-                              :role="msg.role === 'bot' && msg.record ? 'button' : null"
-                              :tabindex="msg.role === 'bot' && msg.record ? 0 : null"
-                              :title="msg.role === 'bot' && msg.record ? '查看这条回复的记录' : null"
-                              @click="openRecord(msg)"
-                              @keydown.enter.prevent="openRecord(msg)"
+                              :class="{ 'is-bot': msg.role === 'bot', 'is-linked': bubbleClickable(msg) }"
+                              :role="bubbleClickable(msg) ? 'button' : null"
+                              :tabindex="bubbleClickable(msg) ? 0 : null"
+                              :title="bubbleTitle(msg)"
+                              @click="openBubble(msg)"
+                              @keydown.enter.prevent="openBubble(msg)"
                             >
+                              <div v-if="msg.forward && msg.forward.length" class="gm-chat-forward">
+                                <div class="gm-chat-forward-title">群聊的聊天记录</div>
+                                <div class="gm-chat-forward-list">
+                                  <div v-for="(item, itemIndex) in msg.forward.slice(0, 4)" :key="itemIndex" class="gm-chat-forward-line">
+                                    <span class="gm-chat-forward-name">{{ item.name || '未知' }}：</span>
+                                    <span class="gm-chat-forward-text">{{ forwardText(item) }}</span>
+                                  </div>
+                                </div>
+                                <div class="gm-chat-forward-more">查看 {{ msg.forward.length }} 条转发消息</div>
+                              </div>
                               <div v-if="msg.quoted" class="gm-chat-quote">
                                 <div class="gm-chat-quote-head">
                                   <span class="gm-chat-quote-name">{{ msg.quoted.sender || '引用' }}</span>
@@ -1423,6 +1465,41 @@
                       </div>
                     </div>
                   </div>
+
+                  <n-modal
+                    v-model:show="forwardOpen"
+                    preset="card"
+                    title="群聊的聊天记录"
+                    style="width: min(720px, 92vw)"
+                    :bordered="false"
+                  >
+                    <div class="gm-forward-view">
+                      <div v-for="(item, index) in forwardItems" :key="index" class="gm-chat-row">
+                        <div class="gm-chat-avatar">{{ forwardAvatar(item) }}</div>
+                        <div class="gm-chat-body">
+                          <div class="gm-chat-meta">
+                            <span class="gm-chat-name">{{ item.name || '未知' }}</span>
+                          </div>
+                          <div class="gm-chat-bubble">
+                            <div v-if="item.images && item.images.length" class="gm-chat-images">
+                              <template v-for="(url, imageIndex) in item.images" :key="imageIndex">
+                                <a
+                                  v-if="chatImage(url)"
+                                  :href="chatImage(url)"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  <img :src="chatImage(url)" alt="" loading="lazy" />
+                                </a>
+                              </template>
+                            </div>
+                            <span v-if="chatText(item.text)" class="gm-chat-text">{{ chatText(item.text) }}</span>
+                          </div>
+                        </div>
+                      </div>
+                      <div v-if="!forwardItems.length" class="empty-line">这条转发里没有可显示的消息。</div>
+                    </div>
+                  </n-modal>
 
                   <n-drawer v-model:show="recordOpen" placement="right" width="min(920px, 94vw)">
                     <n-drawer-content title="回复记录" closable>

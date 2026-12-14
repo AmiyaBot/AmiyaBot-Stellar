@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from stellar.conversation.chat_channel import ChatLogChannel
+from stellar.conversation.payload import parse_forward
 from stellar.conversation.reply import ListReplyChannel
 from stellar.core.chatlog import AT_LIMIT, QUOTE_LIMIT, ROLE_BOT, ROLE_USER, TEXT_LIMIT, ChatLog
 from stellar.core.contracts import RequestContext
@@ -89,6 +90,60 @@ def test_long_text_and_many_images_are_clipped() -> None:
     assert "截断" in entry["text"]
     assert entry["images"][0] == "https://example.test/0.png"
     assert len(entry["images"]) <= 8
+
+
+def test_forward_record_is_stored_and_reloaded(work_dir: Path) -> None:
+    """合并转发要按条目落盘：重启后聊天窗口仍是卡片，而不是一坨序列化正文。"""
+    path = work_dir / "chat-forward.jsonl"
+    log = ChatLog(capacity=5, path=path)
+    entry = log.append(
+        "g-1",
+        ROLE_USER,
+        text="",
+        name="鼎立",
+        forward=[
+            {"name": "小红帽", "text": "byzc有批啊", "images": ["https://multimedia.nt.qq.com.cn/download?appid=1"]},
+            {"name": "阿米娅", "text": "现在白银之城才是最强的游戏", "images": []},
+        ],
+    )
+    assert entry is not None, "只有转发内容的消息也要记录"
+    assert entry["text"] == ""
+    log.close()
+
+    reopened = ChatLog(capacity=5, path=path)
+    items, _ = reopened.history("g-1")
+    assert [item["name"] for item in items[0]["forward"]] == ["小红帽", "阿米娅"]
+    assert items[0]["forward"][0]["images"] == ["https://multimedia.nt.qq.com.cn/download?appid=1"]
+    reopened.close()
+
+
+def test_legacy_forward_text_is_migrated_on_load(work_dir: Path) -> None:
+    """旧归档里存的是合并转发原文：启动时应当就地变成条目，而不是等它轮转掉。"""
+    path = work_dir / "chat-legacy.jsonl"
+    legacy = {
+        "seq": 1,
+        "ts": 1_767_000_000.0,
+        "group": "g-1",
+        "role": ROLE_USER,
+        "user_id": "u1",
+        "name": "鼎立",
+        "text": "[群聊的聊天记录]\n=== 消息 1 ===\n[消息内容] byzc有批啊\n[发送者] 小红帽",
+        "images": [],
+        "voice": False,
+        "sticker": False,
+        "record": "",
+        "at": [],
+        "quoted": None,
+        "admin": False,
+    }
+    path.write_text(__import__("json").dumps(legacy, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    log = ChatLog(capacity=5, path=path, forward_parser=parse_forward)
+    items, _ = log.history("g-1")
+
+    assert items[0]["text"] == ""
+    assert items[0]["forward"] == [{"name": "小红帽", "text": "byzc有批啊", "images": []}]
+    log.close()
 
 
 def test_quoted_and_at_are_trimmed() -> None:

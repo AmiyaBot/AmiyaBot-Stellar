@@ -21,7 +21,7 @@ import queue
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,11 @@ NAME_LIMIT = 64
 QUOTE_LIMIT = 200
 # 一条消息最多留几个被 @ 的人：连 @ 十几个的场景极少，截断比存全表更划算
 AT_LIMIT = 6
+# 合并转发（「群聊的聊天记录」）在聊天窗口里是一张卡片 + 一个弹窗：
+# 卡片只铺前几行，弹窗要能看完整一段，所以条数放宽但仍有上限
+FORWARD_LIMIT = 20
+FORWARD_TEXT_LIMIT = 600
+FORWARD_IMAGES = 4
 # 一条消息最多留几张图：群里连发十几张截图时，全都塞进页面只会把窗口撑爆
 IMAGE_LIMIT = 6
 
@@ -70,6 +75,21 @@ def _quoted_of(quoted: dict[str, Any] | None) -> dict[str, Any] | None:
     }
 
 
+def _forward_of(items: Sequence[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """把合并转发的条目压到可落盘的形状；不是列表就当没有。"""
+    out: list[dict[str, Any]] = []
+    for item in list(items or [])[:FORWARD_LIMIT]:
+        if not isinstance(item, dict):
+            continue
+        name = clip(str(item.get("name") or ""), NAME_LIMIT)
+        body = clip(str(item.get("text") or ""), FORWARD_TEXT_LIMIT)
+        images = short_urls([str(url) for url in item.get("images") or [] if url], FORWARD_IMAGES)
+        if not name and not body.strip() and not images:
+            continue
+        out.append({"name": name, "text": body, "images": images})
+    return out
+
+
 class ChatLog:
     """最近的群聊消息（按群一个环形缓冲 + 可选 JSONL 归档）。
 
@@ -87,6 +107,7 @@ class ChatLog:
         *,
         max_bytes: int = 8 * 1024 * 1024,
         backups: int = 1,
+        forward_parser: Callable[[str], list[dict[str, Any]]] | None = None,
     ) -> None:
         self.capacity = max(0, int(capacity))
         self.path = Path(path).expanduser() if path else None
@@ -98,6 +119,9 @@ class ChatLog:
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._writer: threading.Thread | None = None
         self._file_ok = True
+        # 解析器由装配根注入（core 不认识平台正文格式）：启动时把旧归档里的
+        # 合并转发原文就地转成条目，升级后不必等旧消息轮转掉才正常显示
+        self._forward_parser = forward_parser
 
         if self.capacity and self.path is not None:
             self._load_tail()
@@ -165,6 +189,7 @@ class ChatLog:
         at: Sequence[str] = (),
         quoted: dict[str, Any] | None = None,
         admin: bool = False,
+        forward: Sequence[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """记一条消息；关闭记录、群为空或没有任何内容时返回 ``None``。
 
@@ -173,6 +198,8 @@ class ChatLog:
 
         ``at`` / ``quoted`` / ``admin`` 是「文字以外的元素」：QQ 的正文里 @ 标记
         与被引用块是独立字段，不发出来的话，聊天窗口只剩一句裸话。
+        ``forward`` 是合并转发拆出来的条目（谁说了什么、几张图）：聊天窗口把它画成
+        卡片，点开是一个只读的聊天弹窗，而不是把序列化正文原样铺在气泡里。
 
         内部异常一律降级为「这条不记」：调用方在收发消息的路径上，记录不能反过来
         把一条正常消息打断。
@@ -182,7 +209,8 @@ class ChatLog:
         try:
             body = clip(text or "", TEXT_LIMIT)
             shots = short_urls([str(url) for url in images if url], IMAGE_LIMIT)
-            if not body.strip() and not shots and not voice and not sticker:
+            forwards = _forward_of(forward)
+            if not body.strip() and not shots and not voice and not sticker and not forwards:
                 return None
             return self._append(
                 group,
@@ -197,6 +225,7 @@ class ChatLog:
                 at=[clip(str(item).strip(), NAME_LIMIT) for item in at if str(item).strip()][:AT_LIMIT],
                 quoted=_quoted_of(quoted),
                 admin=admin,
+                forward=forwards,
             )
         except Exception as exc:  # 记录是旁路
             _log.debug(f"chat append skipped err={type(exc).__name__}: {exc}")
@@ -236,6 +265,7 @@ class ChatLog:
         at: list[str],
         quoted: dict[str, Any] | None,
         admin: bool,
+        forward: list[dict[str, Any]],
     ) -> dict[str, Any]:
         is_bot = role == ROLE_BOT
         with self._lock:
@@ -256,6 +286,7 @@ class ChatLog:
                 "at": at,
                 "quoted": quoted,
                 "admin": bool(admin),
+                "forward": forward,
             }
             bucket = self._items.get(group)
             if bucket is None:
@@ -264,6 +295,19 @@ class ChatLog:
             bucket.append(entry)
         self._persist(entry)
         return entry
+
+    def _migrate_forward(self, item: dict[str, Any]) -> None:
+        """旧归档里的合并转发是原文：有解析器就就地拆成条目（只改内存，不重写文件）。"""
+        if item.get("forward") or self._forward_parser is None:
+            return
+        try:
+            parsed = self._forward_parser(str(item.get("text") or ""))
+        except Exception as exc:  # 迁移失败保持原文，不影响其余记录
+            _log.debug(f"forward migrate skipped err={type(exc).__name__}: {exc}")
+            return
+        if parsed:
+            item["forward"] = parsed
+            item["text"] = ""
 
     def _snapshot(self, group: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -363,6 +407,8 @@ class ChatLog:
             item.setdefault("at", [])
             item.setdefault("quoted", None)
             item.setdefault("admin", False)
+            item.setdefault("forward", [])
+            self._migrate_forward(item)
             bucket.append(item)
             self._seq = max(self._seq, seq)
         total = sum(len(bucket) for bucket in self._items.values())

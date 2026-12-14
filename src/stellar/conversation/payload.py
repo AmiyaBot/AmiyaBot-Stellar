@@ -251,6 +251,66 @@ def _is_record_element(item: dict[str, Any]) -> bool:
     return _RECORD_MARK in str(item.get("content") or "")
 
 
+# 合并转发（「群聊的聊天记录」）的解析上限：卡片只给人看最近的一段，
+# 一条记录几十条消息时，全存下来会把聊天归档撑成几十倍
+_FORWARD_LIMIT = 20
+_FORWARD_TEXT_LIMIT = 600
+_FORWARD_IMAGES = 4
+_ATTACHMENT_TYPE = re.compile(r"类型:\s*([^\s]+)")
+_ATTACHMENT_URL = re.compile(r"URL:\s*(\S+)")
+
+
+def parse_forward(text: str) -> list[dict[str, Any]]:
+    """把合并转发的正文拆成 ``[{name, text, images}]``；不是聊天记录时返回空表。
+
+    平台把「群聊的聊天记录」序列化进**正文**（不是引用块），形如::
+
+        [群聊的聊天记录]
+        === 消息 1 ===
+        [消息内容] byzc有批啊
+        [发送者] 小红帽
+        [附件1] 类型:图片 文件名:… URL:https://…
+
+    直接当普通文字显示就是一大坨方括号；这里只拆出「谁说了什么、有没有图」，
+    卡片和弹窗都按这份结构渲染。
+    """
+    raw = str(text or "")
+    if _RECORD_MARK not in raw:
+        return []
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(_RECORD_MARK):
+            if current is not None:
+                entries.append(current)
+            current = {"name": "", "text": "", "images": []}
+            continue
+        if current is None:
+            continue
+        if stripped.startswith("[消息内容]"):
+            body = stripped[len("[消息内容]") :].strip()
+            current["text"] = f"{current['text']}\n{body}" if current["text"] else body
+        elif stripped.startswith("[发送者]"):
+            current["name"] = stripped[len("[发送者]") :].strip()
+        elif stripped.startswith("[附件"):
+            kind = _ATTACHMENT_TYPE.search(stripped)
+            url = _ATTACHMENT_URL.search(stripped)
+            if url and (kind is None or kind.group(1) == "图片") and len(current["images"]) < _FORWARD_IMAGES:
+                current["images"].append(url.group(1))
+    if current is not None:
+        entries.append(current)
+
+    out: list[dict[str, Any]] = []
+    for item in entries[:_FORWARD_LIMIT]:
+        name = str(item["name"] or "")[:64]
+        body = str(item["text"] or "")[:_FORWARD_TEXT_LIMIT]
+        if not name and not body and not item["images"]:
+            continue
+        out.append({"name": name, "text": body, "images": list(item["images"])})
+    return out
+
+
 def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
     """从群消息的 ``msg_elements`` 里取出「被引用的内容」。
 
@@ -398,6 +458,7 @@ __all__ = [
     "extract_video_urls",
     "extract_voice",
     "format_quoted",
+    "parse_forward",
     "parse_quoted",
     "quote_shape",
 ]
