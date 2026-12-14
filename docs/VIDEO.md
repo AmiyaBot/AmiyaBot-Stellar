@@ -11,7 +11,7 @@
 | 接口 | 用途 | 必需的请求头 | 失败表现 |
 |---|---|---|---|
 | `x/web-interface/view?bvid=` | 标题、分 P 列表（`pages[]` 含各 P 的 `cid` / `duration`）、简介、UP 主 | UA + `Referer` | 无 UA 时 `412`，不是 JSON |
-| `x/web-interface/search/type?search_type=video&keyword=` | 标题反查 bvid（免 wbi 路径） | UA + `Referer` | 命中数 0 时正常返回；风控严时可能 `-412`（可先请求 `x/frontend/finger/spi` 取 `buvid3` / `b_3`） |
+| `x/web-interface/wbi/search/type?search_type=video&keyword=` | 标题反查 bvid（当前免签名、免 Cookie 可直接调） | UA + `Referer` | 命中数 0 时正常返回；带不完整 Cookie 或风控触发时返回 `v_voucher` 或 `-412` |
 | `x/player/playurl?bvid=&cid=&qn=32&fnval=1&platform=html5` | 视频档：`durl[0]` 单文件 mp4（`avc1` + `aac` 混流，带精确 `size`） | UA + `Referer` | 番剧、付费、充电专属返回非 0 码 |
 | `x/player/playurl?bvid=&cid=&fnval=16` | 音频档：`dash.audio[]` 分离音轨（fMP4 / m4a） | UA + `Referer` | 同上 |
 | `x/player/videoshot?bvid=&cid=&index=1` | 均匀抽帧雪碧图 + 网格参数 | UA + `Referer` | 无预览图时 `image` 为空数组；长视频会拆成多张图，URL 以 `//` 开头需补 `https:` |
@@ -29,10 +29,10 @@
 按可靠性从高到低，命中即停：
 
 1. **文本里直接有链接或 BV 号**。`bilibili.com/video/BV…` 或 `b23.tv/…`（短链单跳校验后取 `BV` 号），提取结果必须严格匹配 `^BV[0-9A-Za-z]{10}$`。链接带 `?p=N` 时从 `view` 的 `pages[]` 取第 N 个分 P（默认 P1）；这条最准，优先。
-2. **卡片里的 `source` 是「哔哩哔哩」**，用卡片 `title` 调搜索接口，只接受**标题完全相等**的命中。
+2. **卡片里的 `source` 是「哔哩哔哩」**（含框架展开的 `[卡片消息] 小程序` 多行文本与 `ark_data` 卡片），忽略其中的 `preview:` / `source_logo:` 封面与图标 URL，用卡片 `title` 调搜索接口，只接受**标题完全相等**的命中。
 3. 标题带后缀（`_哔哩哔哩_bilibili`）、多余空格、全角半角差异，规整后仍要完全相等；只是包含关系的一律不认。
 
-> **现状缺口（落地前提）**：当前 `conversation/payload.py` 的 `_ark_text()` 只在引用消息里运行且只返回单一字符串 `prompt`（丢失 `source` 与 `title`），而 `conversation/trigger.py` 会把无正文的独立卡片消息判成 `TRIGGER_IGNORE`。落地本节前需先扩充 `payload.py` 与 `trigger.py`，为独立卡片与引用卡片保留结构化的来源与标题文本。
+> **卡片压缩**：QQ 展开的 `[卡片消息] 小程序` 文本常自带 200+ 字符的 `preview:` 与 `source_logo:` 链接，在引用 400 字截断上限下容易把后面的 `source:` / `title:` 截断掉；`conversation/payload.py` 与 `trigger.py` 会在入向阶段先剔除这两行噪音字段。
 
 第 2 条**会错**，而且是静默地错：通用标题（「降噪耳机推荐」这类）排在第一条的往往是别人的视频。因此：
 

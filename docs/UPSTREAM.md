@@ -168,7 +168,7 @@ AstraFlow（`https://api.modelverse.cn`）的 Gemini 系列**只在原生协议*
 | 项 | 结论 |
 |---|---|
 | 元数据 | `GET /x/web-interface/view?bvid=`（无 UA 返回 412）；`pages[]` 含分 P 的 `cid` 与 `duration` |
-| 标题反查 | `GET /x/web-interface/search/type?search_type=video&keyword=`；结果标题含 `<em class="keyword">`；若遇 `-412` 可调 `/x/frontend/finger/spi` 取 `b_3` 作 `buvid3` Cookie |
+| 标题反查 | `GET /x/web-interface/wbi/search/type?search_type=video&keyword=`（当前免 wbi 签名、免 Cookie；不带 `/wbi/` 会返回 HTML 404，裸传 `spi` 的 `buvid3` 会触发 `v_voucher`）；结果标题含 `<em class="keyword">` |
 | 视频混流 | `GET /x/player/playurl?bvid=&cid=&qn=32&fnval=1&platform=html5` 取 `durl[0]`（H.264 + AAC 单文件 mp4 与精确 `size`）；不用 `dash.video[]`（无音轨） |
 | 分离音轨 | `GET /x/player/playurl?bvid=&cid=&fnval=16` 取 `dash.audio[]`；番剧/付费/充电专属返回非 0 码 |
 | 抽帧雪碧图 | `GET /x/player/videoshot?bvid=&cid=&index=1`；图片 URL 以 `//` 开头需补 `https:` |

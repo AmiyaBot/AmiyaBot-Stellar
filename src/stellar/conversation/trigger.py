@@ -24,6 +24,7 @@ from typing import Any, Literal
 from stellar.config import AmbientConfig, BotConfig
 from stellar.conversation.memory import build_session_key
 from stellar.conversation.payload import (
+    compact_card_text,
     extract_card_text,
     extract_faces,
     extract_image_urls,
@@ -259,6 +260,9 @@ def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestCon
         satisfied, text = strip_prefix(text, bot_cfg)
         if not satisfied:
             return None
+
+    if "[卡片消息]" in text:
+        text = compact_card_text(text)
 
     # 语音：平台自带转写时，转写就是用户说的话，直接当正文（标记保留，同音错字
     # 需要模型按原意理解）；只有音频没有转写时也不能丢——用户明明说了话，

@@ -180,6 +180,21 @@ def _ark_text(ark: Any) -> str:
     return ""
 
 
+_CARD_NOISE_PREFIXES = ("preview:", "preview：", "source_logo:", "source_logo：")
+
+
+def compact_card_text(text: str) -> str:
+    """裁掉框架展开 ``[卡片消息]`` 里的冗长封面图/图标 URL，避免挤掉 ``source`` / ``title``。"""
+    if "[卡片消息]" not in text:
+        return text
+    kept = [
+        line
+        for line in text.splitlines()
+        if not line.strip().lower().startswith(_CARD_NOISE_PREFIXES)
+    ]
+    return "\n".join(kept).strip()
+
+
 def extract_card_text(data: Any) -> str:
     """从消息体顶层提取独立卡片（``ark_data`` / ``ark``）的可读文本。"""
     payload = data if isinstance(data, dict) else getattr(data, "message", None)
@@ -235,7 +250,7 @@ def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
     if not elements:
         return "", [], "", ""
 
-    own_text = str(payload.get("content") or "").strip()
+    own_text = compact_card_text(str(payload.get("content") or "").strip())
     own_images = set(extract_image_urls(data))
 
     texts: list[str] = []
@@ -247,7 +262,7 @@ def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
         if _is_record_element(item):
             kind = "record"
 
-        body = str(item.get("content") or "").strip()
+        body = compact_card_text(str(item.get("content") or "").strip())
         if body and body != own_text and body not in texts:
             texts.append(body)
 
@@ -328,6 +343,7 @@ def format_quoted(ctx: RequestContext) -> str:
 
 
 __all__ = [
+    "compact_card_text",
     "extract_card_text",
     "extract_faces",
     "extract_image_urls",

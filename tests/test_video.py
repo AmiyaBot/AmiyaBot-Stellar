@@ -19,6 +19,7 @@ import pytest
 
 from stellar.agent import Agent, PromptBuilder
 from stellar.config import AgentConfig, BehaviorConfig, BotConfig, LLMConfig, VideoConfig
+from stellar.conversation.payload import parse_quoted
 from stellar.conversation.trigger import (
     TRIGGER_AMBIENT,
     TRIGGER_IGNORE,
@@ -47,6 +48,7 @@ from stellar.integrations.video import (
     normalize_media_url,
     normalize_title,
     parse_card_target,
+    parse_qq_card_text,
     sample_sprite_urls,
     validate_host,
 )
@@ -143,7 +145,7 @@ async def test_card_routing_and_search_ambiguity(tmp_path: Path) -> None:
 
     http = _make_mock_client(
         {
-            "https://api.bilibili.com/x/web-interface/search/type": lambda _req: httpx2.Response(
+            "https://api.bilibili.com/x/web-interface/wbi/search/type": lambda _req: httpx2.Response(
                 200, json={"code": 0, "data": {"result": search_hits["results"]}}
             ),
         }
@@ -224,7 +226,7 @@ async def test_search_exact_match_adds_origin_note(tmp_path: Path) -> None:
     llm = FakeLLMClient([text_response("核心总结")])
     http = _make_mock_client(
         {
-            "https://api.bilibili.com/x/web-interface/search/type": lambda _req: httpx2.Response(
+            "https://api.bilibili.com/x/web-interface/wbi/search/type": lambda _req: httpx2.Response(
                 200,
                 json={
                     "code": 0,
@@ -250,6 +252,136 @@ async def test_search_exact_match_adds_origin_note(tmp_path: Path) -> None:
     assert res.is_error is False
     assert "标题精确检索" in res.text
     assert "可能命中" in res.text
+
+
+async def test_real_qq_card_text_with_preview_and_source_logo(tmp_path: Path) -> None:
+    """真实群聊 QQ 小程序卡片自带 preview / source_logo 外链，不能被误判为非法入口 URL。"""
+    real_card = (
+        "[卡片消息] 小程序\n"
+        "摘要: [QQ小程序]为什么我不建议P5轻易使用降噪耳机\n"
+        "preview: https://qq.ugcimg.cn/v1/lh69jjja8j7u3tjcbf7kf158rtrpse0ef757ann92cts2sf/e9vf2tsqr6j29hl2kodb3vahlc\n"
+        "source: 哔哩哔哩\n"
+        "source_logo: https://open.gtimg.cn/open/app_icon/00/95/17/76/100951776_100_m.png?t=1796867958\n"
+        "title: 为什么我不建议P5轻易使用降噪耳机"
+    )
+    parsed = parse_qq_card_text(real_card)
+    assert parsed == {
+        "source": "哔哩哔哩",
+        "title": "为什么我不建议P5轻易使用降噪耳机",
+        "jump_url": "",
+    }
+
+    llm = FakeLLMClient([text_response("核心总结")])
+    http = _make_mock_client(
+        {
+            "https://api.bilibili.com/x/web-interface/wbi/search/type": lambda _req: httpx2.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "result": [
+                            {"bvid": SAMPLE_BV, "title": '<em class="keyword">为什么我不建议P5轻易使用降噪耳机</em>'},
+                        ]
+                    },
+                },
+            ),
+            "https://api.bilibili.com/x/web-interface/view": lambda _req: httpx2.Response(
+                200, json=_view_payload(title="为什么我不建议P5轻易使用降噪耳机")
+            ),
+            "https://api.bilibili.com/x/player/playurl": lambda _req: httpx2.Response(
+                200,
+                json={"code": 0, "data": {"durl": [{"url": "https://upos.bilivideo.com/v.mp4", "size": 64}]}},
+            ),
+            "https://upos.bilivideo.com/v.mp4": lambda _req: httpx2.Response(
+                200, content=b"mp4", headers={"content-type": "video/mp4"}
+            ),
+        }
+    )
+    client = VideoDigestClient(VideoConfig(), lambda: llm, http_client=http, cache=VideoCache(tmp_path / "qqcard"))
+    res = await client.digest(real_card)
+    assert res.is_error is False
+    assert "核心总结" in res.text
+
+
+async def test_search_v_voucher_and_jump_url_card_routing(tmp_path: Path) -> None:
+    llm = FakeLLMClient([text_response("B站图文跳转总结")])
+    http = _make_mock_client(
+        {
+            "https://api.bilibili.com/x/web-interface/wbi/search/type": lambda _req: httpx2.Response(
+                200, json={"code": 0, "data": {"v_voucher": "voucher_xxx"}}
+            ),
+            "https://api.bilibili.com/x/web-interface/view": lambda _req: httpx2.Response(200, json=_view_payload()),
+            "https://api.bilibili.com/x/player/playurl": lambda _req: httpx2.Response(
+                200,
+                json={"code": 0, "data": {"durl": [{"url": "https://upos.bilivideo.com/v.mp4", "size": 64}]}},
+            ),
+            "https://upos.bilivideo.com/v.mp4": lambda _req: httpx2.Response(
+                200, content=b"mp4", headers={"content-type": "video/mp4"}
+            ),
+        }
+    )
+    client = VideoDigestClient(VideoConfig(), lambda: llm, http_client=http, cache=VideoCache(tmp_path / "voucher"))
+
+    voucher = await client.digest("[卡片·来源：哔哩哔哩] 为什么我不建议P5轻易使用降噪耳机")
+    assert voucher.is_error is True
+    assert "风控" in voucher.text
+
+    music_card = (
+        "[卡片消息] 图文H5\n"
+        "摘要: [分享]あの夏に咲け\n"
+        "jump_url: https://y.music.163.com/m/song?id=487527981\n"
+        "tag: 网易云音乐\n"
+        "title: あの夏に咲け"
+    )
+    non_bili = await client.digest(music_card)
+    assert non_bili.is_error is False
+    assert "只支持解析 B 站" in non_bili.text
+
+    ssrf_card = (
+        "[卡片消息] 图文H5\n"
+        "jump_url: http://127.0.0.1:9000/secret\n"
+        "tag: 哔哩哔哩\n"
+        "title: 测试本地跳转"
+    )
+    ssrf = await client.digest(ssrf_card)
+    assert ssrf.is_error is True
+    assert "白名单" in ssrf.text
+
+    bili_jump_card = (
+        "[卡片消息] 图文H5\n"
+        f"jump_url: https://www.bilibili.com/video/{SAMPLE_BV}\n"
+        "tag: 哔哩哔哩\n"
+        "title: 测试图文卡片直跳"
+    )
+    ok_jump = await client.digest(bili_jump_card)
+    assert ok_jump.is_error is False
+    assert "B站图文跳转总结" in ok_jump.text
+
+
+def test_quoted_real_qq_card_strips_noisy_urls_before_truncation() -> None:
+    long_title = "《赛博朋克:边缘配送》" + "这是一段非常长的测试视频标题用来验证不会被preview和source_logo挤掉"
+    long_preview = "https://qq.ugcimg.cn/v1/" + "a" * 220
+    long_logo = "https://open.gtimg.cn/open/app_icon/00/95/17/76/" + "b" * 80
+    card_content = (
+        "[卡片消息] 小程序\n"
+        f"摘要: [QQ小程序]{long_title}\n"
+        f"preview: {long_preview}\n"
+        "source: 哔哩哔哩\n"
+        f"source_logo: {long_logo}\n"
+        f"title: {long_title}"
+    )
+    data = SimpleNamespace(
+        message={
+            "content": "省流",
+            "msg_elements": [{"message_type": 103, "content": card_content}],
+        },
+        image=[],
+    )
+    quoted_text, _, _, _ = parse_quoted(data)
+    assert "source: 哔哩哔哩" in quoted_text
+    assert f"title: {long_title}" in quoted_text
+    assert "preview:" not in quoted_text
+    assert "source_logo:" not in quoted_text
 
 
 # ---------------------------------------------------------------------------
@@ -666,7 +798,7 @@ async def test_bilibili_live_smoke() -> None:
         assert shot["code"] == 0
         search = (
             await http.get(
-                "https://api.bilibili.com/x/web-interface/search/type",
+                "https://api.bilibili.com/x/web-interface/wbi/search/type",
                 params={"search_type": "video", "keyword": "明日方舟"},
             )
         ).json()
