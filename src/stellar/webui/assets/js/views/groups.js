@@ -404,6 +404,26 @@
         return !prev || chatDayKey(prev.ts) !== chatDayKey(current.ts);
       }
 
+      // QQ 图床的图：有防盗链、原生链接多是 http（https 页面会被混合内容拦），
+      // 统一走控制台代理；其它站点的图（机器人配图）照旧直连。
+      const QQ_IMAGE_HOSTS = ["qpic.cn", "qq.com", "qq.com.cn", "gtimg.cn"];
+
+      function chatImage(url) {
+        const text = String(url || "");
+        if (!/^https?:\/\//i.test(text)) return "";
+        let host = "";
+        try {
+          host = new URL(text).hostname.toLowerCase();
+        } catch (error) {
+          return "";
+        }
+        const isQq = QQ_IMAGE_HOSTS.some((suffix) => host === suffix || host.endsWith("." + suffix));
+        if (!isQq) return text;
+        const token = S.store.token || "";
+        const query = `url=${encodeURIComponent(text)}${token ? `&token=${encodeURIComponent(token)}` : ""}`;
+        return `/api/groups/chat/image?${query}`;
+      }
+
       function chatAvatar(msg) {
         const name = String(msg.name || "");
         return name.slice(0, 1).toUpperCase() || (msg.role === "bot" ? "机" : "?");
@@ -1015,7 +1035,7 @@
         blockEditing, blockDraft, blockSaving, dropTrait, startBlockEdit, cancelBlockEdit, saveBlock,
         chatMessages, chatTotal, chatHasMore, chatEnabled, chatLoading, chatOlder, chatError,
         chatScroller, loadChat, loadOlderChat, onChatScroll, clearChat, chatClock, chatDay, showChatDay, chatAvatar,
-        groupTitle,
+        groupTitle, chatImage,
         recordOpen, recordId, record, recordLoading, openRecord,
         S,
       };
@@ -1282,6 +1302,7 @@
                           <div class="gm-chat-avatar" :class="{ 'is-bot': msg.role === 'bot' }">{{ chatAvatar(msg) }}</div>
                           <div class="gm-chat-body">
                             <div class="gm-chat-meta">
+                              <n-tag v-if="msg.admin" size="tiny" :bordered="false" type="info">管理员</n-tag>
                               <span class="gm-chat-name">{{ msg.name }}</span>
                               <span class="gm-chat-time">{{ chatClock(msg.ts) }}</span>
                             </div>
@@ -1294,19 +1315,29 @@
                               @click="openRecord(msg)"
                               @keydown.enter.prevent="openRecord(msg)"
                             >
+                              <div v-if="msg.quoted" class="gm-chat-quote">
+                                <div class="gm-chat-quote-head">
+                                  <span class="gm-chat-quote-name">{{ msg.quoted.sender || '引用' }}</span>
+                                  <span v-if="msg.quoted.kind === 'record'" class="gm-chat-tag">聊天记录</span>
+                                </div>
+                                <div class="gm-chat-quote-text">{{ msg.quoted.text || (msg.quoted.images ? '〔图片〕' : '（引用内容为空）') }}</div>
+                                <div v-if="msg.quoted.images" class="muted" style="font-size: 10.5px">图片 {{ msg.quoted.images }} 张</div>
+                              </div>
                               <span v-if="msg.voice" class="gm-chat-tag">语音</span>
                               <span v-if="msg.sticker" class="gm-chat-tag">表情</span>
+                              <span v-for="name in msg.at" :key="name" class="gm-chat-at">@{{ name }}</span>
                               <span v-if="msg.text" class="gm-chat-text">{{ msg.text }}</span>
                               <div v-if="msg.images && msg.images.length" class="gm-chat-images">
-                                <a
-                                  v-for="(url, imageIndex) in msg.images"
-                                  :key="imageIndex"
-                                  :href="url"
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                >
-                                  <img :src="url" alt="" loading="lazy" />
-                                </a>
+                                <template v-for="(url, imageIndex) in msg.images" :key="imageIndex">
+                                  <a
+                                    v-if="chatImage(url)"
+                                    :href="chatImage(url)"
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    <img :src="chatImage(url)" alt="" loading="lazy" />
+                                  </a>
+                                </template>
                               </div>
                             </div>
                           </div>

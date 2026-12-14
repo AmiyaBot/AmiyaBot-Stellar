@@ -33,6 +33,7 @@ from stellar.core.billing import BillingStore, day_of
 from stellar.core.contracts import RequestContext
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import LogRing
+from stellar.webui import chat_image
 from stellar.webui import server as console
 from stellar.webui.logs_api import PREVIEW_CHARS
 from stellar.webui.schema import (
@@ -587,6 +588,69 @@ def test_save_seeded_when_file_absent(work_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 # 安全：口令与绑定地址
 # ---------------------------------------------------------------------------
+
+
+def test_chat_image_rejects_non_qq_hosts_and_schemes() -> None:
+    """图片代理不是开放代理：白名单外的域名、非 http(s)、带凭据的 URL 一律拒绝。"""
+    for url in ("https://example.com/a.png", "http://127.0.0.1/a.png"):
+        status, body, _mime = chat_image.fetch_image(url)
+        assert status == 403
+        assert body == b""
+    for url in ("", "ftp://gchat.qpic.cn/a.png", "file:///etc/passwd", "not-a-url"):
+        status, body, _mime = chat_image.fetch_image(url)
+        assert status == 400
+        assert body == b""
+
+
+def test_chat_image_sends_qq_referer_and_returns_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """图床按 Referer 拦直连：代理必须替浏览器带上 QQ 的 Referer。"""
+
+    class _Response:
+        headers = {"Content-Type": "image/png; charset=binary", "Content-Length": "4"}
+
+        def read(self, size: int = -1) -> bytes:
+            return b"\x89PNG"
+
+        def __enter__(self) -> _Response:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    seen: dict[str, str] = {}
+
+    def _open(request: object, timeout: float = 0) -> _Response:
+        seen["url"] = request.full_url
+        seen["referer"] = request.headers.get("Referer") or ""
+        return _Response()
+
+    monkeypatch.setattr(chat_image, "_opener", SimpleNamespace(open=_open))
+
+    status, body, mime = chat_image.fetch_image("https://gchat.qpic.cn/a.png?term=1")
+
+    assert (status, body, mime) == (200, b"\x89PNG", "image/png")
+    assert seen["url"].startswith("https://gchat.qpic.cn/")
+    assert "q.qq.com" in seen["referer"]
+
+
+def test_chat_image_rejects_non_image_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Html:
+        headers = {"Content-Type": "text/html"}
+
+        def read(self, size: int = -1) -> bytes:
+            return b"<html>"
+
+        def __enter__(self) -> _Html:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    monkeypatch.setattr(chat_image, "_opener", SimpleNamespace(open=lambda *_a, **_k: _Html()))
+
+    status, body, _mime = chat_image.fetch_image("https://multimedia.nt.qq.com.cn/x")
+    assert status == 415
+    assert body == b""
 
 
 def test_token_match_is_constant_time_and_strict() -> None:

@@ -158,6 +158,17 @@ class QQBotGateway:
                 user_id=ctx.user_id,
                 images=ctx.image_urls,
                 voice=ctx.has_voice,
+                admin=ctx.is_admin,
+                at=ctx.at_target,
+                # 引用块与 @ 是正文之外的独立字段，不带上聊天窗口就只剩一句裸话
+                quoted={
+                    "sender": ctx.quoted_sender,
+                    "text": ctx.quoted_text,
+                    "images": len(ctx.quoted_images),
+                    "kind": ctx.quoted_kind,
+                }
+                if ctx.has_quoted
+                else None,
             )
         except Exception as exc:  # 记录是旁路
             _log.debug(f"chat record failed err={type(exc).__name__}: {exc}")

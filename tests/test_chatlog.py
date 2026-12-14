@@ -16,7 +16,7 @@ import pytest
 
 from stellar.conversation.chat_channel import ChatLogChannel
 from stellar.conversation.reply import ListReplyChannel
-from stellar.core.chatlog import ROLE_BOT, ROLE_USER, TEXT_LIMIT, ChatLog
+from stellar.core.chatlog import AT_LIMIT, QUOTE_LIMIT, ROLE_BOT, ROLE_USER, TEXT_LIMIT, ChatLog
 from stellar.core.contracts import RequestContext
 from stellar.webui import server as console
 
@@ -91,10 +91,36 @@ def test_long_text_and_many_images_are_clipped() -> None:
     assert len(entry["images"]) <= 8
 
 
+def test_quoted_and_at_are_trimmed() -> None:
+    log = ChatLog(capacity=3)
+    entry = log.append(
+        "g-1",
+        ROLE_USER,
+        text="广东哪有雪",
+        at=[f"人{index}" for index in range(AT_LIMIT + 4)],
+        quoted={"sender": "雾中灯火", "text": "引" * (QUOTE_LIMIT + 80), "images": 2, "kind": "message"},
+    )
+    assert entry is not None
+    assert entry["at"] == [f"人{index}" for index in range(AT_LIMIT)]
+    assert entry["quoted"]["text"].startswith("引" * 50)
+    assert len(entry["quoted"]["text"]) < QUOTE_LIMIT + 20
+    assert entry["quoted"]["images"] == 2
+
+
 def test_archive_round_trips_across_instances(work_dir: Path) -> None:
     path = work_dir / "chat-log.jsonl"
     log = ChatLog(capacity=10, path=path)
-    log.append("g-1", ROLE_USER, text="昨晚聊到深渊", name="博士", user_id="u-1", voice=True)
+    log.append(
+        "g-1",
+        ROLE_USER,
+        text="昨晚聊到深渊",
+        name="博士",
+        user_id="u-1",
+        voice=True,
+        admin=True,
+        at=["雾中灯火"],
+        quoted={"sender": "雾中灯火", "text": "（在学校的时候经常放假了才下雪）", "images": 0, "kind": "message"},
+    )
     log.append(
         "g-1",
         ROLE_BOT,
@@ -109,6 +135,12 @@ def test_archive_round_trips_across_instances(work_dir: Path) -> None:
     items, _ = reopened.history("g-1")
     assert [item["text"] for item in items] == ["昨晚聊到深渊", "我记得"]
     assert items[0]["voice"] is True
+    # @、引用块与管理员标记不是正文的一部分，必须单独落盘，否则重启后聊天窗口只剩裸话
+    assert items[0]["at"] == ["雾中灯火"]
+    assert items[0]["quoted"]["sender"] == "雾中灯火"
+    assert items[0]["quoted"]["kind"] == "message"
+    assert items[0]["admin"] is True
+    assert items[1]["quoted"] is None and items[1]["at"] == []
     assert items[1]["role"] == ROLE_BOT
     assert items[1]["images"] == ["https://example.test/a.png"]
     # 记录 id 要一起落盘：重启之后聊天窗口里的气泡还得能点开详情

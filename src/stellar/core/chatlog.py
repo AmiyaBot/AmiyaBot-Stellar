@@ -33,6 +33,10 @@ _log = get_logger(stage="chatlog")
 # 单条消息的正文上限：一段完整回答可能上千字，记录不是归档，够看清内容即可
 TEXT_LIMIT = 2_000
 NAME_LIMIT = 64
+# 被引用消息的正文：QQ 里只铺两行，存多了也没地方显示
+QUOTE_LIMIT = 200
+# 一条消息最多留几个被 @ 的人：连 @ 十几个的场景极少，截断比存全表更划算
+AT_LIMIT = 6
 # 一条消息最多留几张图：群里连发十几张截图时，全都塞进页面只会把窗口撑爆
 IMAGE_LIMIT = 6
 
@@ -42,6 +46,28 @@ ROLE_BOT = "bot"
 # 取不到昵称时的兜底显示名（前端直接展示，不再二次判断）
 NAME_FALLBACK_USER = "某人"
 NAME_FALLBACK_BOT = "机器人"
+
+
+def _quoted_of(quoted: dict[str, Any] | None) -> dict[str, Any] | None:
+    """把一条被引用消息压成展示用的四元组；没有内容就返回 ``None``。
+
+    只留发信人、正文前 200 字、图片张数与引用类型（单条消息 / 聊天记录）：
+    聊天窗口要复刻 QQ 那个小方块，不需要把整段被引用内容搬一遍。
+    """
+    if not isinstance(quoted, dict):
+        return None
+    sender = clip(str(quoted.get("sender") or ""), NAME_LIMIT)
+    body = clip(str(quoted.get("text") or ""), QUOTE_LIMIT)
+    raw_images = quoted.get("images")
+    images = max(0, int(raw_images)) if isinstance(raw_images, int | float) else 0
+    if not sender and not body.strip() and not images:
+        return None
+    return {
+        "sender": sender,
+        "text": body,
+        "images": images,
+        "kind": clip(str(quoted.get("kind") or ""), 16),
+    }
 
 
 class ChatLog:
@@ -136,11 +162,17 @@ class ChatLog:
         voice: bool = False,
         sticker: bool = False,
         record: str = "",
+        at: Sequence[str] = (),
+        quoted: dict[str, Any] | None = None,
+        admin: bool = False,
     ) -> dict[str, Any] | None:
         """记一条消息；关闭记录、群为空或没有任何内容时返回 ``None``。
 
         ``record`` 是这次发言对应的回复记录 id（机器人消息才有）：控制台按它
         打开抽屉里的链路详情。记录关闭时为空，气泡也就不该可点。
+
+        ``at`` / ``quoted`` / ``admin`` 是「文字以外的元素」：QQ 的正文里 @ 标记
+        与被引用块是独立字段，不发出来的话，聊天窗口只剩一句裸话。
 
         内部异常一律降级为「这条不记」：调用方在收发消息的路径上，记录不能反过来
         把一条正常消息打断。
@@ -162,6 +194,9 @@ class ChatLog:
                 voice=voice,
                 sticker=sticker,
                 record=record,
+                at=[clip(str(item).strip(), NAME_LIMIT) for item in at if str(item).strip()][:AT_LIMIT],
+                quoted=_quoted_of(quoted),
+                admin=admin,
             )
         except Exception as exc:  # 记录是旁路
             _log.debug(f"chat append skipped err={type(exc).__name__}: {exc}")
@@ -198,6 +233,9 @@ class ChatLog:
         voice: bool,
         sticker: bool,
         record: str,
+        at: list[str],
+        quoted: dict[str, Any] | None,
+        admin: bool,
     ) -> dict[str, Any]:
         is_bot = role == ROLE_BOT
         with self._lock:
@@ -215,6 +253,9 @@ class ChatLog:
                 "voice": bool(voice),
                 "sticker": bool(sticker),
                 "record": clip(record or "", NAME_LIMIT),
+                "at": at,
+                "quoted": quoted,
+                "admin": bool(admin),
             }
             bucket = self._items.get(group)
             if bucket is None:
@@ -319,6 +360,9 @@ class ChatLog:
                 bucket = deque(maxlen=max(1, self.capacity))
                 self._items[group] = bucket
             item.setdefault("record", "")
+            item.setdefault("at", [])
+            item.setdefault("quoted", None)
+            item.setdefault("admin", False)
             bucket.append(item)
             self._seq = max(self._seq, seq)
         total = sum(len(bucket) for bucket in self._items.values())

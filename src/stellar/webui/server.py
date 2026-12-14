@@ -13,8 +13,9 @@
    ``config.yaml`` 里那些「为什么是这个数」的注释一行都不能少。
 3. **默认不可裸奔**：只监听得懂的口令或环回地址；非环回地址没有口令时，
    ``loader`` 直接拒绝启动，而不是等到被人改掉凭据才发现。
-4. **唯一出站请求**是「测试连接」：发一次最小补全，走标准库 ``urllib``，
-   并按代理开关显式决定走不走代理（见 :mod:`stellar.webui.probe`）。
+4. **出站请求只有两类**：配置页的「测试连接」（发一次最小补全，见
+   :mod:`stellar.webui.probe`）与群聊图片代理（只允许 QQ 图床域名，见
+   :mod:`stellar.webui.chat_image`）。两者都走标准库 ``urllib``。
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ from stellar.core.billing import BillingStore, day_of
 from stellar.core.chatlog import ChatLog
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger
+from stellar.webui.chat_image import fetch_image
 from stellar.webui.groups_api import (
     _ambient_from_raw as _ambient_from_raw,
 )
@@ -1188,6 +1190,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _chat_image(self, query: dict[str, list[str]]) -> None:
+        """代理 QQ 图床的一张图：防盗链与 https 页面里的 http 链接都靠它消掉。"""
+        status, body, mime = fetch_image((query.get("url") or [""])[0])
+        if status != HTTPStatus.OK or not body:
+            self._json(status, {"ok": False, "message": "图片取不到（可能已过期，或不是 QQ 图床域名）"})
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        # 签名链接会过期，一天内通常仍有效；缓存住能省掉来回滚动时的重复拉取
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _sticker_binary(self, sticker_id: str = "", *, export: bool = False) -> None:
         source = self.state.stickers
         if source is None or (not export and not _STICKER_ID.fullmatch(sticker_id)):
@@ -1339,6 +1357,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, self.state.group_membership(ids))
         elif route == "/api/groups/chat":
             self._json(HTTPStatus.OK, self.state.group_chat(query))
+        elif route == "/api/groups/chat/image":
+            self._chat_image(query)
         elif route == "/api/group-names":
             raw_ids = (query.get("ids") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:50]
