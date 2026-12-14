@@ -1442,6 +1442,8 @@
                               <span v-if="msg.voice" class="gm-chat-tag">语音</span>
                               <span v-if="msg.sticker" class="gm-chat-tag">表情</span>
                               <span v-for="name in msg.at" :key="name" class="gm-chat-at">@{{ atLabel(name) }}</span>
+                              <!-- @ 机器人自己：平台不把它放进 mentions，名字由网关单独补 -->
+                              <span v-if="msg.at_bot" class="gm-chat-at is-self">@{{ msg.at_bot }}</span>
                               <span v-if="chatText(msg.text)" class="gm-chat-text">{{ chatText(msg.text) }}</span>
                               <div v-if="msg.images && msg.images.length" class="gm-chat-images">
                                 <template v-for="(url, imageIndex) in msg.images" :key="imageIndex">

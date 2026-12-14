@@ -47,7 +47,7 @@ from stellar.conversation.trigger import (
     classify,
 )
 from stellar.core.chatlog import ROLE_USER, ChatLog
-from stellar.core.contracts import RequestContext
+from stellar.core.contracts import PLACEHOLDER_TEXTS, RequestContext
 from stellar.core.errors import StellarError
 from stellar.core.logging import get_logger
 from stellar.integrations.qq.chain import KEYBOARD_SUPPORTED
@@ -144,19 +144,38 @@ class QQBotGateway:
             _log.debug(f"group behavior cfg failed err={type(exc).__name__}: {exc}")
             return None
 
-    def _record_chat(self, ctx: RequestContext) -> None:
-        """把收到的群消息抄进聊天记录（旁路：记录坏了不能影响这一条消息）。"""
+    def _bot_at_name(self, group_id: str) -> str:
+        """该群生效的机器人显示名（与 ChatLogChannel 写发言名用的是同一份配置）。"""
+        cfg = None
+        if self._ambient_cfg_of is not None and group_id:
+            try:
+                cfg = self._ambient_cfg_of(group_id)
+            except Exception as exc:  # 覆盖读失败退回全局值，聊天记录不能因此没有名字
+                _log.debug(f"bot at name cfg failed err={type(exc).__name__}: {exc}")
+        names = getattr(cfg or self._settings.behavior.ambient, "names", None) or []
+        return str(names[0]).strip() if names else ""
+
+    def _record_chat(self, ctx: RequestContext, *, at_bot: bool = False) -> None:
+        """把收到的群消息抄进聊天记录（旁路：记录坏了不能影响这一条消息）。
+
+        ``at_bot`` 表示这条消息 @ 了机器人自己：平台按官方行为把机器人从
+        ``mentions`` 里排除，框架的 ``at_target`` 因此永远不含它——不单独补一个
+        名字，聊天窗口里就会出现「@别人显示、@机器人不显示」。
+        """
         log = self._chatlog
         if log is None or ctx.channel != "group" or not ctx.channel_id:
             return
         try:
+            # 占位标记（只 @ 不说话 / 纯语音 / 纯表情）是写给模型看的，不是用户打的字：
+            # 聊天窗口用 @ chip、语音与表情标签表达，原样铺出来只会像一串括号乱码。
+            body = "" if ctx.text in PLACEHOLDER_TEXTS else ctx.text
             # 合并转发在平台侧是**正文里的一段序列化**：直接铺出来就是一坨方括号，
             # 拆成条目后前端画卡片 + 弹窗
-            forward = parse_forward(ctx.text)
+            forward = parse_forward(body)
             log.append(
                 ctx.channel_id,
                 ROLE_USER,
-                text="" if forward else ctx.text,
+                text="" if forward else body,
                 forward=forward,
                 name=ctx.nickname or "",
                 user_id=ctx.user_id,
@@ -164,6 +183,7 @@ class QQBotGateway:
                 voice=ctx.has_voice,
                 admin=ctx.is_admin,
                 at=ctx.at_target,
+                at_bot=self._bot_at_name(ctx.channel_id) if at_bot else "",
                 # 引用块与 @ 是正文之外的独立字段，不带上聊天窗口就只剩一句裸话
                 quoted={
                     "sender": ctx.quoted_sender,
@@ -363,7 +383,11 @@ class QQBotGateway:
 
             # 聊天记录：drop 档已在上面返回，ignore 档（接收但不回应）照记——
             # 那句话确实出现在群里，聊天窗口不该缺一段。
-            self._record_chat(context)
+            # @ 机器人时补上它自己的名字：框架的 at_target 按设计不含机器人。
+            self._record_chat(
+                context,
+                at_bot=trigger == TRIGGER_MENTION and bool(getattr(data, "is_at", False)),
+            )
 
             # 群风格采样搭的是「接收群消息」这条通路：ambient.enabled=false 时
             # 非 @ 消息在 classify 就判 ignore，只剩 @ 与叫名字的能进样本。

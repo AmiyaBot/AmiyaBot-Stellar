@@ -187,6 +187,7 @@ class ChatLog:
         sticker: bool = False,
         record: str = "",
         at: Sequence[str] = (),
+        at_bot: str = "",
         quoted: dict[str, Any] | None = None,
         admin: bool = False,
         forward: Sequence[dict[str, Any]] | None = None,
@@ -198,6 +199,8 @@ class ChatLog:
 
         ``at`` / ``quoted`` / ``admin`` 是「文字以外的元素」：QQ 的正文里 @ 标记
         与被引用块是独立字段，不发出来的话，聊天窗口只剩一句裸话。
+        ``at_bot`` 是「@ 了机器人自己」时的显示名——平台把机器人从 mentions 里
+        排除了（``at`` 永远不含它），不单独给一个字段，聊天窗口就看不到 @我。
         ``forward`` 是合并转发拆出来的条目（谁说了什么、几张图）：聊天窗口把它画成
         卡片，点开是一个只读的聊天弹窗，而不是把序列化正文原样铺在气泡里。
 
@@ -210,7 +213,9 @@ class ChatLog:
             body = clip(text or "", TEXT_LIMIT)
             shots = short_urls([str(url) for url in images if url], IMAGE_LIMIT)
             forwards = _forward_of(forward)
-            if not body.strip() and not shots and not voice and not sticker and not forwards:
+            bot_at = clip(str(at_bot or "").strip(), NAME_LIMIT)
+            # 只 @ 机器人不说话也是一条消息：正文为空，但 @ 本身就是内容
+            if not body.strip() and not shots and not voice and not sticker and not forwards and not bot_at:
                 return None
             return self._append(
                 group,
@@ -223,6 +228,7 @@ class ChatLog:
                 sticker=sticker,
                 record=record,
                 at=[clip(str(item).strip(), NAME_LIMIT) for item in at if str(item).strip()][:AT_LIMIT],
+                at_bot=bot_at,
                 quoted=_quoted_of(quoted),
                 admin=admin,
                 forward=forwards,
@@ -263,6 +269,7 @@ class ChatLog:
         sticker: bool,
         record: str,
         at: list[str],
+        at_bot: str,
         quoted: dict[str, Any] | None,
         admin: bool,
         forward: list[dict[str, Any]],
@@ -284,6 +291,7 @@ class ChatLog:
                 "sticker": bool(sticker),
                 "record": clip(record or "", NAME_LIMIT),
                 "at": at,
+                "at_bot": at_bot,
                 "quoted": quoted,
                 "admin": bool(admin),
                 "forward": forward,
@@ -405,6 +413,7 @@ class ChatLog:
                 self._items[group] = bucket
             item.setdefault("record", "")
             item.setdefault("at", [])
+            item.setdefault("at_bot", "")
             item.setdefault("quoted", None)
             item.setdefault("admin", False)
             item.setdefault("forward", [])

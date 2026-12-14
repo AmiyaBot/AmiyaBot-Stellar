@@ -162,6 +162,31 @@ def test_quoted_and_at_are_trimmed() -> None:
     assert entry["quoted"]["images"] == 2
 
 
+def test_bot_at_name_is_kept_apart_from_member_mentions(work_dir: Path) -> None:
+    """@ 机器人时平台不给 mentions：名字要单独落盘，重启后聊天窗口仍有这个 chip。"""
+    path = work_dir / "chat-at-bot.jsonl"
+    log = ChatLog(capacity=5, path=path)
+    entry = log.append(
+        "g-1",
+        ROLE_USER,
+        text="这关怎么打",
+        name="博士",
+        user_id="u1",
+        at=["MEMBER-1"],
+        at_bot="阿米娅",
+    )
+    assert entry is not None
+    assert entry["at"] == ["MEMBER-1"], "普通 @ 的人不受影响"
+    assert entry["at_bot"] == "阿米娅"
+    log.close()
+
+    reopened = ChatLog(capacity=5, path=path)
+    items, _ = reopened.history("g-1")
+    assert items[0]["at_bot"] == "阿米娅"
+    assert items[0]["at"] == ["MEMBER-1"]
+    reopened.close()
+
+
 def test_archive_round_trips_across_instances(work_dir: Path) -> None:
     path = work_dir / "chat-log.jsonl"
     log = ChatLog(capacity=10, path=path)

@@ -40,6 +40,10 @@ STICKER_ONLY_TEXT = "〔表情〕"
 # 只引用了机器人自己的一条消息、没写别的：引用内容在 quoted_* 里，正文用这个顶替。
 QUOTED_SELF_TEXT = "（引用了你上一条消息）"
 
+# 以上都是**给模型看的**占位标记，不是用户真的打了这些字。
+# 控制台的聊天窗口按 @ / 语音 / 表情 / 引用块各自渲染，原样显示这串括号反而像乱码。
+PLACEHOLDER_TEXTS = frozenset({AT_ONLY_TEXT, VOICE_ONLY_TEXT, STICKER_ONLY_TEXT, QUOTED_SELF_TEXT})
+
 # 内置 web 工具（搜索/抓取）在工具注册表里的「服务端」名。
 #
 # 它们不走 MCP，但工具链把「服务端 + 工具名」当作唯一标识（命名去重、超时表、
