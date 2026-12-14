@@ -737,6 +737,7 @@ VIDEO = Section(
     title="视频理解",
     fields=(
         Field("enabled", "启用视频理解"),
+        Field("profile", "理解模型", kind="select", options_from="profiles", dropdown=True),
         Field("max_duration_s", "视频档时长上限", kind="int", min=1, step=60, unit="秒"),
         Field(
             "inline_max_bytes",

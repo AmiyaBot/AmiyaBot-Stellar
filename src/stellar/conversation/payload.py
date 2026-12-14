@@ -48,6 +48,36 @@ def extract_voice(data: Any) -> tuple[str, str]:
     return url, asr
 
 
+_QUOTED_MAX_VIDEOS = 2
+
+
+def extract_video_urls(data: Any) -> list[str]:
+    """从框架消息里取出直发视频 URL（读 ``data.video`` 与顶层 ``attachments``），最多 2 条。"""
+    urls: list[str] = []
+
+    def add(raw_url: Any) -> None:
+        url = str(raw_url or "").strip()
+        if url and url not in urls and len(urls) < _QUOTED_MAX_VIDEOS:
+            urls.append(url)
+
+    raw = getattr(data, "video", None)
+    if isinstance(raw, str):
+        add(raw)
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            add(item if isinstance(item, str) else getattr(item, "url", ""))
+
+    payload = data if isinstance(data, dict) else getattr(data, "message", None)
+    if isinstance(payload, dict):
+        for attachment in payload.get("attachments") or []:
+            if not isinstance(attachment, dict):
+                continue
+            if str(attachment.get("content_type") or "").lower().startswith("video"):
+                add(attachment.get("url"))
+
+    return urls
+
+
 def extract_image_urls(data: Any) -> list[str]:
     """从框架消息里取出图片 URL（只取字符串，不下载）。
 
@@ -252,9 +282,11 @@ def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
 
     own_text = compact_card_text(str(payload.get("content") or "").strip())
     own_images = set(extract_image_urls(data))
+    own_videos = set(extract_video_urls(data))
 
     texts: list[str] = []
     images: list[str] = []
+    videos: list[str] = []
     sender = ""
     kind = "message"
 
@@ -269,11 +301,16 @@ def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
         for attachment in item.get("attachments") or []:
             if not isinstance(attachment, dict):
                 continue
-            if not str(attachment.get("content_type") or "").startswith("image"):
-                continue
+            ctype = str(attachment.get("content_type") or "").lower()
             url = str(attachment.get("url") or "").strip()
-            if url and url not in own_images and url not in images:
-                images.append(url)
+            if not url:
+                continue
+            if ctype.startswith("image"):
+                if url not in own_images and url not in images:
+                    images.append(url)
+            elif ctype.startswith("video"):
+                if url not in own_videos and url not in videos and len(videos) < _QUOTED_MAX_VIDEOS:
+                    videos.append(url)
 
         if not texts:
             ark = _ark_text(item.get("ark_data"))
@@ -288,12 +325,23 @@ def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
     if kind == "record":
         sender = ""
 
-    text = "\n".join(texts).strip()
+    body_text = "\n".join(texts).strip()
+    video_lines = [f"[视频附件] {url}" for url in videos if url not in body_text]
     limit = _QUOTED_RECORD_MAX_CHARS if kind == "record" else _QUOTED_MAX_CHARS
-    if len(text) > limit:
-        # 明说「已截断」：只加一个省略号，模型会以为自己看到了完整对话，
-        # 然后基于残缺上下文下结论——这比看不到更糟。
-        text = text[:limit].rstrip() + "…（引用内容过长，已截断）"
+
+    if not video_lines:
+        text = body_text
+        if len(text) > limit:
+            # 明说「已截断」：只加一个省略号，模型会以为自己看到了完整对话，
+            # 然后基于残缺上下文下结论——这比看不到更糟。
+            text = text[:limit].rstrip() + "…（引用内容过长，已截断）"
+    else:
+        video_block = "\n".join(video_lines)
+        if body_text:
+            room = max(0, limit - len(video_block) - 16)
+            if len(body_text) > room:
+                body_text = (body_text[:room].rstrip() + "…（部分文字已截断）") if room > 0 else ""
+        text = f"{body_text}\n{video_block}".strip() if body_text else video_block
 
     return text, images[:_QUOTED_MAX_IMAGES], sender, kind
 
@@ -347,6 +395,7 @@ __all__ = [
     "extract_card_text",
     "extract_faces",
     "extract_image_urls",
+    "extract_video_urls",
     "extract_voice",
     "format_quoted",
     "parse_quoted",

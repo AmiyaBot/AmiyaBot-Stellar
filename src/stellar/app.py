@@ -97,6 +97,7 @@ class AppContext:
     retired: list[ModelClient] = field(default_factory=list)
     stickers: StickerService | None = None
     sticker_llm: ModelClient | None = None
+    video_llm: ModelClient | None = None
     billing: BillingStore | None = None
 
     async def aclose(self) -> None:
@@ -184,6 +185,18 @@ def _build_sticker_llm(settings: Settings, billing: BillingStore | None = None) 
         "timeout_s": cfg.learn_timeout_s,
     })
     return _build_llm(draft, billing=billing) if billing is not None else _build_llm(draft)
+
+
+def _build_video_llm(settings: Settings, billing: BillingStore | None = None) -> ModelClient | None:
+    """视频理解模型客户端：配了 ``video.profile`` 时建独立客户端，留空则返回 ``None``（沿用会话模型）。"""
+    profile_id = (settings.behavior.video.profile or "").strip()
+    if not profile_id:
+        return None
+    if settings.profile_of(profile_id) is None:
+        get_logger(stage="video").warning(f"video profile missing id={profile_id}, falling back to session model")
+        return None
+    cfg = settings.resolve_llm(profile_id)
+    return _build_llm(cfg, billing=billing) if billing is not None else _build_llm(cfg)
 
 
 def _build_tts(
@@ -311,8 +324,13 @@ async def assemble(
     default_llm_cfg = settings.default_llm()
     llm = _build_llm(default_llm_cfg, billing=billing)
     pool_holder: list[AgentPool | None] = [None]
+    video_llm = _build_video_llm(settings, billing=billing) if billing is not None else _build_video_llm(settings)
+    video_llm_holder: list[ModelClient | None] = [video_llm]
 
     def _resolve_video_llm():
+        dedicated = video_llm_holder[0]
+        if dedicated is not None:
+            return dedicated
         pool = pool_holder[0]
         if pool is None:
             return llm
@@ -326,8 +344,9 @@ async def assemble(
     )
     extras.append(video_session)
     if behavior.video.enabled:
+        profile_label = settings.profile_name(behavior.video.profile) if behavior.video.profile else "session"
         log.info(
-            f"video tools on max_duration={behavior.video.max_duration_s}s "
+            f"video tools on profile={profile_label} max_duration={behavior.video.max_duration_s}s "
             f"inline_max={behavior.video.inline_max_bytes}B audio_max={behavior.video.audio_max_bytes}B "
             f"timeout={behavior.video.timeout_s:g}s"
         )
@@ -396,6 +415,8 @@ async def assemble(
     wanted = set(settings.profiles.presets_in_use())
     profile_agents: dict[str, Agent] = {}
     llm_clients: list[ModelClient] = [llm]
+    if video_llm is not None:
+        llm_clients.append(video_llm)
     profile_names: dict[str, str] = {"": settings.profile_name("")}
     for item in settings.profiles.items:
         if item.id not in wanted:
@@ -634,6 +655,7 @@ async def assemble(
         prefetcher=prefetcher,
         stickers=stickers,
         sticker_llm=sticker_llm,
+        video_llm=video_llm,
         billing=billing,
     )
 
@@ -696,7 +718,7 @@ async def hot_reload(context: AppContext, fresh: Settings) -> ReloadResult:
     if "web" in plan.rebuild:
         await _rebuild_web(context)
         rebuilt.append("web")
-    if "video" in plan.rebuild:
+    if {"llm", "profiles", "video"}.intersection(plan.rebuild):
         await _rebuild_video(context)
         rebuilt.append("video")
     if "logging.level" in plan.hot:
@@ -886,11 +908,28 @@ async def _rebuild_web(context: AppContext) -> None:
 
 
 async def _rebuild_video(context: AppContext) -> None:
-    """替换视频理解会话；MCP 与联网会话不动。"""
+    """替换视频理解模型与会话；MCP 与联网会话不动。"""
     cfg = context.settings.behavior.video
     store = getattr(context, "group_config", None)
+    billing = getattr(context, "billing", None)
+    client = (
+        _build_video_llm(context.settings, billing=billing)
+        if billing is not None
+        else _build_video_llm(context.settings)
+    )
+    previous = getattr(context, "video_llm", None)
+    context.video_llm = client
+    if client is not None:
+        context.llms.append(client)
+    if previous is not None:
+        if previous in context.llms:
+            context.llms.remove(previous)
+        context.retired.append(previous)
 
     def _resolve_video_llm():
+        dedicated = getattr(context, "video_llm", None)
+        if dedicated is not None:
+            return dedicated
         ctx = tool_context_now()
         return context.agents.resolve(ctx.channel, ctx.channel_id).agent.llm
 
@@ -911,6 +950,7 @@ async def _rebuild_video(context: AppContext) -> None:
     )
     for agent in (context.agent, *context.agents.agents.values()):
         agent.server_timeouts = dict(timeouts)
+    await _drain_retired(context)
 
 
 async def _close_if_possible(target: Any) -> None:

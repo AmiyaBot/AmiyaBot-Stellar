@@ -13,6 +13,7 @@ profiles.items[]        模型预设：provider / model / key / 温度 / 思考�
               └── join_prefilter  接话前判断「要不要开口」
 
 stickers.learn_profile  表情包打标：全局唯一，不进角色组合、不跟群换
+video.profile           视频理解：全局唯一，留空则沿用当前会话模型
 
 profiles.active         默认组合：未绑定群 + 全部后台调用用它
 profiles.bindings[]     群 → 一套组合，只替换该群的 chat；失败由默认模型接手
@@ -67,7 +68,7 @@ profiles:
 - `active` 是进程级的：未绑定群的对话与接话预筛都从它取值，不能按群区分。
 - 默认模型只有一处：`llm` 段。模型预设**不能**当默认——它们只被角色组合和群绑定消费。
 - 群绑定只替换 `chat`：后台角色是进程级资源，不跟着群走。
-- 表情包打标不进组合：固定读 `stickers.learn_profile`（在「系统配置 → 表情包」里选模型预设）；
+- 表情包打标与视频理解不进组合：分别固定读 `stickers.learn_profile` 与 `video.profile`（在「系统配置」对应卡片选模型预设，`video.profile` 留空时沿用当前会话模型）；
   组合里写 `sticker_learn` 会被忽略。
 - 旧写法（`default` / `roles` / `bindings[].profiles`）读进来会折成组合，行为不变：
   `default` 与 `roles` 合成一套「原有配置」，群绑的模型预设各折成一套只含 `chat` 的组合。

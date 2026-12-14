@@ -18,8 +18,19 @@ import httpx2
 import pytest
 
 from stellar.agent import Agent, PromptBuilder
-from stellar.config import AgentConfig, BehaviorConfig, BotConfig, LLMConfig, VideoConfig
-from stellar.conversation.payload import parse_quoted
+from stellar.app import _build_video_llm
+from stellar.config import (
+    AgentConfig,
+    BehaviorConfig,
+    BotConfig,
+    LLMConfig,
+    LLMProfile,
+    ProfilesSection,
+    Secrets,
+    Settings,
+    VideoConfig,
+)
+from stellar.conversation.payload import extract_video_urls, parse_quoted
 from stellar.conversation.trigger import (
     TRIGGER_AMBIENT,
     TRIGGER_IGNORE,
@@ -42,8 +53,11 @@ from stellar.integrations.video import (
     VideoDigestClient,
     VideoRef,
     VideoToolSession,
+    direct_video_cache_key,
     estimate_stream_bytes,
+    extract_aid_and_part,
     extract_bvid_and_part,
+    is_direct_video_url,
     is_valid_bvid,
     normalize_media_url,
     normalize_title,
@@ -757,7 +771,8 @@ def test_video_config_has_no_model_fields_and_warns_timeout(caplog: pytest.LogCa
     from stellar.config.loader import check_group_behavior
 
     fields = set(VideoConfig.model_fields)
-    assert not (fields & {"model", "profile", "api_key", "vision_model"})
+    assert "profile" in fields
+    assert not (fields & {"model", "api_key", "vision_model", "provider"})
 
     with caplog.at_level(logging.WARNING, logger="stellar"):
         bad = check_group_behavior(
@@ -766,6 +781,206 @@ def test_video_config_has_no_model_fields_and_warns_timeout(caplog: pytest.LogCa
         )
     assert bad == []
     assert any("video.timeout_s" in rec.message for rec in caplog.records)
+
+
+async def test_bili2233_multi_hop_av_link_and_trailing_tag_match(tmp_path: Path) -> None:
+    assert extract_aid_and_part("https://www.bilibili.com/video/av170001?p=2") == (170001, 2)
+    assert normalize_title(
+        "《赛博朋克:边缘配送》小子，你太依赖使俺胃舒坦了【AI整活放映厅】",
+        strip_trailing_tag=True,
+    ) == "《赛博朋克:边缘配送》小子,你太依赖使俺胃舒坦了"
+
+    llm = FakeLLMClient([text_response("av号总结"), text_response("活动标签总结")])
+    http = _make_mock_client(
+        {
+            "https://bili2233.cn/hop1": lambda _req: httpx2.Response(
+                302, headers={"Location": "https://b23.tv/hop2"}
+            ),
+            "https://b23.tv/hop2": lambda _req: httpx2.Response(
+                302, headers={"Location": "https://www.bilibili.com/video/av170001?p=2"}
+            ),
+            "https://b23.tv/badhop": lambda _req: httpx2.Response(
+                302, headers={"Location": "https://bili2233.cn/badhop2"}
+            ),
+            "https://bili2233.cn/badhop2": lambda _req: httpx2.Response(
+                302, headers={"Location": "http://127.0.0.1:8080/evil"}
+            ),
+            "https://api.bilibili.com/x/web-interface/wbi/search/type": lambda _req: httpx2.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "result": [
+                            {
+                                "bvid": SAMPLE_BV,
+                                "title": (
+                                    '《<em class="keyword">赛博朋克</em>:边缘配送》'
+                                    "小子，你太依赖使俺胃舒坦了【AI整活放映厅】"
+                                ),
+                            }
+                        ]
+                    },
+                },
+            ),
+            "https://api.bilibili.com/x/web-interface/view": lambda req: httpx2.Response(
+                200,
+                json=_view_payload(
+                    bvid=SAMPLE_BV,
+                    pages=[
+                        {"cid": 1001, "part": "P1", "duration": 60},
+                        {"cid": 2002, "part": "P2", "duration": 80},
+                    ],
+                ),
+            ),
+            "https://api.bilibili.com/x/player/playurl": lambda _req: httpx2.Response(
+                200,
+                json={"code": 0, "data": {"durl": [{"url": "https://upos.bilivideo.com/v.mp4", "size": 64}]}},
+            ),
+            "https://upos.bilivideo.com/v.mp4": lambda _req: httpx2.Response(
+                200, content=b"mp4", headers={"content-type": "video/mp4"}
+            ),
+        }
+    )
+    client = VideoDigestClient(VideoConfig(), lambda: llm, http_client=http, cache=VideoCache(tmp_path / "m"))
+
+    res_av = await client.digest("https://bili2233.cn/hop1")
+    assert res_av.is_error is False
+    assert "第 2 / 2 P" in res_av.text
+    assert "av号总结" in res_av.text
+
+    res_bad = await client.digest("https://b23.tv/badhop")
+    assert res_bad.is_error is True
+    assert "白名单" in res_bad.text
+
+    res_tag = await client.digest(
+        "[卡片消息] 小程序\nsource: 哔哩哔哩\ntitle: 《赛博朋克:边缘配送》小子，你太依赖使俺胃舒坦了"
+    )
+    assert res_tag.is_error is False
+    assert "活动标签总结" in res_tag.text
+
+
+def test_qq_direct_and_quoted_video_extraction() -> None:
+    qq_vurl = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=EhQ1234567890&rkey=xyz"
+    assert is_direct_video_url(qq_vurl) is True
+    assert direct_video_cache_key(qq_vurl).startswith("qq_")
+
+    standalone = SimpleNamespace(
+        text="",
+        video=qq_vurl,
+        is_at=False,
+        is_direct=False,
+        is_self=False,
+        guild_id="",
+        channel_id="g1",
+        user_id="u1",
+        nickname="群友",
+        image=[],
+        message={"content": "", "attachments": [{"content_type": "video/mp4", "url": qq_vurl}]},
+    )
+    assert extract_video_urls(standalone) == [qq_vurl]
+    from stellar.config import AmbientConfig
+
+    trig = classify(standalone, BotConfig(), AmbientConfig(enabled=True))
+    assert trig == TRIGGER_AMBIENT
+    ctx = build_context(standalone, BotConfig(), trig)
+    assert ctx is not None
+    assert f"[视频附件] {qq_vurl}" in ctx.text
+
+    quoted = SimpleNamespace(
+        message={
+            "content": "省流",
+            "msg_elements": [
+                {
+                    "message_type": 103,
+                    "content": "甲" * 300,
+                    "attachments": [{"content_type": "video/mp4", "url": qq_vurl}],
+                }
+            ],
+        },
+        image=[],
+    )
+    qtext, qimages, _, _ = parse_quoted(quoted)
+    assert qimages == []
+    assert f"[视频附件] {qq_vurl}" in qtext
+
+
+async def test_direct_qq_video_digest_cache_and_limits(tmp_path: Path) -> None:
+    qq_vurl = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=EhQabc&rkey=1"
+    qq_big = "https://njc-download.ftn.qq.com/ftn_handler/abc?fileid=big"
+    seen_referer: list[str] = []
+
+    def _qq_ok(req: httpx2.Request) -> httpx2.Response:
+        seen_referer.append(req.headers.get("referer", ""))
+        return httpx2.Response(200, content=b"mp4data", headers={"content-type": "video/mp4"})
+
+    llm = FakeLLMClient([text_response("直发视频讲了一件事")])
+    http = _make_mock_client(
+        {
+            "https://multimedia.nt.qq.com.cn/download": _qq_ok,
+            "https://njc-download.ftn.qq.com/ftn_handler": lambda _req: httpx2.Response(
+                200, content=b"x" * 150_000, headers={"content-type": "video/mp4"}
+            ),
+        }
+    )
+    cfg = VideoConfig(inline_max_bytes=100_000)
+    client = VideoDigestClient(cfg, lambda: llm, http_client=http, cache=VideoCache(tmp_path / "qqv"))
+
+    res1 = await client.digest(f"[视频附件] {qq_vurl}")
+    assert res1.is_error is False
+    assert "直发视频讲了一件事" in res1.text
+    assert seen_referer == [""]  # QQ 下载不带 B 站 Referer
+
+    # 缓存命中不重下不重调
+    res2 = await client.digest(qq_vurl)
+    assert res2.text == res1.text
+    assert llm.call_count == 1
+
+    # 超大直发视频返回可读提示
+    res_big = await client.digest(qq_big)
+    assert res_big.is_error is False
+    assert "超过大小上限" in res_big.text
+
+    # 非白名单直链拒绝
+    res_evil = await client.digest("https://evil.example.com/a.mp4")
+    assert res_evil.is_error is True
+    assert "白名单" in res_evil.text
+
+
+async def test_build_video_llm_profile_selection() -> None:
+    base = Settings(
+        secrets=Secrets(qq_appid="1", qq_client_secret="sec"),
+        behavior=BehaviorConfig(
+            llm=LLMConfig(api_key="k1", model="deepseek-flash"),
+            video=VideoConfig(profile=""),
+        ),
+        profiles=ProfilesSection(
+            items=[
+                LLMProfile(
+                    id="p3",
+                    name="AstraFlow",
+                    llm=LLMConfig(provider="astraflow_gemini", api_key="k2", model="gemini-3.8-flash"),
+                )
+            ]
+        ),
+    )
+    assert _build_video_llm(base) is None
+
+    with_profile = Settings(
+        secrets=base.secrets,
+        behavior=BehaviorConfig(llm=base.behavior.llm, video=VideoConfig(profile="p3")),
+        profiles=base.profiles,
+    )
+    client = _build_video_llm(with_profile)
+    assert client is not None
+    assert client.model == "gemini-3.8-flash"
+    await client.aclose()
+
+    missing = Settings(
+        secrets=base.secrets,
+        behavior=BehaviorConfig(llm=base.behavior.llm, video=VideoConfig(profile="ghost")),
+        profiles=base.profiles,
+    )
+    assert _build_video_llm(missing) is None
 
 
 @pytest.mark.integration

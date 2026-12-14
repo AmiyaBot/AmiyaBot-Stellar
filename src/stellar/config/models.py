@@ -1201,9 +1201,14 @@ class WebSearchConfig(BaseModel):
 
 
 class VideoConfig(BaseModel):
-    """视频理解（``video`` 段）：只放行为参数，用哪个模型由 ``llm.vision_model`` 决定。"""
+    """视频理解（``video`` 段）：只放行为参数与模型预设指向。"""
 
     enabled: bool = Field(True, description="关掉后不暴露视频理解工具。")
+    profile: str = Field(
+        "",
+        description="视频理解使用的模型预设 id（需支持音视频）；留空则沿用当前会话模型。",
+        json_schema_extra={"global_only": True},
+    )
     max_duration_s: int = Field(600, ge=1, description="视频档时长上限（秒），超出退回音频档。")
     inline_max_bytes: int = Field(
         14_000_000,
@@ -1241,6 +1246,13 @@ class VideoConfig(BaseModel):
         description="默认直连，与 MCP / 联网搜索一致。",
         json_schema_extra={"global_only": True},
     )
+
+    @field_validator("profile", mode="before")
+    @classmethod
+    def _blank_profile(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        return value.strip() if isinstance(value, str) else value
 
 
 class MediaConfig(BaseModel):
