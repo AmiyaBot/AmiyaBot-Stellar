@@ -260,6 +260,42 @@ _ATTACHMENT_TYPE = re.compile(r"类型:\s*([^\s]+)")
 _ATTACHMENT_URL = re.compile(r"URL:\s*(\S+)")
 
 
+def _same_forward(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """两条转发条目是不是同一条消息。
+
+    只比发信人、正文与图片**张数**：平台把同一段记录序列化两遍时，图片的签名
+    ``rkey`` 会重新生成，URL 不同但内容相同，按 URL 比会漏判成「两条不同消息」。
+    """
+    return (
+        str(left.get("name") or "") == str(right.get("name") or "")
+        and str(left.get("text") or "") == str(right.get("text") or "")
+        and len(left.get("images") or []) == len(right.get("images") or [])
+    )
+
+
+def _collapse_repeated_forward(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """去掉平台重复序列化的整段记录。
+
+    实测平台会把同一段聊天记录在正文里连写两遍（前一半是预览、后一半是完整内容），
+    于是 4 条消息变成 8 条。只处理「整段恰好重复 k 次」这一种形态，且要求每份至少
+    两条：单条消息连发两次（复读、手滑）是真实存在的，不能当成重复删掉。
+    """
+    total = len(entries)
+    for size in range(2, total // 2 + 1):
+        if total % size:
+            continue
+        if all(_same_forward(entries[index], entries[index % size]) for index in range(total)):
+            return entries[:size]
+    return entries
+
+
+def collapse_forward(items: Any) -> list[dict[str, Any]]:
+    """已经拆好的条目去重：给归档迁移用（旧记录里存的是重复两份）。"""
+    if not isinstance(items, list):
+        return []
+    return _collapse_repeated_forward([item for item in items if isinstance(item, dict)])
+
+
 def parse_forward(text: str) -> list[dict[str, Any]]:
     """把合并转发的正文拆成 ``[{name, text, images}]``；不是聊天记录时返回空表。
 
@@ -273,6 +309,8 @@ def parse_forward(text: str) -> list[dict[str, Any]]:
 
     直接当普通文字显示就是一大坨方括号；这里只拆出「谁说了什么、有没有图」，
     卡片和弹窗都按这份结构渲染。
+
+    平台有时把同一段记录连写两遍（4 条变 8 条），这里会先合并重复的一份。
     """
     raw = str(text or "")
     if _RECORD_MARK not in raw:
@@ -302,7 +340,7 @@ def parse_forward(text: str) -> list[dict[str, Any]]:
         entries.append(current)
 
     out: list[dict[str, Any]] = []
-    for item in entries[:_FORWARD_LIMIT]:
+    for item in _collapse_repeated_forward(entries)[:_FORWARD_LIMIT]:
         name = str(item["name"] or "")[:64]
         body = str(item["text"] or "")[:_FORWARD_TEXT_LIMIT]
         if not name and not body and not item["images"]:
@@ -451,6 +489,7 @@ def format_quoted(ctx: RequestContext) -> str:
 
 
 __all__ = [
+    "collapse_forward",
     "compact_card_text",
     "extract_card_text",
     "extract_faces",

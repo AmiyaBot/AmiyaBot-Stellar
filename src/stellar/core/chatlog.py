@@ -108,6 +108,7 @@ class ChatLog:
         max_bytes: int = 8 * 1024 * 1024,
         backups: int = 1,
         forward_parser: Callable[[str], list[dict[str, Any]]] | None = None,
+        forward_cleaner: Callable[[Any], list[dict[str, Any]]] | None = None,
     ) -> None:
         self.capacity = max(0, int(capacity))
         self.path = Path(path).expanduser() if path else None
@@ -122,6 +123,8 @@ class ChatLog:
         # 解析器由装配根注入（core 不认识平台正文格式）：启动时把旧归档里的
         # 合并转发原文就地转成条目，升级后不必等旧消息轮转掉才正常显示
         self._forward_parser = forward_parser
+        # 去重规则同样由装配根注入：平台偶尔把整段转发写两遍，4 条会显示成 8 条
+        self._forward_cleaner = forward_cleaner
 
         if self.capacity and self.path is not None:
             self._load_tail()
@@ -212,7 +215,7 @@ class ChatLog:
         try:
             body = clip(text or "", TEXT_LIMIT)
             shots = short_urls([str(url) for url in images if url], IMAGE_LIMIT)
-            forwards = _forward_of(forward)
+            forwards = self._clean_forward(_forward_of(forward))
             bot_at = clip(str(at_bot or "").strip(), NAME_LIMIT)
             # 只 @ 机器人不说话也是一条消息：正文为空，但 @ 本身就是内容
             if not body.strip() and not shots and not voice and not sticker and not forwards and not bot_at:
@@ -303,6 +306,16 @@ class ChatLog:
             bucket.append(entry)
         self._persist(entry)
         return entry
+
+    def _clean_forward(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """按注入的规则去重；没有规则或规则报错时原样返回（展示不能因此变空）。"""
+        if self._forward_cleaner is None or not items:
+            return items
+        try:
+            return self._forward_cleaner(items)
+        except Exception as exc:
+            _log.debug(f"forward clean skipped err={type(exc).__name__}: {exc}")
+            return items
 
     def _migrate_forward(self, item: dict[str, Any]) -> None:
         """旧归档里的合并转发是原文：有解析器就就地拆成条目（只改内存，不重写文件）。"""
@@ -418,6 +431,8 @@ class ChatLog:
             item.setdefault("admin", False)
             item.setdefault("forward", [])
             self._migrate_forward(item)
+            # 旧记录可能存了平台写两遍的条目：迁移时就地合并，不必等它轮转掉
+            item["forward"] = self._clean_forward(item["forward"])
             bucket.append(item)
             self._seq = max(self._seq, seq)
         total = sum(len(bucket) for bucket in self._items.values())

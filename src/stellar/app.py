@@ -34,7 +34,7 @@ from stellar.conversation.control import GroupControl
 from stellar.conversation.groupkb import GroupKnowledge
 from stellar.conversation.judge import LLMJudge
 from stellar.conversation.memory import SessionMemory, SessionStore
-from stellar.conversation.payload import parse_forward
+from stellar.conversation.payload import collapse_forward, parse_forward
 from stellar.conversation.pipeline import ConcurrencyLimiter, Pipeline, SessionGate
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import ButtonTicketStore
@@ -1104,6 +1104,7 @@ def _build_chatlog(settings: Settings) -> ChatLog:
         capacity=cfg.chat_capacity,
         path=cfg.chat_file or None,
         forward_parser=parse_forward,
+        forward_cleaner=collapse_forward,
     )
     get_logger(stage="config").info(
         f"chat log {'on' if chatlog.enabled else 'off'} capacity={chatlog.capacity} "

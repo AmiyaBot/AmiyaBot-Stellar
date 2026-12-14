@@ -1194,13 +1194,16 @@ body {
   user-select: none;
 }
 .gm-chat-avatar.is-bot { border-color: transparent; background: var(--accent-soft); color: var(--accent-strong); }
-.gm-chat-body { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.gm-chat-body { display: flex; flex-direction: column; gap: 5px; min-width: 0; max-width: 100%; }
 .gm-chat-row.is-bot .gm-chat-body { align-items: flex-end; }
 .gm-chat-meta { display: flex; align-items: baseline; gap: 7px; font-size: 10.5px; color: var(--ink-3); }
 .gm-chat-row.is-bot .gm-chat-meta { flex-direction: row-reverse; }
 .gm-chat-name { color: var(--ink-2); font-weight: 560; }
 .gm-chat-bubble {
-  min-width: 0;
+  /* 宽度跟着内容走，最大不超过一行可用的 100%（上限由 .gm-chat-row 的 max-width 给）：
+     flex 列的默认 stretch 会让气泡被「长昵称 + 时间」那一行撑宽，短消息于是留一大片空白。 */
+  width: fit-content;
+  max-width: 100%;
   padding: 8px 11px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);

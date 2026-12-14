@@ -10,12 +10,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 from stellar.conversation.chat_channel import ChatLogChannel
-from stellar.conversation.payload import parse_forward
+from stellar.conversation.payload import collapse_forward, parse_forward
 from stellar.conversation.reply import ListReplyChannel
 from stellar.core.chatlog import AT_LIMIT, QUOTE_LIMIT, ROLE_BOT, ROLE_USER, TEXT_LIMIT, ChatLog
 from stellar.core.contracts import RequestContext
@@ -143,6 +144,39 @@ def test_legacy_forward_text_is_migrated_on_load(work_dir: Path) -> None:
 
     assert items[0]["text"] == ""
     assert items[0]["forward"] == [{"name": "小红帽", "text": "byzc有批啊", "images": []}]
+    log.close()
+
+
+def test_stored_duplicate_forward_is_merged_on_load(work_dir: Path) -> None:
+    """旧归档里已经存成两遍的转发：重启后就地合并，卡片与弹窗都只显示一份。"""
+    path = work_dir / "chat-forward-dup.jsonl"
+    items = [
+        {"name": "小红帽", "text": "byzc有批啊", "images": []},
+        {"name": "阿米娅", "text": "现在白银之城", "images": []},
+    ]
+    entry = {
+        "seq": 1,
+        "ts": 1_767_000_000.0,
+        "group": "g-1",
+        "role": ROLE_USER,
+        "user_id": "u1",
+        "name": "鼎立",
+        "text": "",
+        "images": [],
+        "voice": False,
+        "sticker": False,
+        "record": "",
+        "at": [],
+        "quoted": None,
+        "admin": False,
+        "forward": items + items,
+    }
+    path.write_text(json.dumps(entry, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    log = ChatLog(capacity=5, path=path, forward_cleaner=collapse_forward)
+    loaded, _ = log.history("g-1")
+
+    assert [item["name"] for item in loaded[0]["forward"]] == ["小红帽", "阿米娅"]
     log.close()
 
 
