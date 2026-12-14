@@ -274,6 +274,25 @@ class _GroupsStateMixin:
             "has_more": has_more,
         }
 
+    def group_members(self, params: dict[str, list[str]]) -> dict[str, Any]:
+        """把 @ 的 member_openid 还原成群昵称（聊天窗口用；失败就显示短标识）。"""
+        group = (params.get("group") or [""])[0].strip()
+        raw = (params.get("users") or [""])[0]
+        ids = [part.strip() for part in raw.split(",") if part.strip()][:20]
+        if not group or not ids:
+            return {"ok": True, "names": {}, "error": ""}
+        directory = self.group_directory
+        if directory is None:
+            return {"ok": True, "names": {}, "error": "成员昵称解析不可用（控制台未连上机器人）"}
+        resolve = getattr(directory, "members", None)
+        if not callable(resolve):
+            return {"ok": True, "names": {}, "error": "成员昵称解析不可用（适配器版本偏低）"}
+        try:
+            names, error = resolve(group, ids)
+        except Exception as exc:  # 展示层失败不该让请求 500
+            return {"ok": True, "names": {}, "error": f"成员昵称解析失败（{type(exc).__name__}）"}
+        return {"ok": True, "names": names, "error": error}
+
     def clear_group_chat(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """清空某个群的聊天记录（只清内存视图；归档随轮转淘汰）。"""
         group = str(payload.get("group") or "").strip()

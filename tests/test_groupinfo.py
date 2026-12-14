@@ -28,6 +28,43 @@ class _FakeAPI:
         return value
 
 
+class _MemberAPI:
+    """只实现群成员接口的假适配器：按成员 id 返回昵称或 11255。"""
+
+    def __init__(self, names: dict[str, str]) -> None:
+        self._names = names
+        self.calls: list[tuple[str, str]] = []
+
+    async def get_group_member(self, group_openid: str, member_openid: str) -> dict[str, Any]:
+        self.calls.append((group_openid, member_openid))
+        if member_openid in self._names:
+            return {"nickname": self._names[member_openid]}
+        return {"code": 11255, "message": "请求的资源不存在(用户/群已注销)"}
+
+
+@pytest.mark.asyncio
+async def test_member_nickname_is_cached() -> None:
+    """@ 的人只带 openid：控制台要靠成员接口还原昵称，且不能每次渲染都问一次。"""
+    cache = GroupInfoCache()
+    api = _MemberAPI({"m1": "雾中灯火"})
+    cache.bind(api)
+
+    assert await cache.member("g1", "m1") == ("雾中灯火", "")
+    assert await cache.member("g1", "m1") == ("雾中灯火", "")
+    assert api.calls == [("g1", "m1")]
+
+
+@pytest.mark.asyncio
+async def test_member_failure_keeps_short_id_fallback() -> None:
+    cache = GroupInfoCache()
+    cache.bind(_MemberAPI({}))
+
+    name, error = await cache.member("g1", "m2")
+
+    assert name == ""
+    assert "11255" in error
+
+
 @pytest.mark.asyncio
 async def test_group_name_is_cached() -> None:
     cache = GroupInfoCache()
@@ -103,6 +140,18 @@ async def test_directory_resolves_from_console_thread() -> None:
 
     names, error = await asyncio.to_thread(directory.resolve, ["g1"])
     assert names == {"g1": "群一"}
+    assert error == ""
+
+
+@pytest.mark.asyncio
+async def test_directory_resolves_member_names_from_console_thread() -> None:
+    cache = GroupInfoCache()
+    cache.bind(_MemberAPI({"m1": "雾中灯火", "m2": "博士"}))
+    directory = GroupNameDirectory(cache, asyncio.get_running_loop())
+
+    names, error = await asyncio.to_thread(directory.members, "g1", ["m1", "m2", "m3"])
+
+    assert names == {"m1": "雾中灯火", "m2": "博士"}
     assert error == ""
 
 

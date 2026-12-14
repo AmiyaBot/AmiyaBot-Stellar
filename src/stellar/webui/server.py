@@ -1359,6 +1359,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, self.state.group_chat(query))
         elif route == "/api/groups/chat/image":
             self._chat_image(query)
+        elif route == "/api/groups/members":
+            self._json(HTTPStatus.OK, self.state.group_members(query))
         elif route == "/api/group-names":
             raw_ids = (query.get("ids") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:50]

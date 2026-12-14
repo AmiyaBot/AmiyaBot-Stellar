@@ -61,6 +61,9 @@
       const chatOlder = ref(false);
       const chatError = ref("");
       const chatScroller = ref(null);
+      // @ 的人在消息里只有 member_openid：按需换成昵称，换不到就显示短标识
+      const memberNames = ref({});
+      const memberTried = new Set();
       // 机器人消息对应的回复记录：抽屉里复用的就是「回复记录」页那个详情组件
       const recordOpen = ref(false);
       const recordId = ref("");
@@ -252,6 +255,7 @@
           chatTotal.value = data.total || 0;
           chatHasMore.value = Boolean(data.has_more);
           chatError.value = "";
+          resolveChatMembers();
           scrollChatToBottom();
         } catch (err) {
           if (selected.value === group) chatError.value = String(err);
@@ -264,6 +268,51 @@
             loadChat();
           }
         }
+      }
+
+      function resolveChatMembers() {
+        const group = selected.value;
+        if (!group) return;
+        const ids = [];
+        for (const msg of chatMessages.value) {
+          for (const id of msg.at || []) {
+            const key = `${group}:${id}`;
+            if (!memberNames.value[key] && !memberTried.has(key)) ids.push(id);
+          }
+        }
+        if (!ids.length) return;
+        const batch = ids.slice(0, 20);
+        for (const id of batch) memberTried.add(`${group}:${id}`);
+        S.request(
+          `/api/groups/members?group=${encodeURIComponent(group)}&users=${encodeURIComponent(batch.join(","))}`,
+        )
+          .then(({ data }) => {
+            if (!data.ok || !data.names) return;
+            const merged = { ...memberNames.value };
+            for (const [id, name] of Object.entries(data.names)) merged[`${group}:${id}`] = name;
+            memberNames.value = merged;
+          })
+          .catch(() => {
+            // 网络失败就允许下一次补问（服务端对失败也有缓存，不会真打爆接口）
+            for (const id of batch) memberTried.delete(`${group}:${id}`);
+          });
+      }
+
+      function atLabel(id) {
+        const key = `${selected.value}:${id}`;
+        const name = memberNames.value[key];
+        if (name) return name;
+        const text = String(id || "");
+        return text.length > 10 ? `${text.slice(0, 6)}…` : text;
+      }
+
+      // QQ 的表情在正文里是 <faceType=…> 这类标记，聊天窗口不该把它当字显示
+      function chatText(text) {
+        return String(text || "")
+          .replace(/<faceType=[^>]*>/g, "")
+          .replace(/<qqbot-at-user[^>]*>/g, "")
+          .replace(/<@!?[^>\s]+>/g, "")
+          .trim();
       }
 
       async function loadOlderChat() {
@@ -280,6 +329,7 @@
           chatMessages.value = [...(data.messages || []), ...chatMessages.value];
           chatHasMore.value = Boolean(data.has_more);
           chatTotal.value = data.total ?? chatTotal.value;
+          resolveChatMembers();
           // 旧消息把内容顶下去了：把视口带回原位置，否则看着像凭空跳了一屏
           await nextTick();
           if (box) box.scrollTop = box.scrollHeight - height;
@@ -313,6 +363,7 @@
           const stick = chatAtBottom();
           chatMessages.value = [...chatMessages.value, ...data.messages];
           chatTotal.value = data.total ?? chatTotal.value;
+          resolveChatMembers();
           if (stick) scrollChatToBottom();
         } catch (err) {
           // 自动刷新失败不打扰：下一轮还会试，页面上仍是上一屏
@@ -1035,7 +1086,7 @@
         blockEditing, blockDraft, blockSaving, dropTrait, startBlockEdit, cancelBlockEdit, saveBlock,
         chatMessages, chatTotal, chatHasMore, chatEnabled, chatLoading, chatOlder, chatError,
         chatScroller, loadChat, loadOlderChat, onChatScroll, clearChat, chatClock, chatDay, showChatDay, chatAvatar,
-        groupTitle, chatImage,
+        groupTitle, chatImage, atLabel, chatText,
         recordOpen, recordId, record, recordLoading, openRecord,
         S,
       };
@@ -1320,13 +1371,13 @@
                                   <span class="gm-chat-quote-name">{{ msg.quoted.sender || '引用' }}</span>
                                   <span v-if="msg.quoted.kind === 'record'" class="gm-chat-tag">聊天记录</span>
                                 </div>
-                                <div class="gm-chat-quote-text">{{ msg.quoted.text || (msg.quoted.images ? '〔图片〕' : '（引用内容为空）') }}</div>
+                                <div class="gm-chat-quote-text">{{ chatText(msg.quoted.text) || (msg.quoted.images ? '〔图片〕' : '（引用内容为空）') }}</div>
                                 <div v-if="msg.quoted.images" class="muted" style="font-size: 10.5px">图片 {{ msg.quoted.images }} 张</div>
                               </div>
                               <span v-if="msg.voice" class="gm-chat-tag">语音</span>
                               <span v-if="msg.sticker" class="gm-chat-tag">表情</span>
-                              <span v-for="name in msg.at" :key="name" class="gm-chat-at">@{{ name }}</span>
-                              <span v-if="msg.text" class="gm-chat-text">{{ msg.text }}</span>
+                              <span v-for="name in msg.at" :key="name" class="gm-chat-at">@{{ atLabel(name) }}</span>
+                              <span v-if="chatText(msg.text)" class="gm-chat-text">{{ chatText(msg.text) }}</span>
                               <div v-if="msg.images && msg.images.length" class="gm-chat-images">
                                 <template v-for="(url, imageIndex) in msg.images" :key="imageIndex">
                                   <a

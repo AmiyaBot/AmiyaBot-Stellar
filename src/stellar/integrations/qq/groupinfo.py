@@ -93,6 +93,8 @@ class GroupInfoCache:
         self._member_ttl = max(1.0, float(membership_ttl_s))
         self._api: Any = None
         self._items: dict[str, _Entry] = {}
+        # 成员昵称：控制台把 @ 的 openid 还原成名字；键是 (群, 成员)
+        self._members_info: dict[tuple[str, str], _Entry] = {}
         self._details: dict[str, _Detail] = {}
         self._members: dict[str, _Member] = {}
         self._unavailable_until = 0.0
@@ -174,6 +176,58 @@ class GroupInfoCache:
                 names[group_id] = result
         return names
 
+    async def member(self, group_id: str, member_id: str) -> tuple[str, str]:
+        """群成员昵称；取不到返回空串（调用方显示短标识兜底）。
+
+        与群名同一套缓存策略：成功 6 小时、失败 5 分钟、11253 共用熔断。
+        群消息里 @ 人只带 member_openid，不还原的话控制台只能显示一串十六进制。
+        """
+        group = (group_id or "").strip()
+        member = (member_id or "").strip()
+        if not group or not member:
+            return "", "缺少群或成员标识"
+        key = (group, member)
+        cached = self._members_info.get(key)
+        if cached is not None:
+            ttl = self._fail_ttl if cached.error else self._ttl
+            if time.monotonic() - cached.fetched_at < ttl:
+                return cached.name, cached.error
+        if self.error:
+            return "", self.error
+        if self._api is None:
+            return "", "机器人 API 尚未就绪"
+
+        async with self._semaphore:
+            cached = self._members_info.get(key)
+            if cached is not None:
+                ttl = self._fail_ttl if cached.error else self._ttl
+                if time.monotonic() - cached.fetched_at < ttl:
+                    return cached.name, cached.error
+            if self.error:
+                return "", self.error
+            name, error = await self._fetch_member(group, member)
+            self._members_info[key] = _Entry(name=name, error=error, fetched_at=time.monotonic())
+            return name, error
+
+    async def members_many(self, group_id: str, member_ids: Sequence[str]) -> dict[str, str]:
+        """批量取成员昵称，只返回成功的项（失败的等调用方用短标识兜底）。"""
+        unique: list[str] = []
+        for raw in member_ids:
+            text = str(raw or "").strip()
+            if text and text not in unique:
+                unique.append(text)
+        if not unique:
+            return {}
+        results = await asyncio.gather(
+            *(self.member(group_id, member_id) for member_id in unique),
+            return_exceptions=True,
+        )
+        names: dict[str, str] = {}
+        for member_id, result in zip(unique, results, strict=True):
+            if isinstance(result, tuple) and result[0]:
+                names[member_id] = result[0]
+        return names
+
     async def detail(self, group_id: str) -> tuple[dict[str, Any], str]:
         """群档案：基本信息 + 机器人入群状态；返回 ``(数据, 错误)``。
 
@@ -248,6 +302,20 @@ class GroupInfoCache:
         if not name:
             return "", "empty_group_name"
         return name, ""
+
+    async def _fetch_member(self, group_id: str, member_id: str) -> tuple[str, str]:
+        """请求一次成员信息；不同适配器字段名不同，按常见三种取第一个非空的。"""
+        call = getattr(self._api, "get_group_member", None)
+        if call is None:
+            return "", "适配器不支持群成员接口"
+        data, error = await self._payload(lambda: call(group_id, member_id))
+        if data is None:
+            return "", error
+        for key in ("nickname", "username", "name", "member_name"):
+            name = str(data.get(key) or "").strip()
+            if name:
+                return name, ""
+        return "", "empty_nickname"
 
     async def _fetch_detail(self, group_id: str) -> tuple[dict[str, Any], str]:
         """并发取群信息与机器人群内状态；任一失败只降级该块。"""
@@ -426,6 +494,25 @@ class GroupNameDirectory:
                 future.cancel()
             return self._cached_names(ids), self._cache.error or f"群名称解析失败（{type(exc).__name__}）"
         return names, self._cache.error
+
+    def members(self, group_id: str, member_ids: Sequence[str]) -> tuple[dict[str, str], str]:
+        """控制台线程入口：批量取成员昵称，失败返回空表与原因。"""
+        target = str(group_id or "").strip()
+        ids = [str(item or "").strip() for item in member_ids]
+        ids = [item for item in ids if item]
+        if not target or not ids:
+            return {}, self._cache.error
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return {}, "成员昵称解析未就绪（控制台未连上机器人）"
+        future: asyncio.Future[dict[str, str]] | None = None
+        try:
+            future = asyncio.run_coroutine_threadsafe(self._cache.members_many(target, ids), loop)
+            return future.result(timeout=self._timeout), self._cache.error
+        except Exception as exc:  # 展示层失败一律降级
+            if future is not None:
+                future.cancel()
+            return {}, self._cache.error or f"成员昵称解析失败（{type(exc).__name__}）"
 
     def reasons(self, group_ids: Sequence[str]) -> dict[str, str]:
         """这批群里已经失败过的那些群的原因（成功或没请求过的不进结果）。"""
