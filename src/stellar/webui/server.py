@@ -2,7 +2,8 @@
 
 页面分为**控制台**（运行状态与回复统计）、**系统配置**与**模型配置**（改 ``config.yaml``）、
 **群聊管理**（群档案、模型组合、按群接话覆盖，以及两份学习档案的按群视图）、
-**回复记录**（每次回复的完整链路，数据来自 :class:`ReplyJournal`）与
+**回复记录**（每次回复的完整链路，数据来自 :class:`ReplyJournal`）、
+**运行日志**（内存日志环与日志文件尾部，见 :mod:`stellar.webui.logs_api`）与
 **表情包**（库、学习队列与批量操作，数据来自 :class:`StickerSource`）。
 写配置那部分的约束：
 
@@ -63,6 +64,9 @@ from stellar.webui.groups_api import (
 )
 from stellar.webui.groups_api import (
     _overridable_dump as _overridable_dump,
+)
+from stellar.webui.logs_api import (
+    _LogsStateMixin,
 )
 from stellar.webui.probe import chat_probe as chat_probe
 from stellar.webui.profiles_api import (
@@ -463,7 +467,7 @@ class StickerSource:
 
 
 @dataclass
-class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
+class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsStateMixin):
     """控制台共享的可变状态（写盘用锁串行，避免两次保存互相覆盖）。"""
 
     config_path: Path
@@ -1340,6 +1344,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(status, body)
         elif route == "/api/records":
             self._json(HTTPStatus.OK, self.state.records(query))
+        elif route == "/api/logs":
+            self._json(HTTPStatus.OK, self.state.logs(query))
+        elif route == "/api/logs/entry":
+            self._json(HTTPStatus.OK, self.state.log_entry(query))
         elif route == "/api/tts/voices":
             status, body = self.state.tts_voices()
             self._json(status, body)

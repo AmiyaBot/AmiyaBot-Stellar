@@ -40,7 +40,7 @@ cp config.yaml.example config.yaml          # 填下面五项
 | `llm.api_key` / `llm.model` | 模型的 Key，以及支持 function calling 的模型名 |
 | `mcp.servers[0].url` | MCP 服务的 Streamable HTTP 地址 |
 
-启动后打开 <http://127.0.0.1:8787> 进入控制台，在里面改配置、看每次回复的完整链路。
+启动后打开 <http://127.0.0.1:8787> 进入控制台，在里面改配置、看每次回复的完整链路、翻运行日志。
 
 MCP 连不上时进程不会退出：日志记 `mcp probe failed`，机器人会回一句「知识库现在连不上」。
 配置错到起不来时用 `stellar --rescue`，在浏览器里改好再重启。

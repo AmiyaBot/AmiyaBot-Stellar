@@ -231,6 +231,11 @@ stellar --rescue --config /path/to/config.yaml    # 指定路径
 日志留的是事件流，记录留的是**一条消息的完整因果**。
 记录默认落盘在 `data/reply-log.jsonl`（`webui.record_file`，留空则只在内存里）。
 
+记录里没有的那些（启动、MCP 探测、框架自己的告警）看控制台「运行日志」页：
+默认读**本次进程**的内存环（最近 1500 行，含框架 `QQGlobal` 之类），可以按级别 / 阶段 /
+会话 / 关键词筛；切「日志文件」读 `logging.file`（`logs/stellar.log`）的尾部，跨重启保留。
+这一页不落盘、不清空，同样的内容仍然在文件里。
+
 ### 模型或工具调用失败
 
 回复记录里对应的 `llm/response` / `llm/error` / `tool/result` 展开后有「HTTP 报文」或
@@ -356,7 +361,7 @@ docker compose logs -f stellar | grep -E "would_join|join action"
 
 | 看到的现象 | 实际是什么 |
 |---|---|
-| `docker logs` 里同一行出现两次，一条带 `[ QQGlobal][ INFO]` 毫秒时间戳、一条是本项目自己的格式 | 同一行日志被两个 handler 各打一遍（框架自带 + root），**只发了一条** |
+| `docker logs` 里同一行出现两次，一条带 `[ QQGlobal][ INFO]` 毫秒时间戳、一条是本项目自己的格式 | 框架日志被两个 handler 各打一遍（框架自带 + root）。`setup_logging` 给 root handler 挂了 `FrameworkEchoFilter`：自带 handler 的 logger 不再经 root 重打。再看到说明有第三方 logger 另外挂了 handler，检查它的 `propagate` |
 | 群里两条消息内容几乎一样，间隔十几分钟 | 模型看不见哪句是自己说的，把同一个观点换个开头又讲一遍 |
 | 两条同一个梗间隔只有十几秒 | 两次接话在并行生成，彼此都看不到对方要说什么。现在同群同时只允许一次接话，日志 `join still generating, skip this turn` |
 

@@ -666,7 +666,7 @@ npm --prefix frontend run build
 - **外壳锁一屏**：`body` 与 `main` 都不滚动，滚动只发生在各视图自己的列表与表格里。
   新增视图时根节点要带 `class="view"`（或 `view-scroll`），并用 `flex: 1; min-height: 0`
   圈出内部滚动区，否则内容会被裁掉。已有的滚动区：`.view-scroll`、`.list-scroll`、
-  `.split-main`、`.config-body`、`.gm-list`、`.gm-main`、`.bill-table`。
+  `.split-main`、`.config-body`、`.gm-list`、`.gm-main`、`.bill-table`、`.log-scroll`。
 - **控制台首屏**是「状态 + 体检 + 指标 + 趋势 + 活动」一屏：`/api/dashboard` 给运行态、聚合
   与累计费用，延迟趋势与状态条另取 `/api/records?limit=120`（只画最近 40 条），两者同频轮询。
   状态条右侧四项读数（并发、会话、最近活动、总费用）排 2×2；总费用来自 `billing` 段的
@@ -683,6 +683,14 @@ npm --prefix frontend run build
   时间线 / 消息 / 上下文 / 原始四个页签。新增打点用 `core.journal.event(rec, stage, name, ...)`，
   `stage` 与 `name` 用短名（前端按 `stage` 过滤、按级别高亮），给人读的说明只放 `summary`；
   单步的输入输出放 `data`，键名保持稳定。打点是旁路，任何异常都由 `event` 内部吞掉。
+- **运行日志页**一行一条、按新到旧：默认读内存日志环（本次进程最近 1500 行，框架日志也在里面），
+  切「日志文件」读 `logging.file` 尾部。级别 / 阶段 / 会话 / 关键词的筛选在服务端做
+  （`core/logging.py` 的 `select_entries` 是两个来源共用的那一份语义），前端只负责显示，
+  不再二次过滤。3 秒轮询；滚出顶部即暂停跟随，正在读的那屏不该自己跳走。
+  两处懒加载：列表一次 100 条、滚到底用 `offset` 取更早的（累积上限 1000 条）；
+  单条正文截到 `PREVIEW_CHARS`、堆栈不在列表里传，展开时按 `id`（内存 `m<序号>`、
+  文件 `f<字节偏移>`）走 `/api/logs/entry` 取全文。轮询只刷新第一页，翻出来的旧条目按 id 合并保留。
+  数据源只读——清空日志靠运维删文件，页面上没有「清空」按钮。
 
 ### 界面文案
 

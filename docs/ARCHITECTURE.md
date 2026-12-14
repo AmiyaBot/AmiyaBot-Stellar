@@ -73,7 +73,7 @@ src/stellar/
 │   ├── billing.py       永久追加的 API 费用 JSONL、价格快照与聚合
 │   ├── wire.py          HTTP 报文采集：URL / 状态 / 头 / 体（凭据打码、体积截断）
 │   ├── journal.py       回复记录：环形缓冲 + 可选 JSONL 归档 + 统计聚合
-│   └── logging.py       日志格式，自动补 session_key / stage
+│   └── logging.py       日志格式：补 session_key / stage、框架重复输出去重、内存日志环
 ├── config/
 │   ├── models.py        pydantic 模型：默认值、约束、界面说明（Field 的 description）
 │   ├── loader.py        只读 config.yaml，一次性汇总校验
@@ -134,6 +134,7 @@ src/stellar/
 │   ├── groups_api.py    群聊管理页接口（分群配置 / 观察状态 / 自调节撤销 / 屏蔽）
 │   ├── profiles_api.py  模型配置页接口（预设 / 角色组合 / 连通测试）
 │   ├── stickers_api.py  表情包与音色管理页接口
+│   ├── logs_api.py      运行日志页接口（内存日志环 / 日志文件尾读）
 │   ├── schema.py        字段表：分组、标签、控件类型（默认值、约束与说明文字取自 config/models.py）
 │   ├── yamlpatch.py     文本级补丁：改值不丢注释
 │   ├── probe.py         模型配置页「测试连接」的连通性探测
