@@ -125,24 +125,73 @@ def _iter_msg_elements(elements: Any, depth: int = 0) -> Iterator[dict]:
             yield from _iter_msg_elements(item["msg_elements"], depth + 1)
 
 
-def _ark_text(ark: Any) -> str:
-    """卡片消息（``ark_data``）的可读文本：优先 ``prompt``，其次标题/描述。
+def _first_text(*values: Any) -> str:
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
 
-    引用一张分享卡片时，正文只有「看看这个」，卡片里的标题才是信息本体。
+
+def _ark_source_and_title(ark: dict[str, Any]) -> tuple[str, str]:
+    """从 ``ark_data``（或小程序 ``meta`` JSON）提取来源与标题。"""
+    fields = ark.get("fields") if isinstance(ark.get("fields"), dict) else {}
+    meta = ark.get("meta") if isinstance(ark.get("meta"), dict) else {}
+    detail = meta.get("detail_1") if isinstance(meta.get("detail_1"), dict) else {}
+    news = meta.get("news") if isinstance(meta.get("news"), dict) else {}
+
+    source = _first_text(
+        ark.get("source"),
+        fields.get("source"),
+        fields.get("app"),
+        detail.get("title"),
+        news.get("tag"),
+    )
+    title = _first_text(
+        fields.get("title"),
+        fields.get("desc"),
+        detail.get("desc"),
+        news.get("title"),
+        ark.get("title"),
+    )
+    return source, title
+
+
+def _ark_text(ark: Any) -> str:
+    """卡片消息（``ark_data``）的可读文本。
+
+    同时带来源和标题时拼成 ``[卡片·来源：...] ...``，供工具定位视频或内容来源；
+    只有标题或提示时保持既有优先级（``prompt`` 优先，其次标题/描述）。
     """
     if not isinstance(ark, dict):
         return ""
 
+    source, title = _ark_source_and_title(ark)
+    if source and title:
+        return f"[卡片·来源：{source}] {title}"
+
     prompt = str(ark.get("prompt") or "").strip()
     if prompt:
         return prompt
+    if title:
+        return title
+    if source:
+        return f"[卡片·来源：{source}]"
+    return ""
 
-    fields = ark.get("fields")
-    if isinstance(fields, dict):
-        for key in ("title", "desc"):
-            value = str(fields.get(key) or "").strip()
-            if value:
-                return value
+
+def extract_card_text(data: Any) -> str:
+    """从消息体顶层提取独立卡片（``ark_data`` / ``ark``）的可读文本。"""
+    payload = data if isinstance(data, dict) else getattr(data, "message", None)
+    if isinstance(payload, dict):
+        for key in ("ark_data", "ark"):
+            text = _ark_text(payload.get(key))
+            if text:
+                return text
+    for key in ("ark_data", "ark"):
+        text = _ark_text(getattr(data, key, None))
+        if text:
+            return text
     return ""
 
 
@@ -279,6 +328,7 @@ def format_quoted(ctx: RequestContext) -> str:
 
 
 __all__ = [
+    "extract_card_text",
     "extract_faces",
     "extract_image_urls",
     "extract_voice",

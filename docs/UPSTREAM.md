@@ -160,3 +160,16 @@ AstraFlow（`https://api.modelverse.cn`）的 Gemini 系列**只在原生协议*
 ### DeepSeek 费用
 
 人民币价格表：[模型与价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)，[搜索与抓取](https://api-docs.deepseek.com/zh-cn/guides/search/)，[语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)。Flash 旧别名使用当前 Flash 单价。高峰工作日时段排除中国法定节假日，内置节假日数据覆盖 2026、2027 年，后续年份需同步维护。语音使用官方限时折扣价（可覆盖）。
+
+## B 站视频理解接口
+
+接入见 `integrations/video.py` 与 [`VIDEO.md`](VIDEO.md)。全部为 `api.bilibili.com` 公开 GET（当前免 wbi 签名），**必须带浏览器 `User-Agent` 与 `Referer: https://www.bilibili.com`**。
+
+| 项 | 结论 |
+|---|---|
+| 元数据 | `GET /x/web-interface/view?bvid=`（无 UA 返回 412）；`pages[]` 含分 P 的 `cid` 与 `duration` |
+| 标题反查 | `GET /x/web-interface/search/type?search_type=video&keyword=`；结果标题含 `<em class="keyword">`；若遇 `-412` 可调 `/x/frontend/finger/spi` 取 `b_3` 作 `buvid3` Cookie |
+| 视频混流 | `GET /x/player/playurl?bvid=&cid=&qn=32&fnval=1&platform=html5` 取 `durl[0]`（H.264 + AAC 单文件 mp4 与精确 `size`）；不用 `dash.video[]`（无音轨） |
+| 分离音轨 | `GET /x/player/playurl?bvid=&cid=&fnval=16` 取 `dash.audio[]`；番剧/付费/充电专属返回非 0 码 |
+| 抽帧雪碧图 | `GET /x/player/videoshot?bvid=&cid=&index=1`；图片 URL 以 `//` 开头需补 `https:` |
+| 媒体拉取 | `durl` / `dash.audio` / 雪碧图必须由本机带 `Referer` 流式下载（缺 `Referer` 稳定 403），不可把上游 URL 交给模型侧拉取 |

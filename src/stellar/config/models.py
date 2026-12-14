@@ -1200,6 +1200,49 @@ class WebSearchConfig(BaseModel):
         return (value or "").strip() or None
 
 
+class VideoConfig(BaseModel):
+    """视频理解（``video`` 段）：只放行为参数，用哪个模型由 ``llm.vision_model`` 决定。"""
+
+    enabled: bool = Field(True, description="关掉后不暴露视频理解工具。")
+    max_duration_s: int = Field(600, ge=1, description="视频档时长上限（秒），超出退回音频档。")
+    inline_max_bytes: int = Field(
+        14_000_000,
+        ge=100_000,
+        description="视频/雪碧图原始字节上限（约 14MB，base64 后留余量在 20MB 内）。",
+        json_schema_extra={"global_only": True},
+    )
+    audio_max_bytes: int = Field(
+        8_000_000,
+        ge=100_000,
+        description="音频档原始字节上限，超出退回抽帧档。",
+        json_schema_extra={"global_only": True},
+    )
+    max_per_turn: int = Field(1, ge=1, le=5, description="每轮最多解析几个视频，防止反复重跑。")
+    timeout_s: float = Field(
+        60.0,
+        gt=0.0,
+        description="下载与内部模型调用的共享预算（秒），应小于整轮超时。",
+        json_schema_extra={"global_only": True},
+    )
+    cache_ttl_s: float = Field(
+        604800.0,
+        ge=0.0,
+        description="视频摘要缓存有效期（秒，0 = 关闭缓存）。",
+        json_schema_extra={"global_only": True},
+    )
+    cache_max_entries: int = Field(
+        50,
+        ge=0,
+        description="磁盘缓存最大条目数（按最近命中 LRU 淘汰）。",
+        json_schema_extra={"global_only": True},
+    )
+    use_env_proxy: bool = Field(
+        False,
+        description="默认直连，与 MCP / 联网搜索一致。",
+        json_schema_extra={"global_only": True},
+    )
+
+
 class MediaConfig(BaseModel):
     host: str = Field(
         "127.0.0.1",
@@ -1363,6 +1406,7 @@ class BehaviorConfig(BaseModel):
     groupkb: GroupKBConfig = Field(default_factory=GroupKBConfig)
     stickers: StickerConfig = Field(default_factory=StickerConfig)
     web: WebSearchConfig = Field(default_factory=WebSearchConfig)
+    video: VideoConfig = Field(default_factory=VideoConfig)
     mcp: MCPSection = Field(default_factory=MCPSection)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)

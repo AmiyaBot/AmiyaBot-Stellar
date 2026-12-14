@@ -50,6 +50,7 @@ _REBUILD_PREFIXES: tuple[tuple[str, str], ...] = (
     ("profiles.", "profiles"),
     ("tts.", "tts"),
     ("web.", "web"),
+    ("video.", "video"),
 )
 _REBUILD_FIELDS: dict[str, str] = {
     "concurrency.max_concurrent": "limiter",

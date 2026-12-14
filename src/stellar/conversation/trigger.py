@@ -24,6 +24,7 @@ from typing import Any, Literal
 from stellar.config import AmbientConfig, BotConfig
 from stellar.conversation.memory import build_session_key
 from stellar.conversation.payload import (
+    extract_card_text,
     extract_faces,
     extract_image_urls,
     extract_voice,
@@ -181,6 +182,7 @@ def classify(
     text = (getattr(data, "text", "") or "").strip()
     image_urls = extract_image_urls(data)
     voice_url, _ = extract_voice(data)
+    card_text = extract_card_text(data)
     channel = channel_of(data)
 
     if bool(getattr(data, "is_self", False)):
@@ -205,8 +207,8 @@ def classify(
             return TRIGGER_IGNORE
         return TRIGGER_IGNORE
 
-    # 语音也算「有话可说」：只发一条语音、一个字都没打，同样是消息
-    if not text and not image_urls and not voice_url:
+    # 语音与独立卡片也算「有话可说」：只发一条语音或小程序卡片、一个字都没打，同样是消息
+    if not text and not image_urls and not voice_url and not card_text:
         return TRIGGER_IGNORE
 
     # 没 @ 但直接叫名字（「兔兔在吗」「阿米娅……」）= 「隐性 @」，走完整 Agent，不进旁听缓冲。
@@ -241,6 +243,7 @@ def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestCon
     text = (getattr(data, "text", "") or "").strip()
     image_urls = extract_image_urls(data)
     voice_url, voice_text = extract_voice(data)
+    card_text = extract_card_text(data)
     quoted_text, quoted_images, quoted_sender, quoted_kind = parse_quoted(data)
 
     if not quoted_text and not quoted_images:
@@ -264,6 +267,9 @@ def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestCon
         text = f"（语音转写）{voice_text}" if not text else f"{text}\n（语音转写）{voice_text}"
     elif voice_url and not text:
         text = VOICE_ONLY_TEXT
+
+    if card_text and card_text not in text:
+        text = card_text if not text else f"{text}\n{card_text}"
 
     # 引用内容也算「有话可说」：用户引用一张图只说「这个」，正文极短甚至为空，
     # 但被引用的图和文字才是他要问的东西，不能在这里丢掉。

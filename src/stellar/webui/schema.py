@@ -33,6 +33,7 @@ from stellar.config.models import (
     StyleConfig,
     SystemConfig,
     TTSConfig,
+    VideoConfig,
     WebSearchConfig,
     WebUIConfig,
     overridable_fields,
@@ -731,6 +732,51 @@ WEB = Section(
     ),
 )
 
+VIDEO = Section(
+    id="video",
+    title="视频理解",
+    fields=(
+        Field("enabled", "启用视频理解"),
+        Field("max_duration_s", "视频档时长上限", kind="int", min=1, step=60, unit="秒"),
+        Field(
+            "inline_max_bytes",
+            "视频/雪碧图字节上限",
+            kind="int",
+            min=100000,
+            unit="字节",
+            advanced=True,
+        ),
+        Field(
+            "audio_max_bytes",
+            "音频字节上限",
+            kind="int",
+            min=100000,
+            unit="字节",
+            advanced=True,
+        ),
+        Field("max_per_turn", "单轮视频上限", kind="int", min=1, max=5, unit="个"),
+        Field("timeout_s", "单次预算", kind="float", min=1, step=5, unit="秒"),
+        Field(
+            "cache_ttl_s",
+            "摘要缓存",
+            kind="float",
+            min=0,
+            step=3600,
+            unit="秒",
+            advanced=True,
+        ),
+        Field(
+            "cache_max_entries",
+            "缓存条目上限",
+            kind="int",
+            min=0,
+            unit="条",
+            advanced=True,
+        ),
+        Field("use_env_proxy", "走环境代理", advanced=True),
+    ),
+)
+
 STYLE = Section(
     id="style",
     title="群风格",
@@ -1142,6 +1188,7 @@ SECTIONS: tuple[Section, ...] = (
     SECRETS,
     MCP,
     WEB,
+    VIDEO,
     TTS,
     BOT,
     REPLY,
@@ -1169,6 +1216,7 @@ SECTION_MODELS: dict[str, type[BaseModel]] = {
     "llm": LLMConfig,
     "mcp": MCPSection,
     "web": WebSearchConfig,
+    "video": VideoConfig,
     "style": StyleConfig,
     "groupkb": GroupKBConfig,
     "stickers": StickerConfig,

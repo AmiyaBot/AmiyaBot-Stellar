@@ -414,6 +414,13 @@ def check_group_behavior(behavior: BehaviorConfig, *, quiet: bool = True) -> lis
                 "该接口按成功请求计费（5 元/1000 次），确认成本可控再这样用"
             )
 
+    video = behavior.video
+    if video.enabled and video.timeout_s > behavior.agent.total_timeout_s:
+        warn(
+            f"video.timeout_s={video.timeout_s} 大于 agent.total_timeout_s="
+            f"{behavior.agent.total_timeout_s}，整轮超时会先掐断视频解析"
+        )
+
     tts = behavior.tts
     if tts.enabled:
         if tts.provider in {"deepseek", "modelverse"} and not (tts.api_key or "").strip():

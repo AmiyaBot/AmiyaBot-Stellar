@@ -46,10 +46,11 @@ QUOTED_SELF_TEXT = "（引用了你上一条消息）"
 # 日志维度），所以给它们一个固定的伪服务端名，和真 MCP 服务并列。
 # 判定「知识库是否可用」时必须把它排除——搜索能用不代表干员数据能查到。
 WEB_TOOL_SERVER = "web"
+VIDEO_TOOL_SERVER = "video"
 SYSTEM_TOOL_SERVER = "stellar_system"
 GROUP_TUNE_TOOL_SERVER = "stellar_group"
 BUILTIN_TOOL_SERVERS: frozenset[str] = frozenset(
-    {WEB_TOOL_SERVER, SYSTEM_TOOL_SERVER, GROUP_TUNE_TOOL_SERVER}
+    {WEB_TOOL_SERVER, VIDEO_TOOL_SERVER, SYSTEM_TOOL_SERVER, GROUP_TUNE_TOOL_SERVER}
 )
 
 
@@ -529,6 +530,7 @@ __all__ = [
     "ToolSession",
     "ToolSpec",
     "TraceSink",
+    "VIDEO_TOOL_SERVER",
     "VOICE_ONLY_TEXT",
     "WEB_TOOL_SERVER",
     "tool_call_scope",

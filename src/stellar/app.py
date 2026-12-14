@@ -37,7 +37,7 @@ from stellar.conversation.pipeline import ConcurrencyLimiter, Pipeline, SessionG
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import ButtonTicketStore
 from stellar.core.billing import BillingStore
-from stellar.core.contracts import WEB_TOOL_SERVER, ProbeReport
+from stellar.core.contracts import VIDEO_TOOL_SERVER, WEB_TOOL_SERVER, ProbeReport, ToolCallContext, tool_context_now
 from stellar.core.errors import ConfigError
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger, setup_logging
@@ -53,6 +53,7 @@ from stellar.integrations.media import HttpImageFetcher, HttpImagePrefetcher
 from stellar.integrations.qq.channel import AmiyaBotReplyChannel
 from stellar.integrations.sticker_render import PillowStickerRenderer
 from stellar.integrations.tts import AmiyaTTS, DeepSeekTTS, ModelVerseTTS, tts_configured
+from stellar.integrations.video import VideoToolSession
 from stellar.integrations.websearch import WebToolSession
 from stellar.stickers import StickerService
 from stellar.webui import PageSource, start_console
@@ -228,13 +229,15 @@ def _build_tts(
     )
 
 
-def _server_timeouts(settings: Settings, *, web: bool) -> dict[str, float]:
-    """工具调用超时表：MCP 各服务端 + （开着搜索时）内置 web 工具。"""
+def _server_timeouts(settings: Settings, *, web: bool, video: bool = False) -> dict[str, float]:
+    """工具调用超时表：MCP 各服务端 + 内置 web / video 工具。"""
     timeouts = dict(settings.server_timeouts())
     if web:
         # 注册表超时 = Agent 外层 wait_for 的上限；比客户端自己的 deadline 多留 2s，
         # 让「客户端按预算收尾」先发生，而不是被 Agent 硬切后再报一个泛泛的超时。
         timeouts[WEB_TOOL_SERVER] = settings.behavior.web.timeout_s + 2.0
+    if video:
+        timeouts[VIDEO_TOOL_SERVER] = settings.behavior.video.timeout_s + 2.0
     return timeouts
 
 
@@ -303,11 +306,34 @@ async def assemble(
     if billing is not None:
         extras.append(BillingToolSession(billing, lambda: behavior.system.allow_expense_query))
     extras.append(GroupTuningToolSession(group_config))
-    provider = CompositeToolProvider(mcp_provider, extras)
 
     # 对话模型来自「生效组合」的 chat；默认模型（llm 段）不跟着变，它是所有链的最后一档。
     default_llm_cfg = settings.default_llm()
     llm = _build_llm(default_llm_cfg, billing=billing)
+    pool_holder: list[AgentPool | None] = [None]
+
+    def _resolve_video_llm():
+        pool = pool_holder[0]
+        if pool is None:
+            return llm
+        ctx: ToolCallContext = tool_context_now()
+        return pool.resolve(ctx.channel, ctx.channel_id).agent.llm
+
+    video_session = VideoToolSession(
+        behavior.video,
+        _resolve_video_llm,
+        cfg_of=group_config.video_for,
+    )
+    extras.append(video_session)
+    if behavior.video.enabled:
+        log.info(
+            f"video tools on max_duration={behavior.video.max_duration_s}s "
+            f"inline_max={behavior.video.inline_max_bytes}B audio_max={behavior.video.audio_max_bytes}B "
+            f"timeout={behavior.video.timeout_s:g}s"
+        )
+    else:
+        log.info("video tools global off (ready for per-group override)")
+    provider = CompositeToolProvider(mcp_provider, extras)
     chat_profile = settings.profile_for_role(ROLE_CHAT)
     chat_cfg = settings.resolve_llm(chat_profile)
     # 只打开关不打地址：代理 URL 里常带 user:password
@@ -348,7 +374,7 @@ async def assemble(
     prompt = PromptBuilder(behavior, _pick_instructions(report), voice_ok=bool(tts_cfg.enabled and tts is not None))
     images = HttpImageFetcher(behavior.images)
     prefetcher = HttpImagePrefetcher(behavior.media)
-    server_timeouts = _server_timeouts(settings, web=web_session is not None)
+    server_timeouts = _server_timeouts(settings, web=web_session is not None, video=True)
     agent = Agent(
         llm=llm,
         provider=provider,
@@ -418,6 +444,7 @@ async def assemble(
         # 未绑定群用生效组合的对话模型；链尾仍是上面的顶层 llm
         active=settings.profile_for_role(ROLE_CHAT),
     )
+    pool_holder[0] = agent_pool
     if any(role_profiles.values()):
         log.info(
             "role models="
@@ -669,6 +696,9 @@ async def hot_reload(context: AppContext, fresh: Settings) -> ReloadResult:
     if "web" in plan.rebuild:
         await _rebuild_web(context)
         rebuilt.append("web")
+    if "video" in plan.rebuild:
+        await _rebuild_video(context)
+        rebuilt.append("video")
     if "logging.level" in plan.hot:
         setup_logging(behavior.logging.level, log_file=behavior.logging.file or None)
 
@@ -735,7 +765,11 @@ async def _rebuild_models(context: AppContext, *, force_default: bool) -> None:
     settings = context.settings
     behavior = settings.behavior
     default_cfg = settings.default_llm()
-    timeouts = _server_timeouts(settings, web=any(isinstance(item, WebToolSession) for item in context.provider.extras))
+    timeouts = _server_timeouts(
+        settings,
+        web=any(isinstance(item, WebToolSession) for item in context.provider.extras),
+        video=any(isinstance(item, VideoToolSession) for item in context.provider.extras),
+    )
 
     if force_default or context.agent.llm_cfg != default_cfg:
         _swap_client(context, context.agent, default_cfg)
@@ -842,7 +876,39 @@ async def _rebuild_web(context: AppContext) -> None:
         if item not in kept:
             await _close_if_possible(item)
 
-    timeouts = _server_timeouts(context.settings, web=session is not None)
+    timeouts = _server_timeouts(
+        context.settings,
+        web=session is not None,
+        video=any(isinstance(item, VideoToolSession) for item in context.provider.extras),
+    )
+    for agent in (context.agent, *context.agents.agents.values()):
+        agent.server_timeouts = dict(timeouts)
+
+
+async def _rebuild_video(context: AppContext) -> None:
+    """替换视频理解会话；MCP 与联网会话不动。"""
+    cfg = context.settings.behavior.video
+    store = getattr(context, "group_config", None)
+
+    def _resolve_video_llm():
+        ctx = tool_context_now()
+        return context.agents.resolve(ctx.channel, ctx.channel_id).agent.llm
+
+    session = VideoToolSession(
+        cfg,
+        _resolve_video_llm,
+        cfg_of=store.video_for if store is not None else None,
+    )
+    kept = [item for item in context.provider.extras if not isinstance(item, VideoToolSession)]
+    for item in context.provider.replace_extras([*kept, session]):
+        if item not in kept:
+            await _close_if_possible(item)
+
+    timeouts = _server_timeouts(
+        context.settings,
+        web=any(isinstance(item, WebToolSession) for item in context.provider.extras),
+        video=True,
+    )
     for agent in (context.agent, *context.agents.agents.values()):
         agent.server_timeouts = dict(timeouts)
 

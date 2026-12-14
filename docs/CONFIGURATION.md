@@ -92,7 +92,7 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 | `api_key` | **必填** | 大模型 API Key |
 | `base_url` | 空 | 端点；留空用 `provider` 的默认地址（DeepSeek 带 `/v1`、AstraFlow Gemini 带 `/v1beta`） |
 | `model` | **必填** | 模型名，必须支持 function calling |
-| `vision_model` | 空 | 读图时改用这个模型；**留空即复用 `model`** |
+| `vision_model` | 空 | 读图或解析视频（含音频/视频媒体）时改用这个模型；**留空即复用 `model`** |
 | `temperature` | `0.3` | 降低发散；开启思考后服务端会忽略它 |
 | `max_tokens` | `0` | 0 = 不传，跟随服务端默认。**思考内容也计入**，设 1024 会让回复被切断 |
 | `timeout_s` | `60` | 单次调用超时 |
@@ -300,6 +300,24 @@ profiles:
 
 成本：按**成功请求** 5 元 / 1000 次（失败、空结果、超时不计费）。`quota_per_hour: 60`
 即最坏 0.3 元/小时的硬上限；把它调成 0 等于取消成本闸，启动时会 warn。
+
+## video
+
+B 站视频理解内置工具（`video_digest`），详细机制与选档规则见 [`VIDEO.md`](VIDEO.md)。
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 关掉 = 不暴露 `video_digest` 工具（支持按群覆盖） |
+| `max_duration_s` | `600` | 视频档时长上限（秒），超出退回音频档（支持按群覆盖） |
+| `inline_max_bytes` | `14000000` | 视频/雪碧图原始字节上限（约 14MB，base64 后留余量在 20MB 内） |
+| `audio_max_bytes` | `8000000` | 音频档字节上限，超出退回抽帧档 |
+| `max_per_turn` | `1` | 每轮最多解析几个视频，防止同轮反复重跑（支持按群覆盖） |
+| `timeout_s` | `60` | 下载与内部模型调用共享预算（秒），应小于 `agent.total_timeout_s` |
+| `cache_ttl_s` | `604800` | 视频摘要缓存有效期（秒，0 = 关） |
+| `cache_max_entries` | `50` | 磁盘缓存最大条目数（LRU） |
+| `use_env_proxy` | `false` | 默认直连，与 MCP / 联网搜索一致 |
+
+本段不含模型选择字段：内部理解固定通过 `llm.vision_model`（留空则复用当前会话主模型）调用。修改本段任意字段均支持配置台热重载。
 
 ## concurrency
 
