@@ -55,6 +55,26 @@ async def test_member_nickname_is_cached() -> None:
 
 
 @pytest.mark.asyncio
+async def test_member_permission_error_does_not_block_group_names() -> None:
+    """成员接口没白名单时，群名仍要能解析：两个接口各有一个熔断。"""
+
+    class _Both:
+        async def get_group_info(self, group_openid: str) -> dict[str, Any]:
+            return {"group_name": "群一"}
+
+        async def get_group_member(self, group_openid: str, member_openid: str) -> dict[str, Any]:
+            return {"code": 11253, "message": "应用无接口访问权限"}
+
+    cache = GroupInfoCache()
+    cache.bind(_Both())
+
+    name, error = await cache.member("g1", "m1")
+    assert name == "" and "11253" in error
+    assert cache.error == "", "成员接口被拒不该把群名熔断 30 分钟"
+    assert await cache.get("g1") == "群一"
+
+
+@pytest.mark.asyncio
 async def test_member_failure_keeps_short_id_fallback() -> None:
     cache = GroupInfoCache()
     cache.bind(_MemberAPI({}))

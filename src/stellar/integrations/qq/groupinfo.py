@@ -99,6 +99,9 @@ class GroupInfoCache:
         self._members: dict[str, _Member] = {}
         self._unavailable_until = 0.0
         self._unavailable_reason = ""
+        # 成员接口是另一个白名单：它被拒不能连带把群名也关掉 30 分钟
+        self._member_unavailable_until = 0.0
+        self._member_unavailable_reason = ""
         self._semaphore = asyncio.Semaphore(_MAX_CONCURRENCY)
 
     def bind(self, api: Any) -> None:
@@ -109,6 +112,15 @@ class GroupInfoCache:
     def error(self) -> str:
         """当前是否有全局性失败（11253 / API 未绑定）。空串表示可用。"""
         return self._unavailable_reason if time.monotonic() < self._unavailable_until else ""
+
+    @property
+    def member_error(self) -> str:
+        """成员接口自己的熔断状态（与群名分开，一个没权限不该拖垮另一个）。"""
+        return (
+            self._member_unavailable_reason
+            if time.monotonic() < self._member_unavailable_until
+            else ""
+        )
 
     def cached(self, group_id: str) -> str | None:
         """只读缓存；未命中、已过期或上次失败都返回 ``None``。"""
@@ -192,8 +204,8 @@ class GroupInfoCache:
             ttl = self._fail_ttl if cached.error else self._ttl
             if time.monotonic() - cached.fetched_at < ttl:
                 return cached.name, cached.error
-        if self.error:
-            return "", self.error
+        if self.member_error:
+            return "", self.member_error
         if self._api is None:
             return "", "机器人 API 尚未就绪"
 
@@ -203,8 +215,8 @@ class GroupInfoCache:
                 ttl = self._fail_ttl if cached.error else self._ttl
                 if time.monotonic() - cached.fetched_at < ttl:
                     return cached.name, cached.error
-            if self.error:
-                return "", self.error
+            if self.member_error:
+                return "", self.member_error
             name, error = await self._fetch_member(group, member)
             self._members_info[key] = _Entry(name=name, error=error, fetched_at=time.monotonic())
             return name, error
@@ -268,7 +280,7 @@ class GroupInfoCache:
         ttl = self._fail_ttl if entry.error else self._ttl
         return time.monotonic() - entry.fetched_at >= ttl
 
-    async def _payload(self, call: Any) -> tuple[dict[str, Any] | None, str]:
+    async def _payload(self, call: Any, *, member: bool = False) -> tuple[dict[str, Any] | None, str]:
         """发一次请求并拆出 ``(数据, 错误)``；平台错误码在这里统一翻译。"""
         try:
             raw = await asyncio.wait_for(call(), timeout=_REQUEST_TIMEOUT_S)
@@ -288,8 +300,14 @@ class GroupInfoCache:
             message = str(data.get("message") or data.get("msg") or "").strip()
             reason = f"{code} {message}".strip()
             if str(code) == "11253":
-                self._unavailable_until = time.monotonic() + self._permission_ttl
-                self._unavailable_reason = "11253 应用无接口访问权限（群信息接口需要白名单）"
+                reason = "11253 应用无接口访问权限（"
+                reason += "群成员接口需要白名单）" if member else "群信息接口需要白名单）"
+                if member:
+                    self._member_unavailable_until = time.monotonic() + self._permission_ttl
+                    self._member_unavailable_reason = reason
+                else:
+                    self._unavailable_until = time.monotonic() + self._permission_ttl
+                    self._unavailable_reason = reason
             return None, reason
         return data, ""
 
@@ -308,7 +326,7 @@ class GroupInfoCache:
         call = getattr(self._api, "get_group_member", None)
         if call is None:
             return "", "适配器不支持群成员接口"
-        data, error = await self._payload(lambda: call(group_id, member_id))
+        data, error = await self._payload(lambda: call(group_id, member_id), member=True)
         if data is None:
             return "", error
         for key in ("nickname", "username", "name", "member_name"):
@@ -501,18 +519,18 @@ class GroupNameDirectory:
         ids = [str(item or "").strip() for item in member_ids]
         ids = [item for item in ids if item]
         if not target or not ids:
-            return {}, self._cache.error
+            return {}, self._cache.member_error
         loop = self._loop
         if loop is None or loop.is_closed():
             return {}, "成员昵称解析未就绪（控制台未连上机器人）"
         future: asyncio.Future[dict[str, str]] | None = None
         try:
             future = asyncio.run_coroutine_threadsafe(self._cache.members_many(target, ids), loop)
-            return future.result(timeout=self._timeout), self._cache.error
+            return future.result(timeout=self._timeout), self._cache.member_error
         except Exception as exc:  # 展示层失败一律降级
             if future is not None:
                 future.cancel()
-            return {}, self._cache.error or f"成员昵称解析失败（{type(exc).__name__}）"
+            return {}, self._cache.member_error or f"成员昵称解析失败（{type(exc).__name__}）"
 
     def reasons(self, group_ids: Sequence[str]) -> dict[str, str]:
         """这批群里已经失败过的那些群的原因（成功或没请求过的不进结果）。"""
