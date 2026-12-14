@@ -308,13 +308,17 @@
         return text.length > 10 ? `${text.slice(0, 6)}…` : text;
       }
 
-      // QQ 的表情在正文里是 <faceType=…> 这类标记，聊天窗口不该把它当字显示
+      // QQ 的表情在正文里是 <faceType=…> 这类标记，聊天窗口不该把它当字显示；
+      // 整条消息只有一个表情时，清洗完会变空，补一个占位免得留下空气泡。
       function chatText(text) {
-        return String(text || "")
+        const raw = String(text || "");
+        const cleaned = raw
           .replace(/<faceType=[^>]*>/g, "")
           .replace(/<qqbot-at-user[^>]*>/g, "")
           .replace(/<@!?[^>\s]+>/g, "")
           .trim();
+        if (!cleaned && raw.trim()) return "〔表情〕";
+        return cleaned;
       }
 
       async function loadOlderChat() {
