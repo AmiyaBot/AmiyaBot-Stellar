@@ -629,8 +629,19 @@
 
       watch(activeTab, (tab) => {
         // 轮询只在这一个页签里跑：切回来时补一次，别让窗口停在上次的画面
-        if (tab === "chat" && selected.value && !chatMessages.value.length) loadChat();
+        if (tab !== "chat" || !selected.value) return;
+        // 离开页签时 pane 的 DOM 会被销毁，滚动位置跟着归零：已有消息也要重新贴底
+        if (!chatMessages.value.length) loadChat();
+        else scrollChatToBottom();
       });
+
+      watch(
+        () => Boolean(detail.value),
+        (ready) => {
+          // 右侧卡片等 detail 回来才渲染：聊天接口先到时 DOM 还不存在，挂载后再贴一次底
+          if (ready && activeTab.value === "chat" && chatMessages.value.length) scrollChatToBottom();
+        },
+      );
 
       onMounted(load);
       onMounted(() => {
