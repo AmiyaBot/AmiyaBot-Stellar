@@ -119,15 +119,52 @@ def _collect_secrets(
     missing: list[str],
     invalid: list[str],
 ) -> Secrets | None:
-    """校验 ``secrets`` 段，把错误分流到 missing / invalid。"""
+    """校验 ``secrets`` 段（单账号简写或多账号 ``accounts[]``），错误分流到 missing / invalid。"""
     if raw is not None and not isinstance(raw, dict):
         invalid.append("secrets：必须是映射（key: value）结构")
+        return None
+    block: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    accounts_raw = block.get("accounts")
+    if accounts_raw is not None and not isinstance(accounts_raw, list):
+        invalid.append("secrets.accounts：必须是列表（每个账号一项）")
+        return None
+    has_accounts = isinstance(accounts_raw, list) and bool(accounts_raw)
+    missing_before = len(missing)
+
+    if has_accounts:
+        for index, entry in enumerate(accounts_raw):
+            if not isinstance(entry, dict):
+                invalid.append(f"secrets.accounts[{index}]：必须是映射（id / name / qq_appid / ...）")
+                continue
+            for key, desc in (
+                ("qq_appid", "QQ 机器人 AppID"),
+                ("qq_client_secret", "QQ 机器人 AppSecret（qq_global client_secret）"),
+            ):
+                if not _filled(entry.get(key)):
+                    missing.append(f"secrets.accounts[{index}].{key}：{desc}")
+    else:
+        for key in ("qq_appid", "qq_client_secret"):
+            if not _filled(block.get(key)):
+                item = _label(f"secrets.{key}")
+                if item not in missing:
+                    missing.append(item)
+
     try:
-        return Secrets.model_validate(raw if isinstance(raw, dict) else {})
+        secrets = Secrets.model_validate(block)
     except ValidationError as exc:
         for error in exc.errors():
-            location = error.get("loc") or ()
-            name = f"secrets.{'.'.join(str(part) for part in location) or 'all'}"
+            location = [str(part) for part in (error.get("loc") or ())]
+            if location and location[0] == "accounts":
+                # 列表下标在 pydantic 里是数字段：显示成 accounts[i].field 便于对照 YAML
+                parts: list[str] = ["accounts"]
+                for part in location[1:]:
+                    if part.isdigit() and parts == ["accounts"]:
+                        parts[-1] += f"[{part}]"
+                    else:
+                        parts.append(part)
+                name = "secrets." + ".".join(parts)
+            else:
+                name = f"secrets.{'.'.join(location) or 'all'}"
             error_type = str(error.get("type", ""))
             if name in REQUIRED_FIELD_HINTS and error_type in _MISSING_ERROR_TYPES:
                 item = _label(name)
@@ -136,6 +173,21 @@ def _collect_secrets(
             else:
                 invalid.append(f"{_label(name)}：{error.get('msg', '取值非法')}")
         return None
+
+    seen_ids: dict[str, int] = {}
+    for index, account in enumerate(secrets.accounts):
+        if account.id in seen_ids:
+            invalid.append(
+                f"secrets.accounts[{index}].id：与第 {seen_ids[account.id]} 项重复"
+                "（账号 id 必须唯一；留空默认取 qq_appid）"
+            )
+        else:
+            seen_ids[account.id] = index
+
+    if len(missing) > missing_before:
+        # 必填缺失已经收集进 missing；不返回半成品，交给启动/保存校验报错
+        return None
+    return secrets
 
 
 def _read_config(

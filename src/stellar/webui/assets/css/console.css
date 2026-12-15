@@ -1854,3 +1854,82 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* 回复记录：紧凑表格 + 行点击抽屉 ------------------------------------------ */
+.rec-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: none;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+.rec-table {
+  flex: 1;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+.rec-table > .n-data-table { height: 100%; }
+.rec-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex: none;
+  min-height: 28px;
+}
+.rec-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+.rec-tag.is-success {
+  color: var(--mint);
+  border-color: color-mix(in srgb, var(--mint) 35%, transparent);
+  background: color-mix(in srgb, var(--mint) 10%, transparent);
+}
+.rec-tag.is-info {
+  color: var(--accent-strong);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  background: var(--accent-soft);
+}
+.rec-tag.is-warning {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+}
+.rec-tag.is-error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+/* 群聊管理：账号切换条 ----------------------------------------------------- */
+.gm-account-switch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 0 0 2px;
+}
+.gm-account-label {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.gm-account-switch .n-select { flex: 1; min-width: 0; }

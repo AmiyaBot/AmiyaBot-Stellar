@@ -115,6 +115,8 @@ class ChatLog:
         self.max_bytes = max(64 * 1024, int(max_bytes))
         self.backups = max(0, int(backups))
         self._items: dict[str, deque[dict[str, Any]]] = {}
+        # 群 → 收到它的账号 id：控制台按账号切换群聊列表时用来分组
+        self._accounts: dict[str, str] = {}
         self._seq = 0
         self._lock = threading.Lock()
         self._queue: queue.Queue[str | None] = queue.Queue()
@@ -144,10 +146,18 @@ class ChatLog:
             bucket = self._items.get(group)
             return len(bucket) if bucket else 0
 
-    def groups(self) -> list[str]:
-        """当前有记录的群（启动时会从归档里恢复）。"""
+    def groups(self, account: str | None = None) -> list[str]:
+        """当前有记录的群（启动时会从归档里恢复）；给了账号只返回该账号下的群。"""
         with self._lock:
-            return list(self._items)
+            if account is None:
+                return list(self._items)
+            owner = str(account or "").strip()
+            return [group for group in self._items if self._accounts.get(group, "") == owner]
+
+    def account_of(self, group: str) -> str:
+        """这个群是在哪个账号下收到的；未知返回空串。"""
+        with self._lock:
+            return self._accounts.get(str(group or "").strip(), "")
 
     def history(
         self,
@@ -156,6 +166,7 @@ class ChatLog:
         limit: int = 80,
         before: int = 0,
         after: int = 0,
+        account: str = "",
     ) -> tuple[list[dict[str, Any]], bool]:
         """取一页消息（旧→新），返回 ``(本页, 是否还有更早的)``。
 
@@ -165,6 +176,10 @@ class ChatLog:
         """
         if not self.enabled or not group:
             return [], False
+        if account:
+            owner = self.account_of(group)
+            if owner and owner != account:
+                return [], False
         size = max(1, min(500, int(limit)))
         items = self._snapshot(group)
         if after:
@@ -194,6 +209,8 @@ class ChatLog:
         quoted: dict[str, Any] | None = None,
         admin: bool = False,
         forward: Sequence[dict[str, Any]] | None = None,
+        account_id: str = "",
+        account_name: str = "",
     ) -> dict[str, Any] | None:
         """记一条消息；关闭记录、群为空或没有任何内容时返回 ``None``。
 
@@ -235,6 +252,8 @@ class ChatLog:
                 quoted=_quoted_of(quoted),
                 admin=admin,
                 forward=forwards,
+                account_id=account_id,
+                account_name=account_name,
             )
         except Exception as exc:  # 记录是旁路
             _log.debug(f"chat append skipped err={type(exc).__name__}: {exc}")
@@ -276,14 +295,19 @@ class ChatLog:
         quoted: dict[str, Any] | None,
         admin: bool,
         forward: list[dict[str, Any]],
+        account_id: str = "",
+        account_name: str = "",
     ) -> dict[str, Any]:
         is_bot = role == ROLE_BOT
+        account = clip((account_id or "").strip(), NAME_LIMIT)
         with self._lock:
             self._seq += 1
             entry = {
                 "seq": self._seq,
                 "ts": round(time.time(), 3),
                 "group": group,
+                "account_id": account,
+                "account_name": clip((account_name or "").strip(), NAME_LIMIT),
                 "role": ROLE_BOT if is_bot else ROLE_USER,
                 "user_id": clip(user_id or "", NAME_LIMIT),
                 "name": clip((name or "").strip(), NAME_LIMIT)
@@ -303,6 +327,8 @@ class ChatLog:
             if bucket is None:
                 bucket = deque(maxlen=max(1, self.capacity))
                 self._items[group] = bucket
+            if account:
+                self._accounts[group] = account
             bucket.append(entry)
         self._persist(entry)
         return entry
@@ -430,6 +456,11 @@ class ChatLog:
             item.setdefault("quoted", None)
             item.setdefault("admin", False)
             item.setdefault("forward", [])
+            item.setdefault("account_id", "")
+            item.setdefault("account_name", "")
+            account = str(item.get("account_id") or "").strip()
+            if account:
+                self._accounts[group] = account
             self._migrate_forward(item)
             # 旧记录可能存了平台写两遍的条目：迁移时就地合并，不必等它轮转掉
             item["forward"] = self._clean_forward(item["forward"])

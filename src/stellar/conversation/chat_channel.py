@@ -23,11 +23,15 @@ class ChatLogChannel:
         log: ChatLog | None,
         *,
         name_of: Callable[[str], str] | None = None,
+        account_id: str = "",
+        account_name: str = "",
     ) -> None:
         # 不改协议类型：``ReplyChannel`` 是 Protocol，通道实现由装配根注入
         self.inner = inner
         self.log = log
         self.name_of = name_of
+        self.account_id = account_id
+        self.account_name = account_name
 
     async def send(
         self,
@@ -80,7 +84,52 @@ class ChatLogChannel:
             voice=voice,
             sticker=sticker,
             record=ctx.reply_record_id,
+            account_id=ctx.account_id or self.account_id,
+            account_name=ctx.account_name or self.account_name,
         )
 
 
-__all__ = ["ChatLogChannel"]
+class AccountReplyChannel:
+    """多账号回复路由器：按 ``ctx.account_id`` 选通道，缺省回落第一个账号。
+
+    每个账号有自己的 ``AmiyaBotReplyChannel``（键盘 appid、群状态缓存与引用账本
+    都不能跨账号共用），Pipeline 只持有一个通道引用，所以在这里按上下文分流。
+    """
+
+    def __init__(self, channels: dict[str, object], default_id: str = "") -> None:
+        self.channels = channels
+        self.default_id = default_id if default_id in channels else next(iter(channels), "")
+
+    def channel_for(self, ctx: RequestContext) -> object:
+        channel = self.channels.get(ctx.account_id) or self.channels.get(self.default_id)
+        return channel or next(iter(self.channels.values()))
+
+    async def send(
+        self,
+        ctx: RequestContext,
+        text: str,
+        images: Sequence[str] = (),
+        buttons: Sequence[Sequence[Button]] = (),
+        at: bool = False,
+        proactive: bool = False,
+        voice: str = "",
+        sticker: str = "",
+    ) -> None:
+        channel = self.channel_for(ctx)
+        await channel.send(  # type: ignore[attr-defined]
+            ctx,
+            text,
+            images,
+            buttons=buttons,
+            at=at,
+            proactive=proactive,
+            voice=voice,
+            sticker=sticker,
+        )
+
+    def __getattr__(self, name: str):
+        # 兼容只读通道能力访问（群目录等）；多账号时由装配根显式注入对应账号通道
+        return getattr(self.channels[self.default_id], name)
+
+
+__all__ = ["AccountReplyChannel", "ChatLogChannel"]

@@ -19,7 +19,7 @@ from amiyabot.adapters.tencent.qqGlobal import qq_global
 from amiyabot.adapters.tencent.qqGroup.builder import QQGroupChainBuilderOptions
 from amiyabot.builtin.message import Message
 
-from stellar.config import AmbientConfig, BehaviorConfig, Blocklist, Settings
+from stellar.config import AmbientConfig, BehaviorConfig, Blocklist, BotAccount, Settings
 from stellar.conversation.ambient import AmbientWatcher
 from stellar.conversation.at import downgrade_at_other_bot, has_unmatched_at_mark, mentions_other_bot
 from stellar.conversation.chat_channel import ChatLogChannel
@@ -46,6 +46,7 @@ from stellar.conversation.trigger import (
     build_context,
     classify,
 )
+from stellar.core.accounts import AccountGroupMap
 from stellar.core.chatlog import ROLE_USER, ChatLog
 from stellar.core.contracts import PLACEHOLDER_TEXTS, RequestContext
 from stellar.core.errors import StellarError
@@ -81,8 +82,20 @@ class QQBotGateway:
         blocklist: Blocklist | None = None,
         group_cfg_of: Callable[[str], BehaviorConfig] | None = None,
         chatlog: ChatLog | None = None,
+        account: BotAccount | None = None,
+        channel: object | None = None,
+        group_map: AccountGroupMap | None = None,
     ) -> None:
         self._settings = settings
+        # 一个 gateway 只服务一个账号：连接凭据、键盘 appid、引用账本与群归属都按它隔离
+        accounts = settings.secrets.accounts
+        self._account = account or (accounts[0] if accounts else BotAccount(
+            qq_appid=settings.secrets.qq_appid,
+            qq_client_secret=settings.secrets.qq_client_secret,
+            qq_token=settings.secrets.qq_token,
+        ))
+        self._channel = channel
+        self._group_map = group_map
         self._pipeline = pipeline
         self._watcher = watcher
         # 与 Pipeline 共用同一份票据表（装配根传入）；单独构造只用于测试
@@ -117,8 +130,11 @@ class QQBotGateway:
         blocklist: Blocklist | None = None,
         group_cfg_of: Callable[[str], BehaviorConfig] | None = None,
         chatlog: ChatLog | None = None,
+        account: BotAccount | None = None,
+        channel: object | None = None,
+        group_map: AccountGroupMap | None = None,
     ) -> QQBotGateway:
-        """装配 ``qq_global`` 适配器并注册消息处理器。"""
+        """装配 ``qq_global`` 适配器并注册消息处理器（多账号时每个账号各建一个）。"""
         gateway = cls(
             settings,
             pipeline,
@@ -131,9 +147,25 @@ class QQBotGateway:
             blocklist,
             group_cfg_of=group_cfg_of,
             chatlog=chatlog,
+            account=account,
+            channel=channel,
+            group_map=group_map,
         )
         gateway._create_bot()
         return gateway
+
+    @property
+    def account(self) -> BotAccount:
+        """这个网关服务的机器人账号。"""
+        return self._account
+
+    def _bind_group(self, group_id: str) -> None:
+        """把群记到当前账号名下（控制台按账号切换群聊列表用）。"""
+        if self._group_map is not None and group_id:
+            try:
+                self._group_map.bind(self._account.id, group_id)
+            except Exception as exc:  # 展示归属失败不能挡住消息处理
+                _log.debug(f"account group bind failed err={type(exc).__name__}: {exc}")
 
     def _snap_for(self, group_id: str) -> BehaviorConfig | None:
         if self._group_cfg_of is None or not group_id:
@@ -184,6 +216,8 @@ class QQBotGateway:
                 admin=ctx.is_admin,
                 at=ctx.at_target,
                 at_bot=self._bot_at_name(ctx.channel_id) if at_bot else "",
+                account_id=self._account.id,
+                account_name=self._account.name,
                 # 引用块与 @ 是正文之外的独立字段，不带上聊天窗口就只剩一句裸话
                 quoted={
                     "sender": ctx.quoted_sender,
@@ -202,7 +236,7 @@ class QQBotGateway:
         return self._bot
 
     def _create_bot(self) -> None:
-        secrets = self._settings.secrets
+        account = self._account
         media = self._settings.behavior.media
         bot_cfg = self._settings.behavior.bot
         reply_cfg = self._settings.behavior.reply
@@ -218,7 +252,7 @@ class QQBotGateway:
             download_media_types=(1, 3),
             media_download_timeout=media.download_timeout,
         )
-        adapter = qq_global(secrets.qq_client_secret, default_chain_builder_options=options)
+        adapter = qq_global(account.qq_client_secret, default_chain_builder_options=options)
         _log.info(
             f"media download={'on' if media.download_images else 'off'} "
             f"types=(1,3) timeout={media.download_timeout}s (intranet media needs it, otherwise 850026/40093010)"
@@ -229,20 +263,21 @@ class QQBotGateway:
             f"owner_only={'on' if reply_cfg.button_owner_only else 'off'} "
             f"ttl={reply_cfg.button_ttl_s:g}s"
         )
-        self._bot = AmiyaBot(secrets.qq_appid, secrets.qq_token, adapter=adapter)
+        self._bot = AmiyaBot(account.qq_appid, account.qq_token, adapter=adapter)
         bot = self._bot
         pipeline = self._pipeline
         # 把适配器的 api 交给回复通道：群配置（能否主动发言）只有拿到它才查得到。
         # 注意 ``qq_global()`` 返回的是**工厂函数**，真正的实例在 ``bot.instance`` 上，
         # 直接取 ``adapter.api`` 会拿到 function 而不是 api 对象（启动期直接 AttributeError）。
         # 用 getattr 取 channel：测试里的桩 Pipeline 可能只实现了 handle()。
-        channel = getattr(pipeline, "channel", None)
+        channel = self._channel if self._channel is not None else getattr(pipeline, "channel", None)
         if isinstance(channel, ChatLogChannel):
             # 记录装饰器只包发送；绑 api 与「引用自己」的判定要拿到真正的通道
             channel = channel.inner
         api = getattr(getattr(bot, "instance", None), "api", None)
         if isinstance(channel, AmiyaBotReplyChannel) and api is not None:
             channel.bind_api(api)
+        self._reply_channel = channel
         # 交互回复不走「通道 → Chain」这条普通发送路径，账本要手动回填，
         # 否则「点按钮拿到的回答」被引用时不算点名
         own_sent = channel.remember_sent if isinstance(channel, AmiyaBotReplyChannel) else None
@@ -252,7 +287,7 @@ class QQBotGateway:
         stickers = self._stickers
         tickets = self._tickets or ButtonTicketStore(reply_cfg)
         ambient_cfg = self._settings.behavior.ambient
-        appid = secrets.qq_appid
+        appid = account.qq_appid
 
         def _group_of_msg(data: Message) -> str:
             if bool(getattr(data, "is_direct", False)) or str(getattr(data, "guild_id", "") or ""):
@@ -361,6 +396,9 @@ class QQBotGateway:
             context = build_context(data, msg_bot_cfg, trigger)
             if context is None:
                 return None
+            context.account_id = account.id
+            context.account_name = account.name
+            self._bind_group(context.channel_id)
 
             # 屏蔽用户：drop 连上下文都不留；ignore 只记上下文，不学、不评、不回。
             # 放在采样之前，否则被屏蔽的人照样能塑造群风格与群记忆。
@@ -509,6 +547,9 @@ class QQBotGateway:
                 ),
             )
             context.session_key = session_key
+            context.account_id = account.id
+            context.account_name = account.name
+            self._bind_group(context.channel_id)
             _log.info(
                 f"interaction click session={context.session_key} scene={click.channel} "
                 f"chars={len(click.text)} ticket={verdict} interaction_id={click.event_id} "
@@ -521,7 +562,7 @@ class QQBotGateway:
         """启动长驻进程（收到 SIGINT 时由框架/上层触发关闭）。"""
         if self._bot is None:
             raise StellarError("Bot 尚未创建，请先调用 build()")
-        _log.info("bot starting")
+        _log.info(f"bot starting account={self._account.id} name={self._account.name}")
         await self._bot.start()
 
     async def close(self) -> None:
@@ -530,7 +571,7 @@ class QQBotGateway:
             return
         try:
             await self._bot.close()
-            _log.info("bot closed")
+            _log.info(f"bot closed account={self._account.id}")
         except Exception as exc:  # 关闭失败不应阻塞退出
             _log.warning(f"bot close failed err={type(exc).__name__}: {exc}")
 

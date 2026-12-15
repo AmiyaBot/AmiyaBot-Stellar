@@ -51,6 +51,7 @@ from stellar.config.models import (
     ServerConfig,
     WebUIConfig,
 )
+from stellar.core.accounts import AccountGroupMap
 from stellar.core.billing import BillingStore, day_of
 from stellar.core.chatlog import ChatLog
 from stellar.core.journal import ReplyJournal
@@ -208,6 +209,67 @@ mcp:
     - name: amiya
       url: ""
 """
+
+
+def _mask_accounts(value: Any) -> list[dict[str, Any]]:
+    """账号列表的展示副本：密钥位清空，界面编辑时留空表示沿用原值（明文不出接口）。"""
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        entry = {key: val for key, val in item.items() if key not in ("qq_client_secret", "qq_token")}
+        entry["qq_client_secret"] = ""
+        entry["qq_token"] = ""
+        out.append(entry)
+    return out
+
+
+def _restore_account_secrets(raw: dict[str, Any], changes: dict[str, Any]) -> None:
+    """把提交的 accounts 里留空的密钥补回当前文件里的旧值（按 id 或 appid 对齐）。"""
+    secrets_block = changes.get("secrets")
+    if not isinstance(secrets_block, dict) or "accounts" not in secrets_block:
+        return
+    incoming = secrets_block.get("accounts")
+    if not isinstance(incoming, list):
+        return
+    existing_block = raw.get("secrets") if isinstance(raw.get("secrets"), dict) else {}
+    existing_list = existing_block.get("accounts") if isinstance(existing_block.get("accounts"), list) else []
+    if not existing_list and existing_block:
+        appid = str(existing_block.get("qq_appid") or "").strip()
+        if appid or str(existing_block.get("qq_client_secret") or "").strip():
+            existing_list = [
+                {
+                    "id": appid,
+                    "qq_appid": appid,
+                    "qq_client_secret": existing_block.get("qq_client_secret") or "",
+                    "qq_token": existing_block.get("qq_token") or "",
+                }
+            ]
+    by_id: dict[str, dict[str, Any]] = {}
+    by_appid: dict[str, dict[str, Any]] = {}
+    for entry in existing_list:
+        if not isinstance(entry, dict):
+            continue
+        appid = str(entry.get("qq_appid") or "").strip()
+        ident = str(entry.get("id") or "").strip() or appid
+        if ident:
+            by_id[ident] = entry
+        if appid:
+            by_appid[appid] = entry
+    for item in incoming:
+        if not isinstance(item, dict):
+            continue
+        appid = str(item.get("qq_appid") or "").strip()
+        ident = str(item.get("id") or "").strip() or appid
+        old = by_id.get(ident) or by_appid.get(appid)
+        if old is None:
+            continue
+        if not str(item.get("qq_client_secret") or "").strip():
+            item["qq_client_secret"] = old.get("qq_client_secret") or ""
+        if not str(item.get("qq_token") or "").strip():
+            item["qq_token"] = old.get("qq_token") or ""
 
 
 def _secret_paths() -> set[str]:
@@ -501,6 +563,10 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
     observe_status: Callable[[str], dict[str, Any]] | None = None
     # 分群屏蔽名单：与网关、主链路共用同一个实例
     blocklist: Blocklist | None = None
+    # 群 → 机器人账号归属（群聊管理切换账号时用来分组）
+    group_accounts: AccountGroupMap | None = None
+    # 未注入持久映射时的内存回退（同进程内保存过的群仍可切账号看到）
+    _group_account_local: dict[str, str] = field(default_factory=dict)
     # 热重载：保存成功后由装配根提供的回调（内部投递回事件循环）。
     # None = 救援模式（没有运行中的组件），改动只能重启生效。
     reloader: Callable[[], dict[str, Any]] | None = None
@@ -572,6 +638,8 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
                 if path in SECRET_PATHS:
                     masks[path] = _mask(str(block[item.key] or ""))
                     values[path] = ""
+                elif path == "secrets.accounts":
+                    values[path] = _mask_accounts(block[item.key])
                 else:
                     values[path] = block[item.key]
 
@@ -605,6 +673,7 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
                 "count": self.journal.count() if self.journal is not None else 0,
                 "capacity": self.journal.capacity if self.journal is not None else 0,
             },
+            "accounts": self._accounts_view(),
         }
 
     def _status(self) -> dict[str, Any]:
@@ -617,6 +686,7 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
         return {
             "uptime_s": int(time.time() - self.started_at) if self.started_at else 0,
             "servers": servers,
+            "accounts": self._accounts_view() if settings is not None else [],
             "boot_error": self.boot_error or "",
             "config_ok": self.settings is not None,
             "pid": os.getpid(),
@@ -709,6 +779,7 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
         def one(key: str) -> str:
             return (params.get(key) or [""])[0].strip()
 
+        account = one("account")
         items, total = journal.summaries(
             limit=_int_param(params, "limit", 60, 1, 200),
             offset=_int_param(params, "offset", 0, 0, 100000),
@@ -717,6 +788,7 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
             channel=one("channel"),
             query=one("q"),
             session_key=one("session"),
+            account=account,
         )
         return {
             "ok": True,
@@ -725,6 +797,8 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
             "total": total,
             "capacity": journal.capacity,
             "file": str(journal.path) if journal.path else "",
+            "accounts": self._accounts_view(),
+            "account": account,
         }
 
     def record(self, record_id: str) -> dict[str, Any] | None:
@@ -1014,6 +1088,7 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
             raw = loaded if isinstance(loaded, dict) else {}
 
             changes = _unflatten(values)
+            _restore_account_secrets(raw, changes)
             sections = set(changes)
             merged = _deep_merge(raw, changes)
             if servers is not None:
@@ -1346,15 +1421,18 @@ class _Handler(BaseHTTPRequestHandler):
         elif route == "/api/profiles":
             self._json(HTTPStatus.OK, self.state.profiles_view())
         elif route == "/api/groups":
-            self._json(HTTPStatus.OK, self.state.groups_view())
+            account = (query.get("account") or [""])[0]
+            self._json(HTTPStatus.OK, self.state.groups_view(account))
         elif route == "/api/groups/detail":
             group = (query.get("group") or [""])[0]
-            status, body = self.state.group_detail(group)
+            account = (query.get("account") or [""])[0]
+            status, body = self.state.group_detail(group, account)
             self._json(status, body)
         elif route == "/api/groups/membership":
             raw_ids = (query.get("ids") or [""])[0]
+            account = (query.get("account") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:GROUP_PROBE_LIMIT]
-            self._json(HTTPStatus.OK, self.state.group_membership(ids))
+            self._json(HTTPStatus.OK, self.state.group_membership(ids, account))
         elif route == "/api/groups/chat":
             self._json(HTTPStatus.OK, self.state.group_chat(query))
         elif route == "/api/groups/chat/image":
@@ -1363,8 +1441,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, self.state.group_members(query))
         elif route == "/api/group-names":
             raw_ids = (query.get("ids") or [""])[0]
+            account = (query.get("account") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:50]
-            self._json(HTTPStatus.OK, self.state.group_names(ids))
+            self._json(HTTPStatus.OK, self.state.group_names(ids, account))
         elif route == "/api/dashboard":
             self._json(HTTPStatus.OK, self.state.dashboard())
         elif route == "/api/billing":
@@ -1590,6 +1669,10 @@ class ConsoleHandle:
     def attach_blocklist(self, store: Blocklist) -> None:
         """注入屏蔽名单：网关与主链路用的是同一份内存。"""
         self.server.state.blocklist = store  # type: ignore[attr-defined]
+
+    def attach_group_accounts(self, store: AccountGroupMap | None) -> None:
+        """注入群归属账号映射：群聊管理按账号切换展示时读它。"""
+        self.server.state.group_accounts = store  # type: ignore[attr-defined]
 
     def attach_reload(self, reloader: Callable[[], dict[str, Any]]) -> None:
         """注入热重载回调；保存成功后同步调用，返回值原样给前端。"""

@@ -36,7 +36,7 @@ cp config.yaml.example config.yaml          # 填下面五项
 
 | 字段 | 说明 |
 |---|---|
-| `secrets.qq_appid` / `secrets.qq_client_secret` | QQ 开放平台的机器人 AppID 与 AppSecret |
+| `secrets.qq_appid` / `secrets.qq_client_secret`（或 `secrets.accounts[]`） | QQ 开放平台的机器人 AppID 与 AppSecret；多账号写在 `accounts` 列表 |
 | `llm.api_key` / `llm.model` | 模型的 Key，以及支持 function calling 的模型名 |
 | `mcp.servers[0].url` | MCP 服务的 Streamable HTTP 地址 |
 

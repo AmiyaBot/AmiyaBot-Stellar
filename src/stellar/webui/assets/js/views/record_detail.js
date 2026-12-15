@@ -235,6 +235,7 @@
         const agent = item.agent || {};
         return [
           ["时间", S.fmtClock(item.ts)],
+          ["账号", item.account_name || item.account_id || "—"],
           ["耗时", S.fmtMs(item.ms)],
           ["状态", S.statusMeta(item.status).label],
           ["模式", S.modeMeta(item.mode).label],

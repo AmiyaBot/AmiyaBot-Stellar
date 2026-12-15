@@ -40,6 +40,8 @@
       const saving = ref(false);
       const error = ref("");
       const query = ref("");
+      // 机器人账号：多账号时群列表与聊天记录只展示当前账号下的群
+      const accountId = ref("");
       const selected = ref("");
       const manualOpenid = ref("");
       // 手填 openid 打开的群：本地先占一个位置，保存覆盖后才会出现在后端列表里
@@ -84,6 +86,13 @@
       const blockDraft = ref("");
       const blockSaving = ref(false);
 
+      const accounts = computed(() => view.value?.accounts || []);
+      const accountOptions = computed(() =>
+        accounts.value.map((item) => ({
+          value: item.id,
+          label: item.name && item.name !== item.id ? `${item.name}（${item.id}）` : item.id,
+        })),
+      );
       const groups = computed(() => view.value?.groups || []);
       const allGroups = computed(() => {
         const ids = new Set(groups.value.map((item) => item.id));
@@ -198,15 +207,25 @@
         return Object.prototype.hasOwnProperty.call(sectionDrafts.value[sectionId] || {}, field.key);
       }
 
+      function accountQuery() {
+        return accountId.value ? `&account=${encodeURIComponent(accountId.value)}` : "";
+      }
+
       async function load(options = {}) {
         loading.value = true;
         try {
-          const { data } = await S.request("/api/groups");
+          const path = accountId.value ? `/api/groups?account=${encodeURIComponent(accountId.value)}` : "/api/groups";
+          const { data } = await S.request(path);
           if (!data.ok) {
             error.value = data.message || "读取群聊配置失败";
             return;
           }
           view.value = data;
+          if (!accountId.value || !(data.accounts || []).some((item) => item.id === accountId.value)) {
+            accountId.value = data.account || (data.accounts || [])[0]?.id || "";
+          }
+          // 群名按账号解析：不同机器人看到的是不同的群 openid
+          S.store.activeAccount = accountId.value;
           error.value = "";
           S.needGroupNames((data.groups || []).map((item) => item.id), { force: Boolean(options.forceNames) });
           if (!selected.value && data.groups?.length) selected.value = data.groups[0].id;
@@ -227,7 +246,7 @@
         const ids = allGroups.value.map((item) => item.id).slice(0, 24);
         if (!ids.length) return;
         try {
-          const { data } = await S.request(`/api/groups/membership?ids=${encodeURIComponent(ids.join(","))}`);
+          const { data } = await S.request(`/api/groups/membership?ids=${encodeURIComponent(ids.join(","))}${accountQuery()}`);
           const states = data.states || {};
           for (const item of allGroups.value) {
             if (Object.prototype.hasOwnProperty.call(states, item.id)) item.in_group = states[item.id];
@@ -241,6 +260,7 @@
 
       function chatPath(extra = {}) {
         const query = new URLSearchParams({ group: selected.value, limit: String(CHAT_PAGE), ...extra });
+        if (accountId.value) query.set("account", accountId.value);
         return `/api/groups/chat?${query.toString()}`;
       }
 
@@ -289,7 +309,7 @@
         const batch = ids.slice(0, 20);
         for (const id of batch) memberTried.add(`${group}:${id}`);
         S.request(
-          `/api/groups/members?group=${encodeURIComponent(group)}&users=${encodeURIComponent(batch.join(","))}`,
+          `/api/groups/members?group=${encodeURIComponent(group)}&users=${encodeURIComponent(batch.join(","))}${accountQuery()}`,
         )
           .then(({ data }) => {
             if (!data.ok || !data.names) return;
@@ -469,7 +489,7 @@
         try {
           const { status, data } = await S.request("/api/groups/chat/clear", {
             method: "POST",
-            body: JSON.stringify({ group: selected.value }),
+            body: JSON.stringify({ group: selected.value, account: accountId.value }),
           });
           if (status === 401) return;
           if (!data.ok) return S.toast("没清掉", "error", data.message || `HTTP ${status}`);
@@ -539,7 +559,7 @@
         // 先清掉上一个群：否则网络慢时右侧会拿旧群的档案配新群的标题
         detail.value = null;
         try {
-          const { data } = await S.request(`/api/groups/detail?group=${encodeURIComponent(group)}`);
+          const { data } = await S.request(`/api/groups/detail?group=${encodeURIComponent(group)}${accountQuery()}`);
           // 期间又切了群：这次的结果过期了，丢掉，别覆盖新群
           if (selected.value !== group) return;
           if (!data.ok) {
@@ -561,6 +581,19 @@
         } finally {
           if (selected.value === group) detailLoading.value = false;
         }
+      }
+
+      function selectAccount(id) {
+        const next = String(id || "");
+        if (!next || next === accountId.value) return;
+        accountId.value = next;
+        S.store.activeAccount = next;
+        selected.value = "";
+        detail.value = null;
+        sectionDrafts.value = {};
+        extraGroups.value = [];
+        activeTab.value = "chat";
+        load();
       }
 
       function selectGroup(id) {
@@ -647,6 +680,7 @@
             method: "POST",
             body: JSON.stringify({
               group: selected.value,
+              account: accountId.value,
               version: detail.value?.version ?? null,
               set: setPayload,
               delete: deletePayload,
@@ -753,7 +787,7 @@
         try {
           const { status, data } = await S.request("/api/groups/self-tune/reset", {
             method: "POST",
-            body: JSON.stringify({ group: selected.value }),
+            body: JSON.stringify({ group: selected.value, account: accountId.value }),
           });
           if (status === 401) return;
           if (!data.ok) return S.toast("撤销自动调节失败", "error", data.message || `HTTP ${status}`);
@@ -842,7 +876,7 @@
 
       async function blockRequest(action, user, level) {
         if (!selected.value) return null;
-        const body = { group: selected.value, user_id: user, action };
+        const body = { group: selected.value, user_id: user, action, account: accountId.value };
         if (level) body.level = level;
         const { status, data } = await S.request("/api/groups/blocked", {
           method: "POST",
@@ -912,7 +946,7 @@
         try {
           const { status, data } = await S.request("/api/groups/delete", {
             method: "POST",
-            body: JSON.stringify({ group: target }),
+            body: JSON.stringify({ group: target, account: accountId.value }),
           });
           if (status === 401) return;
           if (!data.ok) return S.toast("没删掉", "error", data.message || `HTTP ${status}`);
@@ -934,7 +968,7 @@
         try {
           const { data } = await S.request(path, {
             method: "POST",
-            body: JSON.stringify({ group_id: selected.value }),
+            body: JSON.stringify({ group_id: selected.value, account: accountId.value }),
           });
           if (!data.ok) return S.toast("重置失败", "error", data.message);
           S.toast(kind === "kb" ? "已忘掉这个群的记忆" : "已忘掉这个群的风格", "success");
@@ -1126,6 +1160,7 @@
 
       return {
         view, detail, loading, detailLoading, saving, error, query, selected, manualOpenid,
+        accounts, accountId, accountOptions, selectAccount,
         sectionDrafts, activeSection, currentSection, sectionOptions, totalOverrideCount,
         globalDraft, advancedOpen, styleOpen,
         groups, presets, fields, groupSections, coreFields, advancedFields, filtered, isDefault, editable,
@@ -1149,6 +1184,16 @@
     template: `
       <div class="gm-shell">
         <aside class="gm-side">
+          <div class="gm-account-switch">
+            <span class="gm-account-label">账号</span>
+            <n-select
+              size="small"
+              :value="accountId"
+              :options="accountOptions"
+              :disabled="accounts.length <= 1"
+              @update:value="selectAccount"
+            />
+          </div>
           <div class="gm-side-head">
             <n-input v-model:value="query" size="small" placeholder="搜索群名或 openid" clearable />
             <n-button quaternary size="small" :loading="loading" @click="refresh">刷新</n-button>

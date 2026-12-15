@@ -1,15 +1,15 @@
 /* ==========================================================================
-   回复记录：左侧时间线 + 右侧链路详情。
+   回复记录：紧凑表格 + 行点击抽屉详情。
    这一页是**排障台**，不是汇报页：默认答案不是「它说了什么」，而是
    「第几步、拿到了什么、为什么走了这一支」。详情区是一个独立组件
    （`record_detail.js`），「群聊管理 → 聊天记录」的抽屉复用的就是它。
-   列表 5 秒轮询，详情不轮询——正在读的那一条不该自己跳走。
+   列表分页，5 秒轮询当前页；抽屉打开时不轮询——正在读的那一条不该自己跳走。
    ========================================================================== */
 
 (() => {
   "use strict";
 
-  const { ref, reactive, computed, onMounted, onBeforeUnmount, watch } = Vue;
+  const { ref, reactive, computed, onMounted, onBeforeUnmount, watch, h } = Vue;
   const S = window.Stellar;
   const store = S.store;
 
@@ -24,10 +24,13 @@
       const file = ref("");
       const loading = ref(false);
       const error = ref("");
-      const selected = ref("");
+      const accounts = ref([]);
+      const page = ref(1);
+      const selectedId = ref("");
+      const drawerOpen = ref(false);
       const detail = ref(null);
       const detailLoading = ref(false);
-      const filters = reactive({ status: "", mode: "", channel: "", q: "" });
+      const filters = reactive({ status: "", mode: "", channel: "", account: "", q: "" });
       let timer = 0;
       let debounce = 0;
 
@@ -51,6 +54,16 @@
         { label: "私聊", value: "direct" },
         { label: "频道", value: "channel" },
       ];
+      const accountOptions = computed(() => [
+        { label: "全部账号", value: "" },
+        ...accounts.value.map((item) => ({
+          value: item.id,
+          label: item.name && item.name !== item.id ? `${item.name}（${item.id}）` : item.id,
+        })),
+      ]);
+      const pageCount = computed(() => Math.max(1, Math.ceil(total.value / LIMIT)));
+      const drawerTitle = computed(() => (detail.value?.id ? `回复记录 · ${detail.value.id}` : "回复记录"));
+
       function query(offset) {
         const params = new URLSearchParams();
         params.set("limit", String(LIMIT));
@@ -58,15 +71,17 @@
         if (filters.status) params.set("status", filters.status);
         if (filters.mode) params.set("mode", filters.mode);
         if (filters.channel) params.set("channel", filters.channel);
+        if (filters.account) params.set("account", filters.account);
         if (filters.q.trim()) params.set("q", filters.q.trim());
         return params.toString();
       }
 
-      async function loadList() {
+      async function loadList(silent = false) {
         if (loading.value) return;
-        loading.value = true;
+        if (!silent) loading.value = true;
         try {
-          const { data } = await S.request(`/api/records?${query(0)}`);
+          const offset = (page.value - 1) * LIMIT;
+          const { data } = await S.request(`/api/records?${query(offset)}`);
           if (!data.ok) {
             error.value = data.message || "读取记录失败";
             return;
@@ -76,73 +91,206 @@
           file.value = data.file || "";
           total.value = data.total || 0;
           list.value = data.records || [];
+          if (Array.isArray(data.accounts)) accounts.value = data.accounts;
           error.value = "";
           S.needGroupNames(list.value.map((item) => item.channel_id).filter(Boolean));
-          if (selected.value && !list.value.some((item) => item.id === selected.value)) {
-            selected.value = "";
-            detail.value = null;
+          if (total.value > 0 && page.value > pageCount.value) {
+            page.value = pageCount.value;
+            if (!silent) loading.value = false;
+            loadList(silent);
+            return;
           }
         } catch (err) {
           error.value = String(err);
         } finally {
-          loading.value = false;
+          if (!silent) loading.value = false;
         }
       }
 
-      async function loadMore() {
-        if (loading.value) return;
-        loading.value = true;
-        try {
-          const { data } = await S.request(`/api/records?${query(list.value.length)}`);
-          if (data.ok) list.value = list.value.concat(data.records || []);
-        } finally {
-          loading.value = false;
-        }
-      }
-
-      async function open(id) {
-        if (!id || detailLoading.value) return;
-        selected.value = id;
+      async function loadDetail(id) {
+        if (!id) return;
         detailLoading.value = true;
-        detail.value = null;
         try {
           const { status, data } = await S.request(`/api/records/${encodeURIComponent(id)}`);
+          if (selectedId.value !== id) return;
           if (status === 404) {
             S.toast("这条记录不在了", "warning", data.message || "");
-            selected.value = "";
+            detail.value = null;
+            return;
+          }
+          if (!data.ok) {
+            error.value = data.message || `HTTP ${status}`;
             return;
           }
           detail.value = data.record || null;
         } catch (err) {
-          error.value = String(err);
+          if (selectedId.value === id) error.value = String(err);
         } finally {
-          detailLoading.value = false;
+          if (selectedId.value === id) detailLoading.value = false;
         }
+      }
+
+      function openRow(row) {
+        const id = row && row.id;
+        if (!id) return;
+        selectedId.value = id;
+        detail.value = null;
+        drawerOpen.value = true;
+        loadDetail(id);
+      }
+
+      function closeDrawer() {
+        detail.value = null;
+        detailLoading.value = false;
+        selectedId.value = "";
+      }
+
+      function onDrawerShow(show) {
+        if (!show) closeDrawer();
       }
 
       function refresh() {
         loadList();
-        if (selected.value) open(selected.value);
+        if (selectedId.value) loadDetail(selectedId.value);
       }
 
       async function clearAll() {
         const { data } = await S.request("/api/records/clear", { method: "POST", body: "{}" });
         if (!data.ok) return S.toast("清空失败", "error", data.message);
-        selected.value = "";
-        detail.value = null;
+        drawerOpen.value = false;
+        closeDrawer();
+        page.value = 1;
         S.toast("已清空内存里的记录", "success", `移除 ${data.removed || 0} 条`);
         await loadList();
       }
 
+      function setPage(next) {
+        if (!next || next === page.value) return;
+        page.value = next;
+        loadList();
+      }
+
+      function tag(label, kind) {
+        const cls = kind || "default";
+        return h("span", { class: `rec-tag is-${cls}` }, label);
+      }
+
+      function channelText(row) {
+        const meta = S.channelMeta(row.channel);
+        const where = row.channel_id ? S.groupLabel(row.channel_id) : "";
+        return where ? `${meta.label} · ${where}` : meta.label;
+      }
+
+      function userText(row) {
+        const user = row.user || {};
+        return user.name || user.id || "—";
+      }
+
+      function traceText(row) {
+        const parts = [];
+        if (row.trace) parts.push(`${row.trace} 事件`);
+        if (row.warnings) parts.push(`${row.warnings} 警告`);
+        if (row.error) parts.push(row.error);
+        return parts.join(" · ") || "—";
+      }
+
+      const columns = computed(() => [
+        {
+          title: "时间",
+          key: "ts",
+          width: 148,
+          render: (row) => S.fmtClock(row.ts),
+        },
+        {
+          title: "账号",
+          key: "account",
+          width: 104,
+          ellipsis: { tooltip: true },
+          render: (row) => row.account_name || row.account_id || "—",
+        },
+        {
+          title: "状态",
+          key: "status",
+          width: 78,
+          render: (row) => {
+            const meta = S.statusMeta(row.status);
+            return tag(meta.label, meta.type);
+          },
+        },
+        {
+          title: "模式",
+          key: "mode",
+          width: 78,
+          render: (row) => {
+            const meta = S.modeMeta(row.mode);
+            return tag(meta.label, meta.type);
+          },
+        },
+        {
+          title: "渠道 / 群",
+          key: "channel",
+          width: 150,
+          ellipsis: { tooltip: true },
+          render: (row) => channelText(row),
+        },
+        {
+          title: "用户",
+          key: "user",
+          width: 104,
+          ellipsis: { tooltip: true },
+          render: (row) => userText(row),
+        },
+        {
+          title: "内容",
+          key: "text",
+          minWidth: 220,
+          ellipsis: { tooltip: true },
+          render: (row) => row.text || "（无内容）",
+        },
+        {
+          title: "回复",
+          key: "reply",
+          minWidth: 220,
+          ellipsis: { tooltip: true },
+          render: (row) => row.reply || "—",
+        },
+        {
+          title: "耗时",
+          key: "ms",
+          width: 76,
+          render: (row) => S.fmtMs(row.ms),
+        },
+        {
+          title: "事件",
+          key: "trace",
+          width: 128,
+          ellipsis: { tooltip: true },
+          render: (row) => traceText(row),
+        },
+      ]);
+
+      function rowProps(row) {
+        return {
+          style: "cursor: pointer;",
+          onClick: () => openRow(row),
+        };
+      }
+
       watch(
-        () => [filters.status, filters.mode, filters.channel],
-        () => loadList(),
+        () => [filters.status, filters.mode, filters.channel, filters.account],
+        () => {
+          page.value = 1;
+          loadList();
+        },
       );
       watch(
         () => filters.q,
         () => {
           window.clearTimeout(debounce);
-          debounce = window.setTimeout(() => loadList(), 280);
+          debounce = window.setTimeout(() => {
+            page.value = 1;
+            loadList();
+          }, 280);
         },
       );
 
@@ -151,10 +299,10 @@
         if (store.recordsFocus) {
           const target = store.recordsFocus;
           store.recordsFocus = "";
-          open(target);
+          openRow({ id: target });
         }
         timer = window.setInterval(() => {
-          if (!document.hidden && !selected.value) loadList();
+          if (!document.hidden && !drawerOpen.value) loadList(true);
         }, 5000);
       });
       onBeforeUnmount(() => {
@@ -163,9 +311,10 @@
       });
 
       return {
-        list, total, enabled, capacity, file, loading, error, selected, detail, detailLoading,
-        filters, statusOptions, modeOptions, channelOptions,
-        loadList, loadMore, open, refresh, clearAll,
+        list, total, enabled, capacity, file, loading, error, page, pageCount,
+        accounts, accountOptions, filters, statusOptions, modeOptions, channelOptions,
+        columns, rowProps, loadList, refresh, clearAll, setPage,
+        drawerOpen, drawerTitle, detail, detailLoading, openRow, closeDrawer, onDrawerShow,
         S, store,
       };
     },
@@ -189,73 +338,49 @@
 
         <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
 
-        <div class="split">
-          <aside class="split-side">
-            <div class="stack" style="gap: 8px">
-              <n-input v-model:value="filters.q" size="small" clearable placeholder="搜内容、用户、会话" />
-              <div class="row" style="gap: 6px">
-                <n-select v-model:value="filters.status" :options="statusOptions" size="small" style="flex: 1" />
-                <n-select v-model:value="filters.mode" :options="modeOptions" size="small" style="flex: 1" />
-              </div>
-              <n-select v-model:value="filters.channel" :options="channelOptions" size="small" />
-
-              <div class="muted" style="font-size: 11.5px">共 {{ total }} 条</div>
-
-              <div class="list-scroll">
-                <div v-if="!list.length" class="empty-line">还没有回复记录。它回应一次就会出现在这里。</div>
-                <div v-else class="stack" style="gap: 0">
-                  <div
-                    v-for="item in list"
-                    :key="item.id"
-                    class="entry"
-                    :class="{ 'is-active': item.id === selected }"
-                    @click="open(item.id)"
-                  >
-                    <div class="entry-head">
-                      <n-tag size="tiny" :bordered="false" :type="S.statusMeta(item.status).type">
-                        {{ S.statusMeta(item.status).label }}
-                      </n-tag>
-                      <n-tag size="tiny" :bordered="false" :type="S.modeMeta(item.mode).type">
-                        {{ S.modeMeta(item.mode).label }}
-                      </n-tag>
-                      <span class="muted" style="font-size: 11px">{{ S.fmtClock(item.ts) }}</span>
-                    </div>
-                    <div class="entry-text">{{ item.text || '（无内容）' }}</div>
-                    <div v-if="item.reply" class="entry-reply">{{ item.reply }}</div>
-                    <div class="entry-meta">
-                      <span>{{ item.user && item.user.name || '—' }}</span>
-                      <span v-if="item.channel_id">{{ S.groupLabel(item.channel_id) }}</span>
-                      <span>{{ S.fmtMs(item.ms) }}</span>
-                      <span v-if="item.trace">{{ item.trace }} 事件</span>
-                      <span v-if="item.warnings" style="color: var(--warn)">{{ item.warnings }} 警告</span>
-                      <span v-if="item.last_stage" class="mono">停在 {{ item.last_stage }}</span>
-                      <span v-if="item.error" style="color: var(--danger)">{{ item.error }}</span>
-                    </div>
-                  </div>
-                  <n-button
-                    v-if="list.length < total"
-                    block
-                    quaternary
-                    size="small"
-                    style="margin-top: 8px"
-                    :loading="loading"
-                    @click="loadMore"
-                  >
-                    加载更多（{{ list.length }}/{{ total }}）
-                  </n-button>
-                </div>
-              </div>
-            </div>
-          </aside>
-
-          <section class="split-main">
-            <div v-if="!selected" class="empty-line" style="padding: 60px 20px">
-              左边是每次回复的时间线。点开一条，能看到从收到消息到发出回复的每一步：判定、上下文、模型请求与原始返回、工具入参与结果、后处理与逐条发送。
-            </div>
-            <n-spin v-else-if="detailLoading" size="large" style="display: block; margin: 60px auto; width: 40px" />
-            <st-record-detail v-else-if="detail" :record="detail" />
-          </section>
+        <div class="rec-toolbar">
+          <n-input v-model:value="filters.q" size="small" clearable placeholder="搜内容、用户、会话" style="min-width: 180px; flex: 1; max-width: 260px" />
+          <n-select v-model:value="filters.status" :options="statusOptions" size="small" style="width: 112px" />
+          <n-select v-model:value="filters.mode" :options="modeOptions" size="small" style="width: 112px" />
+          <n-select v-model:value="filters.channel" :options="channelOptions" size="small" style="width: 112px" />
+          <n-select v-model:value="filters.account" :options="accountOptions" size="small" style="width: 148px" />
+          <span class="spacer"></span>
+          <span class="muted" style="font-size: 11.5px">第 {{ page }} / {{ pageCount }} 页 · 共 {{ total }} 条</span>
         </div>
+
+        <div class="rec-table">
+          <n-data-table
+            :columns="columns"
+            :data="list"
+            :loading="loading"
+            :row-props="rowProps"
+            :pagination="false"
+            :bordered="false"
+            :single-line="true"
+            size="small"
+            flex-height
+          />
+        </div>
+
+        <div class="rec-foot">
+          <n-pagination
+            v-if="total > 0"
+            size="small"
+            :page="page"
+            :page-size="LIMIT"
+            :item-count="total"
+            @update:page="setPage"
+          />
+          <span class="muted" style="font-size: 11.5px">点一行打开完整链路详情</span>
+        </div>
+
+        <n-drawer v-model:show="drawerOpen" placement="right" width="min(960px, 95vw)" @update:show="onDrawerShow">
+          <n-drawer-content :title="drawerTitle" closable>
+            <n-spin v-if="detailLoading" size="large" style="display: block; margin: 60px auto; width: 40px" />
+            <st-record-detail v-else-if="detail" :record="detail" />
+            <div v-else class="empty-line">这条回复记录不在了（可能已被挤掉或清空）。</div>
+          </n-drawer-content>
+        </n-drawer>
       </div>
     `,
   };

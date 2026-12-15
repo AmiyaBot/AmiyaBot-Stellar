@@ -106,6 +106,13 @@ SECRETS = Section(
             kind="secret",
             advanced=True,
         ),
+        Field(
+            "accounts",
+            "机器人账号列表（多账号）",
+            kind="json",
+            wide=True,
+            advanced=True,
+        ),
     ),
 )
 
@@ -1246,10 +1253,11 @@ SECTION_MODELS: dict[str, type[BaseModel]] = {
 }
 
 # 凭据段没有默认值可实例化（必填字段），显式列出空默认
-SECRET_DEFAULTS: dict[str, str] = {
+SECRET_DEFAULTS: dict[str, Any] = {
     "qq_appid": "",
     "qq_token": "",
     "qq_client_secret": "",
+    "accounts": [],
 }
 
 SERVER_FIELDS: tuple[Field, ...] = (

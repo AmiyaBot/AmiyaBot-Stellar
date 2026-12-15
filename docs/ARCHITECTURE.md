@@ -73,6 +73,7 @@ src/stellar/
 │   ├── billing.py       永久追加的 API 费用 JSONL、价格快照与聚合
 │   ├── wire.py          HTTP 报文采集：URL / 状态 / 头 / 体（凭据打码、体积截断）
 │   ├── journal.py       回复记录：环形缓冲 + 可选 JSONL 归档 + 统计聚合
+│   ├── accounts.py      群归属账号映射：记录与持久化群 → 账号 id（控制台按账号切换）
 │   ├── chatlog.py       群聊聊天记录：按群环形缓冲 + 可选 JSONL 归档（控制台聊天窗口）
 │   └── logging.py       日志格式：补 session_key / stage、框架重复输出去重、内存日志环
 ├── config/
@@ -95,7 +96,7 @@ src/stellar/
 │       ├── channel.py   回复通道 + 按钮事件回应
 │       ├── chain.py     正文 / @ / 内联键盘的构造
 │       ├── state.py     群维度配置探测与缓存
-│       ├── groupinfo.py 群名称 / 群档案 / 在群状态解析与缓存（控制台展示）
+│       ├── groupinfo.py 群名称 / 群档案 / 在群状态解析与缓存 + 多账号目录路由（控制台展示）
 │       └── payload.py   事件体归一化
 ├── agent/
 │   ├── agent.py         多轮工具调用循环 + 各类降级

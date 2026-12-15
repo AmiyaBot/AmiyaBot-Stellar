@@ -56,6 +56,7 @@
     voices: { loading: false, loaded: false, error: "", preset: [], custom: [] },
     groupNames: {},
     groupNameReasons: {},
+    activeAccount: "",
     groupNameError: "",
     theme: "light",
     scheme: "auto",
@@ -259,7 +260,8 @@
     for (let index = 0; index < ids.length; index += GROUP_NAME_CHUNK) {
       const chunk = ids.slice(index, index + GROUP_NAME_CHUNK);
       try {
-        const { data } = await request(`/api/group-names?ids=${encodeURIComponent(chunk.join(","))}`);
+        const accountPart = store.activeAccount ? `&account=${encodeURIComponent(store.activeAccount)}` : "";
+      const { data } = await request(`/api/group-names?ids=${encodeURIComponent(chunk.join(","))}${accountPart}`);
         // 最后一块的错误才留：前一块成功、后一块失败时，提示对应的是还没名字的那些群
         applyGroupNames(data);
       } catch (error) {
@@ -274,7 +276,8 @@
     if (!id || store.groupNames[id] || groupNamePriority.has(id)) return;
     groupNamePriority.add(id);
     try {
-      const { data } = await request(`/api/group-names?ids=${encodeURIComponent(id)}`);
+      const accountPart = store.activeAccount ? `&account=${encodeURIComponent(store.activeAccount)}` : "";
+      const { data } = await request(`/api/group-names?ids=${encodeURIComponent(id)}${accountPart}`);
       applyGroupNames(data);
       groupNamePending = groupNamePending.filter((item) => item !== id);
     } catch (error) {

@@ -277,6 +277,9 @@ class RequestContext:
     channel_id: str = ""
     guild_id: str = ""
     message_id: str = ""
+    # 收到这条消息的机器人账号（多账号时区分回复通道、聊天记录归属与记录筛选）
+    account_id: str = ""
+    account_name: str = ""
     is_admin: bool = False
     has_image: bool = False
     image_urls: list[str] = field(default_factory=list)  # 平台侧原图 URL（尚未下载）

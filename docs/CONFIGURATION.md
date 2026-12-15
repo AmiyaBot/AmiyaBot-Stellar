@@ -52,9 +52,15 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `qq_appid` | 是 | QQ 机器人 AppID |
-| `qq_client_secret` | 是 | QQ 机器人密钥（AppSecret），传给 `qq_global(client_secret=...)` |
+| `qq_appid` | 是（单账号写法） | QQ 机器人 AppID；配了 `accounts` 时可省，默认镜像第一个账号 |
+| `qq_client_secret` | 是（单账号写法） | QQ 机器人密钥（AppSecret），传给 `qq_global(client_secret=...)` |
 | `qq_token` | 否 | 群机器人 v2 不需要，仅频道老协议使用 |
+| `accounts[]` | 否 | 多机器人账号列表；非空时忽略上面的单账号字段，每个账号各起一个连接 |
+
+`accounts[]` 每项：`id`（账号标识，留空取 `qq_appid`，必须唯一）、`name`（界面显示名，留空同
+`id`）、`qq_appid`（必填）、`qq_client_secret`（必填）、`qq_token`（可选）。多个账号共用同一套
+行为配置与模型配置；群配置与学习档案按群 id 区分，回复记录、聊天记录与控制台「群聊管理」的
+账号切换按账号 id 归属。账号增删或凭据变化仍需重启（`secrets.*` 不热更）。
 
 > 老配置把 `llm_api_key` / `llm_model` / `llm_base_url` / `llm_vision_model` / `mcp_auth_token` /
 > `web_api_key` 写在这一段里也能启动：loader 会把它们抬到新位置并 warn 一次。
@@ -659,9 +665,11 @@ npm --prefix frontend run build
 ```
 
 - 路由是 hash（`#/config`），刷新保持当前视图。主题默认跟随系统，也可手动切换，选择存在 `localStorage`。
-- 「群聊管理」是群级配置的唯一入口：左侧群列表，右侧是群档案（`/v2/groups/{openid}/info`
+- 「群聊管理」是群级配置的唯一入口：左侧顶部的「账号」下拉在多个机器人账号之间切换当前展示的
+  群列表（只有一个账号时禁用），再往下是群列表，右侧是群档案（`/v2/groups/{openid}/info`
   与 `/bot_state`）加五个页签——聊天记录、群风格、群知识库、群配置（含模型组合）、屏蔽用户。
   群名与档案读不到时只降级那一块，配置照常可改；「所有群 · 默认」那一项写的是全局 `ambient`。
+  群归属按收到消息的账号记录在 `data/group-accounts.json`，切账号只过滤展示、不改群数据。
   群风格页可手改：特征 tag 点 × 删这一条权重，注入文本可整段编辑（留空保存 = 恢复自动）。
   两者写进 `data/style/` 的档案（`block_override` 与 `traits`），规则见 `BEHAVIOR.md` §11。
 - **聊天记录页签**是模拟聊天窗口：用户消息靠左、机器人回复靠右，每行先给名字与时间，
@@ -720,9 +728,11 @@ npm --prefix frontend run build
 - **事件详情按类型分块**：长文本（提示词 / 正文 / 工具回填）先显示；`http` / `wire`
   这类报文拆成「请求 / 响应 / 尝试记录」三块；其余对象各自成块；最后才是标量字段。
   折叠行右侧的 `HTTP 200` 是这一轮的实际状态码。
-- **回复记录页**按事件流组织（结构见 `ARCHITECTURE.md` §一次群消息的处理）：详情有
-  时间线 / 消息 / 上下文 / 原始四个页签。详情是独立组件 `views/record_detail.js`，
-  「群聊管理 → 聊天记录」里点机器人消息弹的抽屉复用的就是它。新增打点用 `core.journal.event(rec, stage, name, ...)`，
+- **回复记录页**是顶部筛选行 + 紧凑表格：列为时间、账号、状态、模式、渠道/群、用户、内容、
+  回复、耗时、事件；账号筛选只列出 `secrets.accounts`，点一行在右侧抽屉打开详情。
+  详情有 时间线 / 消息 / 上下文 / 原始四个页签，是独立组件 `views/record_detail.js`，
+  「群聊管理 → 聊天记录」里点机器人消息弹的抽屉复用的就是它。回复记录在侧栏归入「管理」组。
+  新增打点用 `core.journal.event(rec, stage, name, ...)`，
   `stage` 与 `name` 用短名（前端按 `stage` 过滤、按级别高亮），给人读的说明只放 `summary`；
   单步的输入输出放 `data`，键名保持稳定。打点是旁路，任何异常都由 `event` 内部吞掉。
 - **运行日志页**一行一条、按新到旧：默认读内存日志环（本次进程最近 1500 行，框架日志也在里面），

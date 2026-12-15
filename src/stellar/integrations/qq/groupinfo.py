@@ -616,4 +616,52 @@ def _left_like(reason: str) -> bool:
     return any(word in text for word in _LEFT_WORDS)
 
 
-__all__ = ["GroupInfoCache", "GroupNameDirectory"]
+class AccountGroupDirectory:
+    """多账号群目录路由：按 ``account`` 选该账号的同步目录，缺省回落默认账号。
+
+    每个账号有独立的群名/群档案/在群状态缓存（API 凭据也不同），控制台请求带
+    账号参数时只查对应账号的目录；不带账号（老界面/单账号）沿用默认账号。
+    """
+
+    def __init__(self, directories: dict[str, Any], default: str = "") -> None:
+        self._directories = {str(key): value for key, value in directories.items() if value is not None}
+        self._default = default if default in self._directories else next(iter(self._directories), "")
+
+    @property
+    def error(self) -> str:
+        directory = self._directories.get(self._default)
+        return str(getattr(directory, "error", "") or "") if directory is not None else ""
+
+    def _dir(self, account: str = "") -> Any | None:
+        target = str(account or "").strip()
+        return self._directories.get(target) or self._directories.get(self._default)
+
+    def _call(self, name: str, account: str, *args: Any, default: Any) -> Any:
+        directory = self._dir(account)
+        if directory is None:
+            return default
+        fn = getattr(directory, name, None)
+        if not callable(fn):
+            return default
+        # 不同版本/测试替身的方法签名可能不带 account；只有本包装层知道账号路由
+        return fn(*args)
+
+    def resolve(self, group_ids: Sequence[str], *, account: str = "") -> tuple[dict[str, str], str]:
+        return self._call("resolve", account, group_ids, default=({}, "群名称解析未就绪（控制台未连上机器人）"))
+
+    def reasons(self, group_ids: Sequence[str], *, account: str = "") -> dict[str, str]:
+        return self._call("reasons", account, group_ids, default={})
+
+    def members(self, group_id: str, member_ids: Sequence[str], *, account: str = "") -> tuple[dict[str, str], str]:
+        return self._call(
+            "members", account, group_id, member_ids, default=({}, "成员昵称解析未就绪（控制台未连上机器人）")
+        )
+
+    def detail(self, group_id: str, *, account: str = "") -> tuple[dict[str, Any], str]:
+        return self._call("detail", account, group_id, default=({}, "群信息解析未就绪（控制台未连上机器人）"))
+
+    def membership(self, group_ids: Sequence[str], *, account: str = "") -> tuple[dict[str, bool], str]:
+        return self._call("membership", account, group_ids, default=({}, "在群状态解析未就绪（控制台未连上机器人）"))
+
+
+__all__ = ["AccountGroupDirectory", "GroupInfoCache", "GroupNameDirectory"]

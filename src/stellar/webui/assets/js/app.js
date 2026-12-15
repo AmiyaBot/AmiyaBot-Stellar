@@ -46,7 +46,6 @@
       label: "运行",
       items: [
         { key: "dashboard", label: "控制台", icon: "dashboard" },
-        { key: "records", label: "回复记录", icon: "records" },
         { key: "billing", label: "费用", icon: "billing" },
         { key: "logs", label: "运行日志", icon: "logs" },
       ],
@@ -55,6 +54,7 @@
       label: "管理",
       items: [
         { key: "groups", label: "群聊管理", icon: "groups" },
+        { key: "records", label: "回复记录", icon: "records" },
         { key: "profiles", label: "模型配置", icon: "profiles" },
         { key: "stickers", label: "表情包", icon: "stickers" },
         { key: "config", label: "系统配置", icon: "config" },

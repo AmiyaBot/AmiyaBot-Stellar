@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from stellar.core.billing import valid_schedule
 from stellar.core.contracts import EffortProfile
@@ -141,12 +141,47 @@ def provider_profile(name: str) -> ProviderProfile:
     return PROVIDERS[name]
 
 
+class BotAccount(BaseModel):
+    """一个 QQ 机器人账号（``secrets.accounts[]`` 的一项）。
+
+    ``id`` 是内部稳定标识（记录、群归属与接口参数都用它），留空取 ``qq_appid``；
+    ``name`` 只用于界面展示，留空同 ``id``。一个账号对应一个独立的 ``AmiyaBot`` 连接。
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field("", description="账号标识（留空用 QQ AppID）；记录与控制台切换账号都按它区分。")
+    name: str = Field("", description="界面显示名，留空显示账号标识。")
+    qq_appid: str = Field("", description="开放平台 → 机器人 → 开发设置。")
+    qq_token: str = Field("", description="仅频道老协议使用；群机器人留空即可。")
+    qq_client_secret: str = Field("", description="群机器人 v2 用它换 access_token。")
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _blank_to_empty(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @model_validator(mode="after")
+    def _fill_defaults(self) -> BotAccount:
+        if not self.id:
+            object.__setattr__(self, "id", self.qq_appid)
+        if not self.name:
+            object.__setattr__(self, "name", self.id)
+        return self
+
+
 class Secrets(BaseModel):
     """QQ 开放平台凭据（``config.yaml`` 的 ``secrets`` 段）。
 
-    凭据跟着它所属的段走：模型 key 在 ``llm.api_key``、MCP 鉴权在 ``mcp.auth_token``、
-    联网搜索 key 在 ``web.api_key``——配一件事只需要翻一处。这一段只留 QQ 三项，
-    它们没有别的段可归。
+    两种写法等价，``accounts`` 优先：
+
+    - 单账号（向后兼容）：直接写 ``qq_appid`` / ``qq_client_secret`` / ``qq_token``；
+    - 多账号：写 ``accounts: [{id, name, qq_appid, qq_client_secret, qq_token}, ...]``。
+      留空时自动折叠成单账号列表，运行期只读 :attr:`accounts`。
 
     ``config.yaml`` 仍然**不入库**：``secrets`` 不是唯一原因，整份文件都含凭据，
     仓库里只提交空模板 ``config.yaml.example``。
@@ -156,11 +191,18 @@ class Secrets(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    qq_appid: str = Field(..., min_length=1, description="开放平台 → 机器人 → 开发设置。")
+    qq_appid: str = Field("", description="开放平台 → 机器人 → 开发设置（单账号简写）。")
     qq_token: str = Field("", description="仅频道老协议使用；群机器人留空即可。")
-    qq_client_secret: str = Field(..., min_length=1, description="群机器人 v2 用它换 access_token。")
+    qq_client_secret: str = Field("", description="群机器人 v2 用它换 access_token。")
+    accounts: list[BotAccount] = Field(
+        default_factory=list,
+        description="多机器人账号列表；每项含 id / name / qq_appid / qq_client_secret / qq_token。"
+        "控制台编辑 JSON 时留空密钥表示沿用原值。",
+    )
+    # 是否由单账号简写折叠而来：热重载比对时不把推导出的 accounts 另报一遍
+    _legacy_single: bool = PrivateAttr(default=False)
 
-    @field_validator("*", mode="before")
+    @field_validator("qq_appid", "qq_token", "qq_client_secret", mode="before")
     @classmethod
     def _blank_to_empty(cls, value: Any) -> Any:
         """``key:`` 留空是 YAML 的 null，归一化为空串（这样才会被判「未填」而不是「类型错」）。"""
@@ -169,6 +211,33 @@ class Secrets(BaseModel):
         if isinstance(value, str):
             return value.strip()
         return value
+
+    @model_validator(mode="after")
+    def _normalize_accounts(self) -> Secrets:
+        if self.accounts:
+            first = self.accounts[0]
+            # 单值字段始终镜像第一个账号：老调用点读 secrets.qq_appid 时不会拿到空串
+            object.__setattr__(self, "qq_appid", first.qq_appid)
+            object.__setattr__(self, "qq_token", first.qq_token)
+            object.__setattr__(self, "qq_client_secret", first.qq_client_secret)
+        elif self.qq_appid or self.qq_client_secret or self.qq_token:
+            object.__setattr__(self, "_legacy_single", True)
+            account = BotAccount(
+                id=self.qq_appid,
+                name=self.qq_appid,
+                qq_appid=self.qq_appid,
+                qq_token=self.qq_token,
+                qq_client_secret=self.qq_client_secret,
+            )
+            object.__setattr__(self, "accounts", [account])
+        return self
+
+    @property
+    def primary(self) -> BotAccount:
+        """默认账号（单账号配置也永远有一个）；未配置凭据时返回空账号占位。"""
+        if self.accounts:
+            return self.accounts[0]
+        return BotAccount()
 
 
 class ServerConfig(BaseModel):
@@ -1451,6 +1520,21 @@ class Settings:
     behavior: BehaviorConfig
     # 没有 ``profiles`` 段时为空表：默认模型就是顶层 ``llm``
     profiles: ProfilesSection = field(default_factory=ProfilesSection)
+
+    @property
+    def accounts(self) -> list[BotAccount]:
+        """运行期读取的账号列表（兼容单账号写法，永远按 ``secrets.accounts`` 遍历）。"""
+        return self.secrets.accounts
+
+    def account_of(self, account_id: str) -> BotAccount | None:
+        """按 id 取账号；空 id 或找不到返回 ``None``。"""
+        target = (account_id or "").strip()
+        if not target:
+            return None
+        for account in self.secrets.accounts:
+            if account.id == target:
+                return account
+        return None
 
     def profile_of(self, profile_id: str) -> LLMProfile | None:
         """按 id 取模型配置。"""

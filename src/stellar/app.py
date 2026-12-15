@@ -18,6 +18,7 @@ from stellar.config import (
     LLM_ROLES,
     ROLE_CHAT,
     Blocklist,
+    BotAccount,
     GroupConfigStore,
     LLMConfig,
     Settings,
@@ -29,7 +30,7 @@ from stellar.config import (
     provider_profile,
 )
 from stellar.conversation.ambient import AmbientBuffer, AmbientStore, AmbientWatcher, ParticipationGate
-from stellar.conversation.chat_channel import ChatLogChannel
+from stellar.conversation.chat_channel import AccountReplyChannel, ChatLogChannel
 from stellar.conversation.control import GroupControl
 from stellar.conversation.groupkb import GroupKnowledge
 from stellar.conversation.judge import LLMJudge
@@ -38,6 +39,7 @@ from stellar.conversation.payload import collapse_forward, parse_forward
 from stellar.conversation.pipeline import ConcurrencyLimiter, Pipeline, SessionGate
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import ButtonTicketStore
+from stellar.core.accounts import AccountGroupMap
 from stellar.core.billing import BillingStore
 from stellar.core.chatlog import ChatLog
 from stellar.core.contracts import VIDEO_TOOL_SERVER, WEB_TOOL_SERVER, ProbeReport, ToolCallContext, tool_context_now
@@ -54,6 +56,7 @@ from stellar.integrations.llm import OpenAICompatibleClient
 from stellar.integrations.mcp import StreamableHTTPToolProvider, proxy_label
 from stellar.integrations.media import HttpImageFetcher, HttpImagePrefetcher
 from stellar.integrations.qq.channel import AmiyaBotReplyChannel
+from stellar.integrations.qq.groupinfo import AccountGroupDirectory
 from stellar.integrations.sticker_render import PillowStickerRenderer
 from stellar.integrations.tts import AmiyaTTS, DeepSeekTTS, ModelVerseTTS, tts_configured
 from stellar.integrations.video import VideoToolSession
@@ -96,6 +99,10 @@ class AppContext:
     gateway: QQBotGateway
     images: HttpImageFetcher
     prefetcher: HttpImagePrefetcher
+    # 多账号：每个账号一个网关与独立回复通道（gateway 保留为第一个账号兼容旧调用）
+    gateways: list[QQBotGateway] = field(default_factory=list)
+    channels: dict[str, AmiyaBotReplyChannel] = field(default_factory=dict)
+    account_map: AccountGroupMap | None = None
     # 热重载换下来的旧客户端：可能还有在飞请求，延迟到退出时统一释放
     retired: list[ModelClient] = field(default_factory=list)
     stickers: StickerService | None = None
@@ -110,7 +117,8 @@ class AppContext:
         await self.style.aclose()
         # 群记忆也要收尾：在飞的归纳取消，档案补写一次（只写归纳结果）
         await self.groupkb.aclose()
-        await self.gateway.close()
+        for gateway in self.gateways or [self.gateway]:
+            await gateway.close()
         if self.stickers is not None:
             await self.stickers.aclose()
         await self.provider.aclose()
@@ -122,9 +130,13 @@ class AppContext:
             self.billing.close()
 
     async def serve(self) -> None:
-        """启动机器人长驻，退出时保证资源释放。"""
+        """启动机器人长驻（多账号并行启动），退出时保证资源释放。"""
+        gateways = self.gateways or [self.gateway]
         try:
-            await self.gateway.run()
+            if len(gateways) == 1:
+                await gateways[0].run()
+            else:
+                await asyncio.gather(*(gateway.run() for gateway in gateways))
         finally:
             await self.aclose()
 
@@ -530,15 +542,45 @@ async def assemble(
     # 按钮票据：Pipeline 签发（回复里带了按钮），网关校验（按钮被点）。
     # 必须是同一个实例——两份表各记各的，过期判定就形同虚设。
     tickets = ButtonTicketStore(behavior.reply, cfg_of=group_config.reply_for)
-    channel = AmiyaBotReplyChannel(behavior.reply, settings.secrets.qq_appid)
 
     def _bot_name(group_id: str) -> str:
         """该群生效的机器人显示名：聊天记录里显示成发言人的名字。"""
         return (group_config.ambient_for(group_id).names or behavior.ambient.names or [""])[0]
 
-    # 所有出站消息都走通道（文本分片 / 图片 / 语音 / 表情四条出口），
-    # 外面套一层记录，聊天窗口才不用在每个发送分支各补一行。
-    recorded_channel = ChatLogChannel(channel, chatlog, name_of=_bot_name)
+    accounts = settings.secrets.accounts
+    if not accounts:
+        # 配置校验保证至少有一个账号；这里兜底只是让直接构造 Settings 的测试能跑
+        accounts = [
+            BotAccount(
+                id=settings.secrets.qq_appid or "default",
+                name=settings.secrets.qq_appid or "default",
+                qq_appid=settings.secrets.qq_appid,
+                qq_client_secret=settings.secrets.qq_client_secret,
+                qq_token=settings.secrets.qq_token,
+            )
+        ]
+    raw_channels: dict[str, AmiyaBotReplyChannel] = {}
+    recorded_channels: dict[str, ChatLogChannel] = {}
+    for account in accounts:
+        raw_channel = AmiyaBotReplyChannel(behavior.reply, account.qq_appid)
+        raw_channels[account.id] = raw_channel
+        # 所有出站消息都走通道（文本分片 / 图片 / 语音 / 表情四条出口），
+        # 外面套一层记录，聊天窗口才不用在每个发送分支各补一行。
+        recorded_channels[account.id] = ChatLogChannel(
+            raw_channel,
+            chatlog,
+            name_of=_bot_name,
+            account_id=account.id,
+            account_name=account.name,
+        )
+    primary_account_id = accounts[0].id
+    # AppContext.channel 保留为默认账号的原始通道（兼容旧调用：群目录等）
+    channel = raw_channels[primary_account_id]
+    pipeline_channel = (
+        recorded_channels[primary_account_id]
+        if len(recorded_channels) == 1
+        else AccountReplyChannel(recorded_channels, primary_account_id)  # type: ignore[arg-type]
+    )
     # 旁听链路：buffer 存「刚才大家在聊什么」，gate 判「这轮该不该开口」，
     # watcher 用 debounce 把判定压到每个话轮一次；observe_only 时只记 would_join。
     # buffer 必须先建：主链路（@ / 叫名字）的回复也要写进去，
@@ -568,7 +610,7 @@ async def assemble(
         agent=agent,
         memory=memory,
         gate=gate,
-        channel=recorded_channel,
+        channel=pipeline_channel,  # type: ignore[arg-type]
         reply_cfg=behavior.reply,
         bot_cfg=behavior.bot,
         queue_wait_s=behavior.concurrency.queue_wait_s,
@@ -630,19 +672,28 @@ async def assemble(
         )
     else:
         log.info("ambient disabled, only at-mention messages are handled")
-    gateway = QQBotGateway.build(
-        settings,
-        pipeline,
-        watcher,
-        tickets=tickets,
-        style=style,
-        groupkb=groupkb,
-        stickers=stickers,
-        ambient_cfg_of=group_config.ambient_for,
-        blocklist=blocklist,
-        group_cfg_of=group_config.resolve,
-        chatlog=chatlog,
-    )
+    account_map = AccountGroupMap(group_config_root(behavior.ambient.dir).parent / "group-accounts.json")
+    gateways: list[QQBotGateway] = []
+    for account in accounts:
+        gateways.append(
+            QQBotGateway.build(
+                settings,
+                pipeline,
+                watcher,
+                tickets=tickets,
+                style=style,
+                groupkb=groupkb,
+                stickers=stickers,
+                ambient_cfg_of=group_config.ambient_for,
+                blocklist=blocklist,
+                group_cfg_of=group_config.resolve,
+                chatlog=chatlog,
+                account=account,
+                channel=raw_channels[account.id],
+                group_map=account_map,
+            )
+        )
+    gateway = gateways[0]
 
     return AppContext(
         settings=settings,
@@ -666,6 +717,9 @@ async def assemble(
         style=style,
         groupkb=groupkb,
         gateway=gateway,
+        gateways=gateways,
+        channels=raw_channels,
+        account_map=account_map,
         images=images,
         prefetcher=prefetcher,
         stickers=stickers,
@@ -1069,7 +1123,13 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
             # 群名解析：控制台线程 → 机器人事件循环；API 未绑定或没白名单时返回空，
             # 页面用短标识兜底，不影响任何回复链路。
             loop = asyncio.get_running_loop()
-            console.attach_group_names(context.channel.group_directory(loop))
+            directories = {
+                account_id: raw_channel.group_directory(loop)
+                for account_id, raw_channel in context.channels.items()
+            }
+            default_account = context.settings.secrets.accounts[0].id if context.settings.secrets.accounts else ""
+            console.attach_group_names(AccountGroupDirectory(directories, default_account))
+            console.attach_group_accounts(context.account_map)
             # 分群接话配置：与运行期共用同一个 store，写盘后立即影响判定
             console.attach_group_config(context.group_config)
             console.attach_observe_status(context.watcher.observe_status)
