@@ -1899,9 +1899,9 @@ body {
   white-space: nowrap;
 }
 .rec-tag.is-success {
-  color: var(--mint);
-  border-color: color-mix(in srgb, var(--mint) 35%, transparent);
-  background: color-mix(in srgb, var(--mint) 10%, transparent);
+  color: var(--mint-ink);
+  border-color: color-mix(in srgb, var(--mint-ink) 35%, transparent);
+  background: color-mix(in srgb, var(--mint-ink) 10%, transparent);
 }
 .rec-tag.is-info {
   color: var(--accent-strong);
