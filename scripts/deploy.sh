@@ -2,17 +2,17 @@
 # ============================================================================
 # 发布到线上：本机提交推送后运行，远端拉代码、重建镜像、重启容器并自检。
 #
-#   STELLAR_REMOTE=<host> STELLAR_DIR=<dir> ./scripts/deploy.sh              # push 当前分支 + 远端重建
-#   STELLAR_SKIP_PUSH=1 STELLAR_REMOTE=<host> STELLAR_DIR=<dir> ./scripts/deploy.sh   # 已推送过，只重建
-#   STELLAR_BRANCH=v1.2.0 STELLAR_REMOTE=<host> STELLAR_DIR=<dir> ./scripts/deploy.sh # 发布到指定 tag/分支（回滚也用它）
+#   ./scripts/deploy.sh              # push 当前分支 + 远端重建
+#   STELLAR_SKIP_PUSH=1 ./scripts/deploy.sh   # 已推送过，只重建
+#   STELLAR_BRANCH=v1.2.0 ./scripts/deploy.sh # 发布到指定 tag/分支（回滚也用它）
 #
 # 线上目录是 git 检出，不是 rsync 副本；config.yaml 在 .gitignore 里，
 # reset --hard 不会碰它——所以线上配置与本机配置可以不同（凭据、MCP 地址）。
 # ============================================================================
 set -euo pipefail
 
-REMOTE="${STELLAR_REMOTE:?请设置 STELLAR_REMOTE（远端 SSH 主机或别名）}"
-DIR="${STELLAR_DIR:?请设置 STELLAR_DIR（远端仓库目录路径）}"
+REMOTE="${STELLAR_REMOTE:-esim-new}"
+DIR="${STELLAR_DIR:-/opt/amiya-stellar}"
 BRANCH="${STELLAR_BRANCH:-main}"
 PIP_INDEX="${PIP_INDEX_URL:-https://pypi.org/simple}"
 
