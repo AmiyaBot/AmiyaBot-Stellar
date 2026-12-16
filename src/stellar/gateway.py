@@ -329,7 +329,14 @@ class QQBotGateway:
                 if ref_id:
                     quoted_self = channel.knows_quote(ref_id, parse_quoted(data)[0])
             msg_bot_cfg, trigger_cfg = _msg_cfgs(data)
-            trigger = classify(data, msg_bot_cfg, trigger_cfg, quoted_self=quoted_self)
+            allow_unmentioned = bool(getattr(pipeline, "has_ambient_plugins", lambda: False)())
+            trigger = classify(
+                data,
+                msg_bot_cfg,
+                trigger_cfg,
+                quoted_self=quoted_self,
+                allow_unmentioned_plugins=allow_unmentioned,
+            )
             # 只在「有歧义」时才去查自己的 openid：
             #   A) mentions 里有别的机器人 → 框架拿它当自己
             #   B) content 里的 @ 标记比 mentions 多 → 有对象不在 mentions 里
@@ -448,8 +455,10 @@ class QQBotGateway:
                 except Exception as exc:  # 收集失败不能挡住回复
                     _log.warning(f"sticker observe failed err={type(exc).__name__}: {exc}")
             if trigger == TRIGGER_AMBIENT:
+                if hasattr(pipeline, "try_plugin_ambient") and await pipeline.try_plugin_ambient(context):
+                    return None
                 # 旁听：只入缓冲 + 重置该群的评估计时器，不产生任何 LLM 调用
-                if watcher is not None:
+                if watcher is not None and _msg_cfgs(data)[1].enabled:
                     watcher.observe(context.channel_id, context)
                 return None
             # 被点名的消息也要进缓冲：否则下一次别人问「那刚才那个呢」，

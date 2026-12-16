@@ -77,6 +77,10 @@ from stellar.core.billing import billing_scope, session_scope
 from stellar.core.contracts import (
     STICKER_ONLY_TEXT,
     ImageFetcher,
+    InteractionResponder,
+    PluginDecision,
+    PluginDispatcher,
+    PluginReply,
     ReplyChannel,
     RequestContext,
     TTSClient,
@@ -101,6 +105,7 @@ from stellar.core.journal import (
     LEVEL_WARN,
     MODE_ANSWER,
     MODE_COMMAND,
+    MODE_PLUGIN,
     MODE_SKIP,
     REASONING_LIMIT,
     STATUS_DEGRADED,
@@ -148,6 +153,7 @@ class Pipeline(_PipelineAmbientMixin):
         journal: ReplyJournal | None = None,
         agents: AgentPool | None = None,
         stickers: StickerService | None = None,
+        plugins: PluginDispatcher | None = None,
     ) -> None:
         self.agent = agent
         # 模型配置：None = 这个部署只有一套模型；有它时按群解析 Agent，默认副本仍是上面那个 ``agent``。
@@ -188,6 +194,7 @@ class Pipeline(_PipelineAmbientMixin):
         # 所以装配根把同一个实例同时交给 Pipeline 和 QQBotGateway。
         self.tickets = tickets or ButtonTicketStore(reply_cfg)
         self.stickers = stickers
+        self.plugins = plugins
         # 持有或等待锁的协程保留强引用，最后一个离开后自动回收群键。
         self._sticker_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -394,6 +401,14 @@ class Pipeline(_PipelineAmbientMixin):
         if command == CMD_MEMORY or command.startswith(f"{CMD_MEMORY} "):
             await self._handle_memory(ctx, text, log, rec)
             return
+
+        if self.plugins is not None and not isinstance(ctx.raw, InteractionResponder):
+            async with self.gate.enter(key, queue_wait_s):
+                plugin_trigger = "direct" if ctx.channel == "direct" else "mention"
+                decision = await self._run_plugin(ctx, rec, trigger=plugin_trigger)
+            if decision.replied or decision.silent:
+                self._record_plugin_decision(rec, decision)
+                return
 
         images_started = time.monotonic()
         images = await self._prepare_images(ctx, log, rec, image_cfg=image_cfg)
@@ -1246,6 +1261,99 @@ class Pipeline(_PipelineAmbientMixin):
             level=level,
             data={"mode": mode, "status": status, "note": note},
         )
+
+    def has_ambient_plugins(self) -> bool:
+        """当前是否启用且存在无需 @ 的插件处理器。"""
+        if self.plugins is None:
+            return False
+        fn = getattr(self.plugins, "has_ambient_handlers", None)
+        return bool(fn()) if callable(fn) else True
+
+    async def _run_plugin(
+        self,
+        ctx: RequestContext,
+        rec: dict[str, Any] | None,
+        *,
+        trigger: str,
+    ) -> PluginDecision:
+        """在当前会话锁内执行一次插件分发，并通过现有通道实时发送。"""
+        assert self.plugins is not None
+        sent_texts: list[str] = []
+        sent_images: list[str] = []
+        sent_at = False
+
+        async def _send_reply(reply: PluginReply) -> None:
+            nonlocal sent_at
+            body = clean_text(reply.text or "")
+            if not body and not reply.images:
+                return
+            await self.channel.send(
+                ctx,
+                body,
+                reply.images,
+                at=bool(reply.at),
+                proactive=bool(reply.proactive),
+            )
+            if body:
+                sent_texts.append(body)
+            if reply.images:
+                sent_images.extend(reply.images)
+            sent_at = sent_at or bool(reply.at)
+            event(
+                rec,
+                "plugin",
+                "send",
+                summary=f"插件回复 · {len(body)} 字 · 图片 {len(reply.images)} 张",
+                data={"text": clip(body, ANSWER_LIMIT), "images": short_urls(list(reply.images))},
+            )
+
+        try:
+            decision = await self.plugins.dispatch(ctx, trigger, send=_send_reply)
+        except Exception as exc:
+            get_logger(ctx.session_key, stage="plugin").warning(
+                f"plugin dispatch failed err={type(exc).__name__}: {exc}"
+            )
+            decision = PluginDecision(matched=True, failed=True, replied=bool(sent_texts or sent_images))
+
+        if sent_texts or sent_images:
+            joined = "\n".join(sent_texts)
+            self._out(
+                rec,
+                joined,
+                at=sent_at,
+                chunks=sent_texts,
+                sent=len(sent_texts),
+                images=short_urls(sent_images),
+            )
+        if decision.failed:
+            event(
+                rec,
+                "plugin",
+                "error",
+                summary=f"插件执行失败 · {decision.plugin_id or '-'} · {decision.handler or '-'}",
+                level=LEVEL_ERROR if decision.replied else LEVEL_WARN,
+                data={
+                    "plugin_id": decision.plugin_id,
+                    "handler": decision.handler,
+                    "replied": decision.replied,
+                },
+            )
+        return decision
+
+    def _record_plugin_decision(self, rec: dict[str, Any] | None, decision: PluginDecision) -> None:
+        if rec is None:
+            return
+        rec["plugin"] = {
+            "plugin_id": decision.plugin_id,
+            "handler": decision.handler,
+            "elapsed_ms": decision.elapsed_ms,
+        }
+        if decision.failed and decision.replied:
+            self._mark(rec, MODE_PLUGIN, STATUS_ERROR, f"插件 {decision.plugin_id} 部分回复后失败")
+        elif decision.silent:
+            self._mark(rec, MODE_PLUGIN, STATUS_SKIPPED, f"插件 {decision.plugin_id} 拦截或空回复")
+        else:
+            self._mark(rec, MODE_PLUGIN, STATUS_OK, f"插件 {decision.plugin_id} 已回复")
 
     def _stage(self, rec: dict[str, Any] | None, name: str, since: float) -> float:
         """记一段耗时，返回当前时间（便于把下一段接上）。"""

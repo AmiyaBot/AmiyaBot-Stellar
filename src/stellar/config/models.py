@@ -759,7 +759,7 @@ class AgentConfig(BaseModel):
 # 可按群覆盖边界：只有标记为 ``global_only`` 的段或字段仅限全局配置，
 # 其余在模型里声明的字段自动支持按群覆盖与表单识别。
 GLOBAL_ONLY_SECTIONS: frozenset[str] = frozenset(
-    {"secrets", "llm", "mcp", "logging", "webui", "system", "profiles"}
+    {"secrets", "llm", "mcp", "logging", "webui", "system", "profiles", "plugins"}
 )
 KNOWN_JOIN_SIGNALS: tuple[str, ...] = ("why_question",)
 _TTS_PROVIDER_SPECIFIC_FIELDS: frozenset[str] = frozenset({"voice_id", "voice_source", "language", "speed"})
@@ -1488,6 +1488,20 @@ class SystemConfig(BaseModel):
     )
 
 
+class PluginsConfig(BaseModel):
+    """插件加载与消息优先分发配置（仅全局生效）。"""
+
+    enabled: bool = Field(True, description="是否启用插件加载与优先分发，修改后需重启生效。")
+    allow_unmentioned: bool = Field(
+        True, description="允许不要求 @ 的插件处理器在关闭 AI 旁听时依然响应群消息。"
+    )
+    dirs: list[str] = Field(
+        default_factory=list, description="额外插件来源目录（源码根目录或 zip 目录，相对工作目录）。"
+    )
+    store_dir: str = Field("data/plugins", description="上传插件包、解压副本、插件配置与状态的存储目录。")
+    handler_timeout_s: float = Field(20.0, gt=0, le=300, description="单个插件处理器执行超时（秒）。")
+
+
 class BehaviorConfig(BaseModel):
     """``config.yaml`` 的全部行为参数（缺字段自动取默认值）。"""
 
@@ -1510,6 +1524,7 @@ class BehaviorConfig(BaseModel):
     tts: TTSConfig = Field(default_factory=TTSConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     webui: WebUIConfig = Field(default_factory=WebUIConfig)
+    plugins: PluginsConfig = Field(default_factory=PluginsConfig)
 
 
 @dataclass(frozen=True)

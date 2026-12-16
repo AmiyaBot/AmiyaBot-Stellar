@@ -76,6 +76,7 @@ STATUS_ERROR = "error"
 MODE_ANSWER = "answer"  # 被点名 / 私聊，走完整 Agent
 MODE_JOIN = "join"  # 旁听后的主动接话
 MODE_COMMAND = "command"  # /reset、/style、/memory 等确定性命令
+MODE_PLUGIN = "plugin"  # 插件命中优先回复或拦截
 MODE_SKIP = "skip"  # 判定了但不该回（静默期、空消息、复读……）
 
 
@@ -394,6 +395,7 @@ class ReplyJournal:
                 "chars": {},
             },
             "agent": None,
+            "plugin": None,
             "outbound": {
                 "text": "",
                 "chars": 0,

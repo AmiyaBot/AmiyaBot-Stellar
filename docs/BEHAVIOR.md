@@ -1200,3 +1200,12 @@ pipeline.handle()        回复前 groupkb.block(group_id, 用户这句话)
 ## 14. 群聊表情包
 
 群聊表情包为回复提供可选的图片表达。收集、学习、候选与发送的行为，以及控制台操作和文件布局，统一见 [群聊表情包](STICKER.md)。
+
+## 15. 插件优先
+
+启用 `plugins.enabled` 时，消息按 **内置命令 → 插件 → Agent / 旁听** 的顺序裁决（详见 [PLUGINS.md](PLUGINS.md)）：
+
+- **点名与私聊（`direct` / `mention`）**：`/reset`、`/help`、`/style`、`/memory` 由宿主优先保留；之后在 `SessionGate` 内执行插件分发（不占用 `ConcurrencyLimiter` 的 LLM 槽位，且早于图片下载），按钮交互回调（`InteractionReplyResponder`）直接跳过插件。
+- **无 @ 群消息（`ambient`）**：在入旁听缓冲前先经过 `Pipeline.try_plugin_ambient()`，仅 `check_prefix=False` 且非 `direct_only` 的处理器参与；当 `plugins.allow_unmentioned=true` 时，即使 `ambient.enabled=false` 也可触发无 @ 插件（未命中则直接丢弃，不进旁听）。群处于 `GroupControl` 静默期时同样拦截无 @ 插件。
+- **匹配与排序**：文本匹配读取原始正文 `RequestContext.raw_text`（不含引用块），对 `PLACEHOLDER_TEXTS` 跳过关键词匹配；所有候选按处理器 `level` / 动态 `weight` 降序、再按插件 `priority` 降序、再按加载顺序升序，全局仅选**一个**执行。
+- **回复与异常语义**：命中并产出回复时记为 `MODE_PLUGIN` 并结束（不调 LLM、不写会话记忆）；`message_before_handle` 返回 `False` 或返回空记为静默拦截并结束；未发出任何回复前抛异常/超时时记日志并继续回退 Agent/旁听，若已通过 `data.send` 发出部分回复后才异常，则记 `STATUS_ERROR` 并结束（不再回退 Agent，也不向群发兜底句）。

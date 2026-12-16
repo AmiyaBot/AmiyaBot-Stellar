@@ -69,6 +69,17 @@ def _chain_text(chain: Any) -> str:
     return "\n".join(parts)
 
 
+def _put_image(chain: Chain, target: str) -> None:
+    """按公网 URL 或本地文件路径装配图片节点。"""
+    value = str(target or "").strip()
+    if not value:
+        return
+    if value.startswith(("http://", "https://")):
+        chain.image(url=value)
+    else:
+        chain.image(target=value)
+
+
 def quote_key(text: str) -> str:
     """引用原文的比对键：抹掉 @ / 表情标记与全部空白后的样子。"""
     return "".join(_OWN_NOISE_RE.sub("", text or "").split())
@@ -130,7 +141,7 @@ class InteractionReplyResponder:
                 )
 
         for url in images:
-            chain.image(url=url)
+            _put_image(chain, url)
 
         if chain.chain:
             self._remember(await self._event.reply(chain), text)
@@ -259,7 +270,7 @@ class AmiyaBotReplyChannel:
         if images:
             chain = Chain(data, at=False)
             for url in images:
-                chain.image(url=url)
+                _put_image(chain, url)
             if not chain.chain:
                 get_logger(ctx.session_key, stage="reply").warning(f"image chain empty, urls={list(images)}")
                 return

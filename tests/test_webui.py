@@ -1953,3 +1953,148 @@ def test_read_parsed_caches_yaml_until_file_changes(work_dir: Path, monkeypatch)
     third, _ = state._read_parsed()
     assert parse_calls == 2
     assert third["ambient"]["cooldown_s"] == 333.0
+
+
+def test_plugins_http_endpoints_upload_conflict_toggle_config_and_uninstall(
+    work_dir: Path, monkeypatch
+) -> None:
+    import asyncio
+    import io
+    import zipfile
+
+    from stellar.config.models import PluginsConfig
+    from stellar.plugins.manager import PluginManager
+
+    monkeypatch.chdir(work_dir)
+    state = _state(_write(work_dir))
+
+    # 1) 未装配（救援模式）返回 available=False，写接口返回 503
+    h_empty = _sticker_handler(state, "/api/plugins", headers={"X-Stellar-Token": "s3cret"})
+    h_empty.do_GET()
+    assert h_empty.responses == [200]
+    assert json.loads(h_empty.wfile.getvalue())["available"] is False
+
+    h_unauth = _sticker_handler(state, "/api/plugins")
+    h_unauth.do_GET()
+    assert h_unauth.responses == [401]
+
+    # 2) 装配 PluginManager 后：上传 → 409 → ?replace=1 → 启停 → 配置编辑 → 卸载
+    cfg = PluginsConfig(enabled=True, dirs=[], store_dir=str(work_dir / "store"))
+    mgr = PluginManager(cfg)
+    state.plugins = mgr
+
+    def _zip(version: str, *, with_logo: bool = True) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "__init__.py",
+                "from core import AmiyaBotPluginInstance\n"
+                f"bot = AmiyaBotPluginInstance(name='WebDemo', version='{version}', plugin_id='web-demo', "
+                "global_config_default={'k': 'v1'})\n",
+            )
+            if with_logo:
+                zf.writestr("logo.png", b"\x89PNG\r\n\x1a\n")
+        return buf.getvalue()
+
+    def _multipart_zip(raw: bytes, fname: str = "demo.zip") -> tuple[str, bytes]:
+        boundary = "----StellarPluginBoundary"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{fname}"\r\n'
+            "Content-Type: application/zip\r\n\r\n"
+        ).encode() + raw + f"\r\n--{boundary}--\r\n".encode()
+        return f"multipart/form-data; boundary={boundary}", body
+
+    async def _run_sync_in_thread() -> None:
+        mgr.bind_loop(asyncio.get_running_loop())
+
+        def _sync_http_steps() -> None:
+            ct1, b1 = _multipart_zip(_zip("1.0"))
+            h_up = _sticker_handler(
+                state,
+                "/api/plugins/upload",
+                body=b1,
+                headers={"X-Stellar-Token": "s3cret", "Content-Type": ct1, "Content-Length": len(b1)},
+            )
+            h_up.do_POST()
+            assert h_up.responses == [200]
+            assert json.loads(h_up.wfile.getvalue())["plugin"]["version"] == "1.0"
+
+            # 同 id 未带 replace → 409
+            ct2, b2 = _multipart_zip(_zip("2.0"))
+            h_409 = _sticker_handler(
+                state,
+                "/api/plugins/upload",
+                body=b2,
+                headers={"X-Stellar-Token": "s3cret", "Content-Type": ct2, "Content-Length": len(b2)},
+            )
+            h_409.do_POST()
+            assert h_409.responses == [409]
+            assert json.loads(h_409.wfile.getvalue())["conflict"] is True
+
+            # ?replace=1 → 200
+            h_rep = _sticker_handler(
+                state,
+                "/api/plugins/upload?replace=1",
+                body=b2,
+                headers={"X-Stellar-Token": "s3cret", "Content-Type": ct2, "Content-Length": len(b2)},
+            )
+            h_rep.do_POST()
+            assert h_rep.responses == [200]
+            assert json.loads(h_rep.wfile.getvalue())["plugin"]["version"] == "2.0"
+
+            # logo 路由与防穿越
+            h_logo = _sticker_handler(state, "/api/plugins/logo/web-demo", headers={"X-Stellar-Token": "s3cret"})
+            h_logo.do_GET()
+            assert h_logo.responses == [200]
+            assert h_logo.wfile.getvalue().startswith(b"\x89PNG")
+
+            h_trav = _sticker_handler(state, "/api/plugins/logo/../secret", headers={"X-Stellar-Token": "s3cret"})
+            h_trav.do_GET()
+            assert h_trav.responses == [404]
+
+            # 启停 + 配置读写 + 卸载
+            tog = json.dumps({"plugin_id": "web-demo", "enabled": False}).encode()
+            h_tog = _sticker_handler(
+                state,
+                "/api/plugins/toggle",
+                body=tog,
+                headers={"X-Stellar-Token": "s3cret", "Content-Length": len(tog)},
+            )
+            h_tog.do_POST()
+            assert h_tog.responses == [200] and json.loads(h_tog.wfile.getvalue())["plugin"]["state"] == "disabled"
+
+            tog_on = json.dumps({"plugin_id": "web-demo", "enabled": True}).encode()
+            h_on = _sticker_handler(
+                state, "/api/plugins/toggle", body=tog_on,
+                headers={"X-Stellar-Token": "s3cret", "Content-Length": len(tog_on)},
+            )
+            h_on.do_POST()
+            assert h_on.responses == [200] and json.loads(h_on.wfile.getvalue())["plugin"]["state"] == "loaded"
+
+            h_cfg_get = _sticker_handler(state, "/api/plugins/config/web-demo", headers={"X-Stellar-Token": "s3cret"})
+            h_cfg_get.do_GET()
+            assert h_cfg_get.responses == [200] and "v1" in json.loads(h_cfg_get.wfile.getvalue())["text"]
+
+            cfg_text = "_version: '2.0'\nglobal:\n  k: v2\nchannels: {}\n"
+            cfg_post = json.dumps({"plugin_id": "web-demo", "text": cfg_text}).encode()
+            h_cfg_set = _sticker_handler(
+                state, "/api/plugins/config", body=cfg_post,
+                headers={"X-Stellar-Token": "s3cret", "Content-Length": len(cfg_post)},
+            )
+            h_cfg_set.do_POST()
+            assert h_cfg_set.responses == [200]
+            assert mgr.get("web-demo").instance.get_config("k") == "v2"
+
+            un_body = json.dumps({"plugin_id": "web-demo"}).encode()
+            h_un = _sticker_handler(
+                state, "/api/plugins/uninstall", body=un_body,
+                headers={"X-Stellar-Token": "s3cret", "Content-Length": len(un_body)},
+            )
+            h_un.do_POST()
+            assert h_un.responses == [200] and mgr.snapshot() == []
+
+        await asyncio.to_thread(_sync_http_steps)
+        await mgr.aclose()
+
+    asyncio.run(_run_sync_in_thread())

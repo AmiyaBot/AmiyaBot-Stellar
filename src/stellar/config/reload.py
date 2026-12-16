@@ -42,6 +42,9 @@ _RESTART_FIELDS: dict[str, str] = {
     "media.port": "媒体回调服务在启动时绑定",
     "media.download_images": "媒体下载方式在网关装配时绑定",
     "media.download_timeout": "媒体下载超时在网关装配时绑定",
+    "plugins.enabled": "插件系统在启动时装配加载",
+    "plugins.dirs": "插件扫描目录在启动时加载",
+    "plugins.store_dir": "插件存储目录在启动时绑定",
 }
 
 # 字段已原地写入，但持有连接/实例的组件要重建才是真的生效

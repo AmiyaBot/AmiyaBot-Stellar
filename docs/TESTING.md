@@ -64,6 +64,8 @@
 | 群风格适应 | `BEHAVIOR.md` §11 | `test_style.py` |
 | 群记忆 | `BEHAVIOR.md` §13 | `test_groupkb.py` |
 | 表情包 | `STICKER.md` | `test_stickers.py`、`test_sticker_collect.py`、`test_sticker_dedup.py`、`test_sticker_learn.py`、`test_sticker_send.py`、`test_sticker_pipeline.py` |
+| 插件包校验、加载与管理 | `PLUGINS.md` | `test_plugin_package.py`、`test_plugin_manager.py` |
+| 插件分发与旧插件兼容层 | `PLUGINS.md` | `test_plugin_dispatch.py`、`test_plugin_legacy.py`、`test_plugin_pipeline.py` |
 | 联网搜索 | `BEHAVIOR.md` §12 | `test_websearch.py` |
 | 视频理解 | `VIDEO.md` | `test_video.py` |
 | API 费用账本 | `OPERATIONS.md` §费用 | `test_billing.py` |

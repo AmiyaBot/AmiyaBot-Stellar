@@ -30,7 +30,7 @@
 依赖方向单向，**禁止反向 import**：
 
 ```
-core  ←  config / integrations / persona  ←  agent / stickers / conversation  ←  gateway / app / __main__
+core  ←  config / integrations / persona  ←  agent / stickers / plugins / conversation  ←  gateway / app / __main__
 ```
 
 | 层 | 目录 | 职责 | 允许依赖 |
@@ -41,6 +41,7 @@ core  ←  config / integrations / persona  ←  agent / stickers / conversation
 | 角色 | `persona/` | 人设文本加载 | `core` |
 | 决策 | `agent/` | 多轮工具调用循环、提示词拼装 | `core` + `config` |
 | 表情库 | `stickers/` | 群表情的收集、学习、候选、群统计与持久化 | `core` + `config` |
+| 插件 | `plugins/` | 旧版插件包校验、隔离加载、权重分发与定时任务 | `core` + `config` |
 | 会话 | `conversation/` | 触发判定、旁听、记忆、分片、编排 | 除装配层外均可 |
 | 装配 | `gateway.py` / `app.py` / `__main__.py` | 依赖注入、事件注册、生命周期 | 全部 |
 
@@ -110,6 +111,13 @@ src/stellar/
 │   ├── learn.py         单飞多模态打标与熔断
 │   ├── picker.py        群候选排序、缓存与意图解析
 │   └── service.py       运行时与控制台门面
+├── plugins/             旧版插件兼容与优先分发（见 PLUGINS.md）
+│   ├── package.py       zip 安全校验、单层规范化、AST 静态预检与原子落盘
+│   ├── registry.py      插件记录、优先级排序与本地依赖校验
+│   ├── dispatcher.py    纯逻辑匹配与全局候选排序
+│   ├── runtime.py       PluginDispatcher 运行时实现与超时隔离
+│   ├── manager.py       目录剪枝扫描、生命周期、热替换、启停与主 loop 桥接
+│   └── legacy/          独立包命名空间加载器、消息门面、配置、定时任务与 shims/
 ├── conversation/
 │   ├── memory.py        会话键 + 滑动窗口 + TTL/LRU
 │   ├── reply.py         文本归一 / 长文分片 / 图片剥离 / 按钮指令解析
@@ -137,6 +145,7 @@ src/stellar/
 │   ├── groups_api.py    群聊管理页接口（群配置 / 观察状态 / 聊天记录 / 自调节撤销 / 屏蔽）
 │   ├── profiles_api.py  模型配置页接口（预设 / 角色组合 / 连通测试）
 │   ├── stickers_api.py  表情包与音色管理页接口
+│   ├── plugins_api.py   插件页接口（列表 / 图标 / 上传 / 启停 / 卸载 / 配置）
 │   ├── logs_api.py      运行日志页接口（内存日志环 / 日志文件尾读）
 │   ├── chat_image.py    群聊图片代理：只允许 QQ 图床、不跟随跳转、限大小
 │   ├── schema.py        字段表：分组、标签、控件类型（默认值、约束与说明文字取自 config/models.py）
@@ -165,9 +174,13 @@ trigger.py        四态判定：direct / mention / ambient / ignore
   │                   ├► groupkb.py  入记忆缓冲；攒够条数或话题结束后台归纳（不阻塞本条）
   │                   └► stickers/   收集正文里的动画表情附件（后台下载）
   │
-  ├─ ambient ──► ambient.py    入旁听缓冲，等话轮结束再评估（见 BEHAVIOR.md）
+  ├─ ambient ──► Pipeline.try_plugin_ambient() ─► 命中即结束；未命中且开旁听则进旁听缓冲
   │
   └─ direct / mention
+        ▼
+     内置命令（/reset / /help / /style / /memory）
+        ▼
+     Pipeline._run_plugin()（SessionGate 内、图片准备之前，命中或拦截即结束）
         ▼
      SessionGate（同会话串行，保上下文顺序）
         ▼
@@ -242,9 +255,10 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 | `TTSClient` | 把一段文字合成为 wav 字节，失败返回 `None` | `integrations/tts.py` |
 | `ImageFetcher` / `ImagePrefetcher` | 入向图片转 data URL / 出向图片预热 | `integrations/media.py` |
 | `StickerRenderer` | 表情首帧与感知指纹 | `integrations/sticker_render.py` |
+| `PluginDispatcher` | 匹配并执行已加载插件，产出 `PluginDecision` | `plugins/runtime.py` |
 
 数据对象：`ChatMessage`、`ToolCall`、`ToolSpec`、`ToolResult`、`LLMResponse`、`RequestContext`、
-`Button`、`ProbeReport`、`FaceEmoji`、`StickerFingerprint`。
+`Button`、`ProbeReport`、`FaceEmoji`、`StickerFingerprint`、`PluginInfo`、`PluginReply`、`PluginDecision`。
 
 日志只从 `core/logging.py` 取。用户可读文案按用途各有一个位置，不在函数体里另写：
 

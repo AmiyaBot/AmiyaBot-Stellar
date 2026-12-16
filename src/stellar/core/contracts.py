@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -17,6 +17,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 Role = Literal["system", "user", "assistant", "tool"]
 ChannelKind = Literal["group", "channel", "direct"]
+PluginState = Literal["loaded", "disabled", "failed", "missing_dependency"]
 
 # 消息的来路，决定后续走哪条链路：
 # - direct  ：私聊，直接回；
@@ -304,6 +305,7 @@ class RequestContext:
     quoted_kind: str = ""
     raw: Any = None  # 框架 Message / 交互回调响应器；非框架层只做透传，不解释
     faces: list[FaceEmoji] = field(default_factory=list)
+    raw_text: str = ""  # 去前缀、拼引用块与占位替换前的原始用户正文
 
     @property
     def has_quoted(self) -> bool:
@@ -506,6 +508,68 @@ class TraceSink(Protocol):
         ...
 
 
+@dataclass
+class PluginInfo:
+    """控制台卡片与调度可读的只读元数据视图（不携带插件实例）。"""
+
+    plugin_id: str
+    name: str
+    version: str
+    priority: int = 1
+    plugin_type: str = ""
+    description: str = ""
+    document: str = ""
+    instruction: str = ""
+    source: str = ""  # legacy-source / legacy-zip / upload
+    path: str = ""
+    state: PluginState = "loaded"
+    error: str = ""
+    handler_count: int = 0
+    handled_count: int = 0
+    has_logo: bool = False
+    has_config: bool = False
+    legacy: bool = True
+
+
+@dataclass
+class PluginReply:
+    """单条插件回复内容（纯数据，由通道发送）。"""
+
+    text: str = ""
+    images: list[str] = field(default_factory=list)  # 公网 URL 或本地绝对文件路径
+    at: bool = False
+    proactive: bool = False
+
+
+@dataclass
+class PluginDecision:
+    """一次插件分发结果。"""
+
+    matched: bool = False
+    replied: bool = False  # 至少成功发出过一条回复（含 data.send 与返回值）
+    silent: bool = False  # 选中处理器但返回空 / 被钩子拦截
+    failed: bool = False
+    plugin_id: str = ""
+    handler: str = ""
+    replies: list[PluginReply] = field(default_factory=list)
+    elapsed_ms: int = 0
+
+
+@runtime_checkable
+class PluginDispatcher(Protocol):
+    """插件分发契约（``Pipeline`` 统一依赖它，不碰插件实现细节）。"""
+
+    async def dispatch(
+        self,
+        ctx: RequestContext,
+        trigger: str,
+        *,
+        send: Callable[[PluginReply], Awaitable[None]] | None = None,
+    ) -> PluginDecision:
+        """执行一次匹配与分发；``send`` 用于处理器内 ``data.send`` 实时出站。"""
+        ...
+
+
 __all__ = [
     "AT_ONLY_TEXT",
     "BUILTIN_TOOL_SERVERS",
@@ -522,6 +586,11 @@ __all__ = [
     "LLMResponse",
     "MCPToolInfo",
     "Origin",
+    "PluginDecision",
+    "PluginDispatcher",
+    "PluginInfo",
+    "PluginReply",
+    "PluginState",
     "ProbeReport",
     "ReplyChannel",
     "RequestContext",

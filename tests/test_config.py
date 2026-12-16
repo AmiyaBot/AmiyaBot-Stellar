@@ -697,3 +697,23 @@ def test_tts_amiya_requires_base_url(paths: dict[str, str]) -> None:
 
     filled = _config_with(paths, head + "  base_url: 'http://127.0.0.1:9880'\n")
     assert load_settings(config_path=filled).behavior.tts.effective_base_url == "http://127.0.0.1:9880"
+
+
+def test_plugins_config_defaults_and_store_dir_guard(paths: dict[str, str]) -> None:
+    """plugins 段默认配置合法、仅全局生效，且 store_dir 禁止指向仓库源码目录。"""
+    from stellar.config import GLOBAL_ONLY_SECTIONS, overridable_sections
+
+    assert "plugins" in GLOBAL_ONLY_SECTIONS
+    assert "plugins" not in overridable_sections()
+
+    settings = load_settings(config_path=_minimal_config(paths))
+    assert settings.behavior.plugins.enabled is True
+    assert settings.behavior.plugins.allow_unmentioned is True
+    assert settings.behavior.plugins.dirs == []
+    assert settings.behavior.plugins.store_dir == "data/plugins"
+    assert settings.behavior.plugins.handler_timeout_s == 20.0
+
+    bad = _config_with(paths, _CREDENTIALS + _MINIMAL_MCP + "plugins:\n  store_dir: 'src/stellar'\n")
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(config_path=bad)
+    assert "plugins.store_dir" in "\n".join(excinfo.value.invalid)

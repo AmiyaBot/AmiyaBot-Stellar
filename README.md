@@ -18,6 +18,7 @@
 - **群风格**：在一个群待久了，说话方式慢慢贴近这个群，只学语气、不学立场。
 - **群记忆**：记下群里聊过的事，下次问「上次那个活动」能接得上。只存归纳结果，不存原始消息。
 - **表情包**：收集群里的动画表情，用多模态模型打标签后按需发送。
+- **插件**：兼容加载上一代 Amiya-Bot 插件包（支持源码目录与控制台上传 zip），插件命中优先于 Agent。
 - **多套模型**：模型预设 + 角色组合；给不同的群绑定不同的组合，并按顺序兜底。
 - **可选**：联网搜索（DeepSeek）、语音合成（DeepSeek / 自建 GPT-SoVITS / IndexTTS）。默认都关。
 
@@ -65,6 +66,7 @@ make logs
 | [`docs/CACHING.md`](docs/CACHING.md) | Gemini 显式缓存：开关、生命周期、成本判断 |
 | [`docs/BEHAVIOR.md`](docs/BEHAVIOR.md) | 触发、旁听、输出、按钮、图片与语音、群风格、群记忆、联网搜索 |
 | [`docs/STICKER.md`](docs/STICKER.md) | 表情包：收集、学习、发送 |
+| [`docs/PLUGINS.md`](docs/PLUGINS.md) | 插件：旧版插件包加载、兼容层与优先分发 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 术语、分层、模块、处理链路、契约 |
 | [`docs/UPSTREAM.md`](docs/UPSTREAM.md) | 上游依赖版本约束与已核实的外部接口 |
 | [`docs/TESTING.md`](docs/TESTING.md) | 测试规则，以及「改什么先看哪里」 |

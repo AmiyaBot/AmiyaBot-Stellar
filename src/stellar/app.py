@@ -61,6 +61,7 @@ from stellar.integrations.sticker_render import PillowStickerRenderer
 from stellar.integrations.tts import AmiyaTTS, DeepSeekTTS, ModelVerseTTS, tts_configured
 from stellar.integrations.video import VideoToolSession
 from stellar.integrations.websearch import WebToolSession
+from stellar.plugins import PluginManager, PluginRuntime
 from stellar.stickers import StickerService
 from stellar.webui import PageSource, start_console
 
@@ -109,6 +110,7 @@ class AppContext:
     sticker_llm: ModelClient | None = None
     video_llm: ModelClient | None = None
     billing: BillingStore | None = None
+    plugin_manager: PluginManager | None = None
 
     async def aclose(self) -> None:
         """按「先停外部接入，再关内部资源」的顺序优雅释放。"""
@@ -119,6 +121,8 @@ class AppContext:
         await self.groupkb.aclose()
         for gateway in self.gateways or [self.gateway]:
             await gateway.close()
+        if self.plugin_manager is not None:
+            await self.plugin_manager.aclose()
         if self.stickers is not None:
             await self.stickers.aclose()
         await self.provider.aclose()
@@ -606,6 +610,19 @@ async def assemble(
     # 灰区判官：``judge_enabled`` 可以按群覆盖，所以实例要常备——按全局开关决定建不建，
     # 会让「全局关、某个群单独开」静默失效。不用它的时候成本只是一个引用。
     judge = LLMJudge(llm, behavior.ambient, names=behavior.ambient.names, cfg_of=group_config.ambient_for)
+    plugin_manager = PluginManager(behavior.plugins)
+    plugin_runtime: PluginRuntime | None = None
+    if behavior.plugins.enabled:
+        infos = await plugin_manager.load_all()
+        plugin_runtime = PluginRuntime(plugin_manager, behavior.plugins)
+        loaded_count = sum(1 for item in infos if item.state == "loaded")
+        failed_count = sum(1 for item in infos if item.state in ("failed", "missing_dependency"))
+        log.info(
+            f"plugins on loaded={loaded_count} failed={failed_count} "
+            f"allow_unmentioned={behavior.plugins.allow_unmentioned} store={behavior.plugins.store_dir}"
+        )
+    else:
+        log.info("plugins off (plugins.enabled=false)")
     pipeline = Pipeline(
         agent=agent,
         memory=memory,
@@ -631,6 +648,7 @@ async def assemble(
         journal=journal,
         agents=agent_pool,
         stickers=stickers,
+        plugins=plugin_runtime,
     )
     watcher = AmbientWatcher(
         buffer=ambient_buffer,
@@ -726,6 +744,7 @@ async def assemble(
         sticker_llm=sticker_llm,
         video_llm=video_llm,
         billing=billing,
+        plugin_manager=plugin_manager,
     )
 
 
@@ -1123,6 +1142,9 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
             # 群名解析：控制台线程 → 机器人事件循环；API 未绑定或没白名单时返回空，
             # 页面用短标识兜底，不影响任何回复链路。
             loop = asyncio.get_running_loop()
+            if context.plugin_manager is not None:
+                context.plugin_manager.bind_loop(loop)
+                console.attach_plugins(context.plugin_manager)
             directories = {
                 account_id: raw_channel.group_directory(loop)
                 for account_id, raw_channel in context.channels.items()
