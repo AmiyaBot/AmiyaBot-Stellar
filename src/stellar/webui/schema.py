@@ -505,9 +505,10 @@ LLM = Section(
     fields=(
         Field(
             "provider",
-            "提供商",
+            "协议",
             kind="select",
-            options=("deepseek", "gemini", "doubao", "openai", "astraflow_gemini"),
+            options=("openai", "anthropic", "responses", "gemini"),
+            option_labels=("OpenAI", "Anthropic", "Responses", "Gemini"),
         ),
         Field("api_key", "模型 API Key", kind="secret", required=True),
         Field(
@@ -515,7 +516,7 @@ LLM = Section(
             "模型端点",
             kind="str",
             mono=True,
-            placeholder="https://api.deepseek.com/v1",
+            placeholder="https://api.openai.com/v1",
         ),
         Field(
             "model",
@@ -601,7 +602,7 @@ LLM = Section(
         Field(
             "cache",
             "复用提示词缓存",
-            show_if=("provider", "astraflow_gemini"),
+            show_if=("provider", "gemini"),
             advanced=True,
         ),
         Field(
@@ -611,7 +612,7 @@ LLM = Section(
             min=60,
             step=600,
             unit="秒",
-            show_if=("provider", "astraflow_gemini"),
+            show_if=("provider", "gemini"),
             advanced=True,
         ),
         Field(

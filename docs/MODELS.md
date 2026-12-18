@@ -41,12 +41,13 @@ profiles:
     - id: "cheap"
       name: "便宜"
       llm:
-        provider: deepseek
+        provider: openai
+        base_url: "https://api.deepseek.com/v1"
         model: "deepseek-flash"
     - id: "chat"
       name: "对话"
       llm:
-        provider: astraflow_gemini
+        provider: gemini
         model: "gemini-3.8-flash"
   role_presets:
     - id: "main"
@@ -85,7 +86,7 @@ profiles:
 
 保存只提交改动的那一段（只改 `active` 不会重写预设，只改绑定不会重写组合）。
 
-模型预设弹窗里的「复用提示词缓存 / 缓存有效期」只在 `provider = astraflow_gemini` 时有用，
+模型预设弹窗里的「复用提示词缓存 / 缓存有效期」只在 `provider = gemini` 时有用，
 见 [`CACHING.md`](CACHING.md)。
 
 ## 新增一个角色
@@ -105,7 +106,7 @@ profiles:
 ## 启动日志
 
 ```text
-llm chat=对话 preset=Gemini 对话 + DeepSeek 后台 provider=astraflow_gemini model=gemini-3.8-flash proxy=off default=deepseek-flash
+llm chat=对话 preset=Gemini 对话 + DeepSeek 后台 provider=gemini model=gemini-3.8-flash proxy=off default=deepseek-flash
 role models=join_prefilter->便宜
 group ai bindings=<群>->对话
 ```

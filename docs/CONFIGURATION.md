@@ -95,9 +95,9 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `provider` | `deepseek` | `deepseek` / `gemini` / `doubao` / `openai` / `astraflow_gemini`；决定默认端点、`thinking` 是否发送、思考档位词表 |
+| `provider` | `openai` | `openai` / `anthropic` / `responses` / `gemini`；决定接口协议与默认端点（旧厂商名 `deepseek` / `doubao` / `astraflow_gemini` 会自动折叠） |
 | `api_key` | **必填** | 大模型 API Key |
-| `base_url` | 空 | 端点；留空用 `provider` 的默认地址（DeepSeek 带 `/v1`、AstraFlow Gemini 带 `/v1beta`） |
+| `base_url` | 空 | 端点；留空用 `provider` 对应协议的默认地址（OpenAI/Anthropic/Responses 带 `/v1`、Gemini 带 `/v1beta`） |
 | `model` | **必填** | 模型名，必须支持 function calling |
 | `vision_model` | 空 | 读图或解析视频（含音频/视频媒体）时改用这个模型；**留空即复用 `model`** |
 | `temperature` | `0.3` | 降低发散；开启思考后服务端会忽略它 |
@@ -105,7 +105,7 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 | `timeout_s` | `60` | 单次调用超时 |
 | `max_retries` | `2` | 429 / 5xx / 连接失败 / 超时的额外尝试；4xx **永不重试** |
 | `retry_base_s` | `0.5` | 指数退避基数（带 0.5~1.5 抖动） |
-| `thinking` | 空 | `enabled` / `disabled`。发不发由 provider 决定；豆包配了 `reasoning_effort` 会自动补 `enabled` |
+| `thinking` | 空 | `enabled` / `disabled`。由对应协议客户端按规范映射（OpenAI 如需私有 `thinking` 字段请写进 `extra_body`） |
 | `reasoning_effort` | 空 | `low` / `high` / `max` |
 | `join_thinking` / `join_reasoning_effort` | 空 | 主动接话单独覆盖；留空继承上面两项 |
 | `stop_sequences` | 四个角色标记 | 命中即截断。默认 `\n\nAssistant:` / `\n\nUser:` / `\nAssistant:` / `\nUser:`——模型偶尔在短回复后续写下一轮对话。空列表 = 不传；最多取前 4 个 |
@@ -140,81 +140,61 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 
 实现上的约定：
 
-1. **`thinking` 必须走 `extra_body`**：DeepSeek 的 OpenAI 兼容接口里它是顶层字段，但 Python SDK
-   只认 `extra_body={"thinking": {...}}`，写成顶层会被静默忽略（`llm.build_chat_request` 已处理）。
-2. **带 tools 时必须回传 `reasoning_content`**：DeepSeek 要求把历史各轮的思考原样带回，否则直接 400。
-   链路是 `LLMResponse.reasoning` → `ChatMessage.reasoning` → `assistant.reasoning_content`。
-3. **开思考后 `temperature` 不起作用**，启动日志会 warn 一次；延迟也明显变长。
+1. **厂商私有 `thinking` 字段走 `extra_body`**：OpenAI 协议保持标准 Chat Completions 格式；
+   DeepSeek / 豆包等在 OpenAI 兼容接口里需要的 `{"thinking": {"type": ...}}` 可直接写进 `extra_body`
+   （`extra_body: {"thinking": {"type": "enabled"}}`）。
+2. **带 tools 时必须回传 `reasoning_content`**：OpenAI 协议把历史各轮的思考原样带回
+   （`LLMResponse.reasoning` → `ChatMessage.reasoning` → `assistant.reasoning_content`）。
+3. **开思考后 `temperature` 不起作用**（Anthropic / Responses 开思考时请求体会省去 `temperature`）；延迟也明显变长。
 4. **`max_tokens` 含思考内容**（`completion_tokens_details.reasoning_tokens` 是它的细分项）。
 
 `extra_body` 不能覆盖 `model` / `messages` / `tools` / `tool_choice` / `stream`，配置校验会拦。
 
-### 多提供商（DeepSeek / Gemini / 豆包 / OpenAI / AstraFlow Gemini）
+### 多协议（OpenAI / Anthropic / Responses / Gemini）
 
-`llm.provider` 一个开关决定三件事，换厂商只改它 + 紧接着的 `api_key` / `model`，不动代码：
+`llm.provider` 选择接口协议，配合 `base_url` 对接任意兼容厂商：
 
-| provider | 默认端点（`llm.base_url` 留空时） | `thinking` 字段 | `reasoning_effort` 词表 |
+| provider | 协议 | 默认端点（`llm.base_url` 留空时） | 思考映射 |
 |---|---|---|---|
-| `deepseek` | `https://api.deepseek.com/v1` | 发送 | low / high / max |
-| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai/` | **不发**（发了 400） | low / medium / high / xhigh |
-| `doubao` | `https://ark.cn-beijing.volces.com/api/v3` | 发送 | none ~ max 全档 |
-| `openai` | SDK 默认 | **不发** | low / medium / high |
-| `astraflow_gemini` | `https://api.modelverse.cn/v1beta` | 走 `thinkingConfig` | low / high / max |
+| `openai` | Chat Completions (`/chat/completions`) | `https://api.openai.com/v1` | `reasoning_effort`（`disabled` 时不发） |
+| `anthropic` | Anthropic Messages (`/v1/messages`) | `https://api.anthropic.com/v1` | `thinking.budget_tokens`（1024 / 8192 / 24576） |
+| `responses` | OpenAI Responses (`/responses`) | `https://api.openai.com/v1` | `reasoning.effort`（`max` 归一到 `high`） |
+| `gemini` | Gemini 原生 (`/v1beta/models/{model}:generateContent`) | `https://generativelanguage.googleapis.com/v1beta` | `thinkingConfig.thinkingBudget`（`disabled` → `0`） |
 
-`astraflow_gemini` 是唯一**不走 OpenAI 兼容层**的一项：它发
-`POST {base_url}/models/{model}:generateContent`，请求体是
-`contents` / `parts` / `tools[].functionDeclarations`。AstraFlow 的 Gemini 系列只在这层提供
-（`/v1/chat/completions` 的模型目录里没有 `gemini-*`），所以不能把 `/v1` 或
-`/v1beta/openai/` 填给它。
+**旧厂商名向后兼容**：老配置里的 `deepseek`、`doubao`、`astraflow_gemini` 读入时会自动迁移为对应协议与默认端点（若 `base_url` 留空）：
 
-- `base_url` 必须写到 **`/v1beta`**，代码在后面拼 `/models/{model}:generateContent`；
-  官方 Gemini 也可以指（填 `https://generativelanguage.googleapis.com/v1beta`）。
-- 思考：`thinking: disabled` → `thinkingBudget: 0`；配了 `reasoning_effort` →
-  low / high / max 映射成 1024 / 8192 / 24576。Gemini 3 / 4 建议两者都留空（它的思考关不掉，
-  档位由模型自己决定），留空就不发 `thinkingConfig`。
-- `temperature` 原样发送。Gemini 3 / 4 官方建议保持默认 `1.0`，配低容易进循环。
-- 多轮工具调用要回传 `thoughtSignature`：`ToolCall.extra_content` 自动透传，无需手配。
-- MCP 工具参数里的 `additionalProperties` / `$schema` 这类键会被裁掉——Gemini 的 Schema
-  只认 OpenAPI 3.0 子集，多一个键整个请求 400。
-- 图片：data URL 走 `inlineData`，公网 URL 走 `fileData`（mime 按后缀猜，未知按 `image/jpeg`）。
-- 缓存：`cache: true` 时把稳定段建成显式缓存，后续请求只带 `cache_id`。它与 `tools` 互斥，
-  所以只对无工具调用生效；怎么开、什么时候失效见 [`CACHING.md`](CACHING.md)。
+- `deepseek` → `provider: openai` + `base_url: https://api.deepseek.com/v1`
+- `doubao` → `provider: openai` + `base_url: https://ark.cn-beijing.volces.com/api/v3`
+- `astraflow_gemini` → `provider: gemini` + `base_url: https://api.modelverse.cn/v1beta`
 
-`llm.base_url` 填了就覆盖上表（自建网关 / 私有化部署）。发不发 `thinking` 完全由 provider 决定。
+各协议注意点：
 
-**跟着 provider 自动走的**：默认端点、`thinking` 是否发送、`reasoning_effort` 的合法值、
-豆包的 `thinking: enabled` 自动补齐、`thinking` 在请求体里的位置（`extra_body`）。
+- **`gemini`**：原生 `:generateContent` 请求体是 `contents` / `parts` / `tools[].functionDeclarations`。
+  - `base_url` 必须写到 **`/v1beta`**，代码在后面拼 `/models/{model}:generateContent`；官方 Gemini 留空即可，AstraFlow 填 `https://api.modelverse.cn/v1beta`。
+  - 官方 `generativelanguage.googleapis.com` 只发 `x-goog-api-key`；第三方网关（如 AstraFlow）同时带 `Authorization: Bearer`。
+  - `thinking: disabled` → `thinkingBudget: 0`；配了 `reasoning_effort` → low / high / max 映射成 1024 / 8192 / 24576。Gemini 3 / 4 建议两者都留空。
+  - `temperature` 原样发送。Gemini 3 / 4 官方建议保持默认 `1.0`，配低容易进循环。
+  - 多轮工具调用要回传 `thoughtSignature`：`ToolCall.extra_content` 自动透传，无需手配。
+  - MCP 工具参数里的 `additionalProperties` / `$schema` 这类键会被裁掉——Gemini 的 Schema 只认 OpenAPI 3.0 子集。
+  - 图片：data URL 走 `inlineData`，公网 URL 走 `fileData`（mime 按后缀猜，未知按 `image/jpeg`）。
+  - 缓存：`cache: true` 时把稳定段建成显式缓存，后续请求只带 `cache_id`。它与 `tools` 互斥，所以只对无工具调用生效；详情见 [`CACHING.md`](CACHING.md)。
+- **`anthropic`**：发 `POST {base_url}/messages`（`base_url` 不含 `/v1` 时自动补 `/v1/messages`），鉴权用 `x-api-key` + `anthropic-version`。
+  - `max_tokens` 为协议必填：`0` 时默认补 `4096`；开思考时自动确保 `max_tokens > budget_tokens` 并省略 `temperature`。
+  - 多轮工具调用如有思考块会暂存在 `ToolCall.extra_content` 并原样回传；连续同角色消息自动合并为单条 `content` 块数组。
+- **`responses`**：发 `POST {base_url}/responses`，首条 system 进 `instructions`，工具使用扁平定义，工具结果用 `function_call_output`。
+  - 不发送 `stop`（Responses API 不支持）；开启推理时省略 `temperature`。
+  - 多轮工具调用的 `reasoning` 项通过 `ToolCall.extra_content` 原样回传。
 
-**必须手改的只有两项**：`llm.api_key` 和 `llm.model`——模型名各家不通用。
+`llm.base_url` 填了就覆盖上表默认地址（自建网关 / 私有化部署）。
+
+**必须手改的只有三项**（换厂商时）：`llm.provider`（选择协议）、`llm.base_url`（非默认端点时填写）以及 `llm.api_key` / `llm.model`。
 主力模型原生支持读图时 `vision_model` 留空即可。
 
 **切换三步**：
 
-1. `llm.provider` 改成目标厂商；
+1. `llm.provider` 选定协议，`llm.base_url` 填目标网关端点（官方端点可留空）；
 2. `llm.api_key` 换该厂商的 key，`llm.model` 换模型名（各家不通用）；
-3. `web` / `tts` 走的是 DeepSeek 专属接口，与主模型无关：继续用就在
-   `web.api_key` / `tts.api_key` 各填一把 DeepSeek 官方 key（**开启时必填，没有回落**），
-   否则关掉这两段。
-
-**各家的差异**
-
-- **Gemini**：`reasoning_effort: max` 启动期就报错（词表里没有）；`medium` 会被 `_EFFORT_ALIASES`
-  归一成 `high`，到不了 8192 档；Gemini 3/4 关不掉思考，`thinking: disabled` 是空操作。
-  多轮工具调用要回传 `thought_signature`，由 `ToolCall.extra_content` 自动透传。
-  模型下线快（老模型对新用户直接 404），换模型前先 `models.list`。
-- **AstraFlow Gemini**：换模型前用 `GET /v1beta/models` 看有哪些 id（只列 Gemini 系；
-  不带 key 返回空数组）。模型名写错时 `:generateContent` 返回 404 `model not found`，
-  不是「模型不支持 function calling」。`max_tokens` 落到 `maxOutputTokens`（0 = 不传），
-  `stop_sequences` 最多取前 5 条。
-- **豆包**：`thinking` 与 DeepSeek 同写法（`extra_body.thinking`）。它要求 `reasoning_effort`
-  与 `thinking: enabled` 同时出现，**留空时由 provider 自动补**，不用手配。
-  部分新模型返回 `encrypted_content` 并要求回传，
-  本项目只透传 `reasoning_content`——遇到 `Invalid signature` 就换回返回 `reasoning_content` 的模型。
-- **思考内容的去向**：DeepSeek / 豆包会返回 `reasoning_content`，本项目只把它回传下一轮，
-  不落日志；Gemini 默认不返回。要看得单独查原生接口。
-
-`reasoning_effort` 与 `extra_body.google.thinking_config` **互斥**，同时给会被拒；
-`max_tokens` 含思考 token——设小 + `high` 会把答案截断，保持 `0`（不传）。
+3. `web` / `tts` 走的是独立接口，与主模型无关：继续用就在 `web.api_key` / `tts.api_key` 各填对应 key（**开启时必填，没有回落**），否则关掉这两段。
 
 生效确认看启动日志的 `llm provider=... base=... proxy=...` 与 `config loaded model=... effort=...`。
 
@@ -230,19 +210,21 @@ profiles:
     - id: "p1"                 # 组合与绑定都靠它；不能有空白，最长 32 字符
       name: "便宜模型"          # 显示名；留空时界面用 id
       llm:
-        provider: deepseek
+        provider: openai
+        base_url: "https://api.deepseek.com/v1"
         # 留空 = 复用默认模型的 api_key：同厂商换模型时只改 model
         api_key: ""
         model: "deepseek-chat"
         temperature: 0.7
     - id: "p3"
-      name: "AstraFlow"
+      name: "Gemini"
       llm:
-        provider: astraflow_gemini
+        provider: gemini
+        base_url: "https://api.modelverse.cn/v1beta"
         model: "gemini-3.8-flash"
   role_presets:                # 角色组合：一套模型搭配
     - id: "main"
-      name: "AstraFlow 主力"
+      name: "Gemini 主力"
       roles:
         chat: "p3"             # 群友看得见的回复
         join_prefilter: "p1"   # 接话前判断"要不要开口"，用户看不见

@@ -84,7 +84,9 @@ src/stellar/
 │   ├── blocklist.py     分群屏蔽名单：data/group-block（ignore / drop 两档）
 │   └── reload.py        保存后的热重载：哪些字段原地生效、哪些要重启
 ├── integrations/
-│   ├── llm.py           OpenAI 兼容客户端（tools / tool_calls / 图片 / 重试）
+│   ├── llm.py           OpenAI Chat Completions 客户端（tools / tool_calls / 图片 / 重试）
+│   ├── anthropic.py     Anthropic Messages 客户端（/v1/messages）
+│   ├── responses.py     OpenAI Responses 客户端（/v1/responses）
 │   ├── gemini.py        Gemini 原生协议客户端（generateContent）
 │   ├── media.py         图片下载 → data URL、结果预热（失败不抛）
 │   ├── websearch.py     DeepSeek 搜索/抓取 → 本地工具会话（超时/重试/配额/SSRF）
@@ -242,7 +244,7 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 
 | Protocol | 职责 | 实现 |
 |---|---|---|
-| `LLMClient` | `complete(messages, tools, ...)` → `LLMResponse` | `integrations/llm.py`（OpenAI 兼容）、`integrations/gemini.py`（Gemini 原生） |
+| `LLMClient` | `complete(messages, tools, ...)` → `LLMResponse` | `integrations/llm.py`（OpenAI）、`anthropic.py`（Anthropic）、`responses.py`（Responses）、`gemini.py`（Gemini） |
 | `TraceSink` | 一次运行的事件出口（Agent / 判官），实现必须同步且不抛异常 | `Pipeline` 绑到当前记录上 |
 | `ToolProvider` | `open_sessions()` 建会话、`list_tools()` 发现工具、`probe()` 启动探活 | `integrations/mcp/client.py`（MCP）、`integrations/composite.py`（拼内置工具） |
 | `ToolSession` | `call(name, args)` → `ToolResult`，run-scoped | 同上 |

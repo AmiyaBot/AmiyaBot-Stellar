@@ -47,6 +47,7 @@ from stellar.core.errors import ConfigError
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger, setup_logging
 from stellar.gateway import QQBotGateway
+from stellar.integrations.anthropic import AnthropicClient
 from stellar.integrations.billing import BillingToolSession
 from stellar.integrations.composite import CompositeToolProvider
 from stellar.integrations.gemini import GeminiClient
@@ -57,6 +58,7 @@ from stellar.integrations.mcp import StreamableHTTPToolProvider, proxy_label
 from stellar.integrations.media import HttpImageFetcher, HttpImagePrefetcher
 from stellar.integrations.qq.channel import AmiyaBotReplyChannel
 from stellar.integrations.qq.groupinfo import AccountGroupDirectory
+from stellar.integrations.responses import ResponsesClient
 from stellar.integrations.sticker_render import PillowStickerRenderer
 from stellar.integrations.tts import AmiyaTTS, DeepSeekTTS, ModelVerseTTS, tts_configured
 from stellar.integrations.video import VideoToolSession
@@ -65,8 +67,8 @@ from stellar.plugins import PluginManager, PluginRuntime
 from stellar.stickers import StickerService
 from stellar.webui import PageSource, start_console
 
-# 两条模型链路：OpenAI 兼容层（其余 provider）与 Gemini 原生协议（astraflow_gemini）
-ModelClient = OpenAICompatibleClient | GeminiClient
+# 四种协议客户端：OpenAI Chat / Anthropic Messages / OpenAI Responses / Gemini 原生
+ModelClient = OpenAICompatibleClient | AnthropicClient | ResponsesClient | GeminiClient
 
 
 @dataclass
@@ -156,13 +158,9 @@ def _pick_instructions(report: ProbeReport) -> str | None:
 
 
 def _build_llm(cfg: LLMConfig, billing: BillingStore | None = None) -> ModelClient:
-    """按一套模型参数建客户端（``base_url`` 留空时跟随 provider）。
-
-    ``astraflow_gemini`` 是 Gemini 原生协议，请求体结构完全不同，走另一个客户端；
-    其余 provider 都是 OpenAI 兼容层，换的只是端点与字段写法。
-    """
+    """按一套模型参数建客户端（``base_url`` 留空时跟随协议默认端点）。"""
     base_url = cfg.base_url or provider_profile(cfg.provider).base_url or ""
-    if cfg.provider == "astraflow_gemini":
+    if cfg.provider == "gemini":
         return GeminiClient(
             api_key=cfg.api_key,
             model=cfg.model,
@@ -172,6 +170,26 @@ def _build_llm(cfg: LLMConfig, billing: BillingStore | None = None) -> ModelClie
             proxy=cfg.effective_proxy,
             # 缓存记账要跨重启复用，关掉时传 None（不碰磁盘）
             cache_store=DEFAULT_CACHE_PATH if cfg.cache else None,
+            billing=billing,
+        )
+    if cfg.provider == "anthropic":
+        return AnthropicClient(
+            api_key=cfg.api_key,
+            model=cfg.model,
+            base_url=base_url,
+            cfg=cfg,
+            vision_model=cfg.vision_model,
+            proxy=cfg.effective_proxy,
+            billing=billing,
+        )
+    if cfg.provider == "responses":
+        return ResponsesClient(
+            api_key=cfg.api_key,
+            model=cfg.model,
+            base_url=base_url,
+            cfg=cfg,
+            vision_model=cfg.vision_model,
+            proxy=cfg.effective_proxy,
             billing=billing,
         )
     return OpenAICompatibleClient(

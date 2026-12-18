@@ -52,6 +52,8 @@
 | 思考档位与请求体 | `CONFIGURATION.md` §思考档位 | `test_thinking.py`、`test_llm_request.py` |
 | LLM 重试 | `CONFIGURATION.md` §llm | `test_llm_retry.py` |
 | Gemini 原生协议 | `UPSTREAM.md` §Gemini 原生协议 | `test_gemini.py` |
+| Anthropic Messages 协议 | `UPSTREAM.md` §Anthropic Messages 协议 | `test_anthropic.py` |
+| OpenAI Responses 协议 | `UPSTREAM.md` §OpenAI Responses 协议 | `test_responses.py` |
 | Gemini 显式缓存（记账 / 续期 / 降级） | `CACHING.md` | `test_gemini_cache.py` |
 | 回复分条 | `BEHAVIOR.md` §6 | `test_reply.py` |
 | 回复里的图片链接 | `BEHAVIOR.md` §9 | `test_reply_images.py` |

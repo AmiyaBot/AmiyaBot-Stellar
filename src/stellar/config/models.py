@@ -36,7 +36,7 @@ REQUIRED_FIELD_HINTS: dict[str, str] = {
 
 OPTIONAL_FIELD_HINTS: dict[str, str] = {
     "secrets.qq_token": "QQ 机器人 Token（群机器人 v2 不需要，仅频道老协议使用，可留空）",
-    "llm.base_url": "OpenAI 兼容端点地址（可留空，留空则用 llm.provider 的默认地址）",
+    "llm.base_url": "模型端点地址（可留空，留空则用 llm.provider 对应协议的默认地址）",
     "llm.vision_model": "带图时使用的视觉模型（可留空，留空复用 llm.model）",
     "mcp.auth_token": "MCP 鉴权 Token（可留空，留空表示不带 Authorization 头）",
     "web.api_key": "联网搜索专用的 DeepSeek key（开启 web.enabled 时必填，不复用 llm.api_key）",
@@ -79,65 +79,62 @@ _THINKING_VALUES = frozenset({"enabled", "disabled"})
 
 @dataclass(frozen=True)
 class ProviderProfile:
-    """单个 OpenAI 兼容提供商的差异（只放必须分叉的事实，不建类继承树）。
+    """单个模型协议的默认端点与思考档位差异（只放必须分叉的事实，不建类继承树）。
 
-    放在配置层而不是集成层：配置校验要按 provider 判断 ``reasoning_effort`` 是否合法，
+    放在配置层而不是集成层：配置校验要按协议判断 ``reasoning_effort`` 是否合法，
     而依赖方向是 ``config ← integrations``，config 不能反过来 import llm。
     """
 
     label: str
-    # 留空 = 不指定，交给 SDK 默认（OpenAI 官方端点）
     base_url: str | None
-    # 是否接受 ``extra_body.thinking = {"type": ...}``：DeepSeek / 豆包认，Gemini / OpenAI 不认
-    thinking_field: bool
     # ``reasoning_effort`` 的合法取值（别名会先归一到 low/high/max 再校验）
     effort_values: frozenset[str]
-    # 配了 ``reasoning_effort`` 时是否必须同时发 ``thinking: enabled``。
-    # 豆包是硬约束：不给 thinking 会被判成 disabled，然后报
-    # "Invalid combination of reasoning_effort and thinking type"。
-    needs_thinking: bool = False
 
 
 PROVIDERS: dict[str, ProviderProfile] = {
-    "deepseek": ProviderProfile(
-        label="DeepSeek",
-        base_url="https://api.deepseek.com/v1",
-        thinking_field=True,
+    "openai": ProviderProfile(
+        label="OpenAI",
+        base_url="https://api.openai.com/v1",
+        effort_values=frozenset({"low", "high", "max"}),
+    ),
+    "anthropic": ProviderProfile(
+        label="Anthropic",
+        base_url="https://api.anthropic.com/v1",
+        effort_values=frozenset({"low", "high", "max"}),
+    ),
+    "responses": ProviderProfile(
+        label="Responses",
+        base_url="https://api.openai.com/v1",
         effort_values=frozenset({"low", "high", "max"}),
     ),
     "gemini": ProviderProfile(
         label="Gemini",
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-        thinking_field=False,
-        effort_values=frozenset({"low", "medium", "high", "xhigh"}),
-    ),
-    "doubao": ProviderProfile(
-        label="豆包（火山方舟）",
-        base_url="https://ark.cn-beijing.volces.com/api/v3",
-        thinking_field=True,
-        effort_values=frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"}),
-        needs_thinking=True,
-    ),
-    "openai": ProviderProfile(
-        label="OpenAI",
-        base_url=None,
-        thinking_field=False,
-        effort_values=frozenset({"low", "medium", "high"}),
-    ),
-    # Gemini 原生协议（``/v1beta`` + generateContent）：AstraFlow 的 Gemini 只在这层
-    # 提供，OpenAI 兼容层没有这些模型。请求体由 ``integrations/gemini.py`` 另外组装，
-    # ``thinking_field`` / ``effort_values`` 这两项对原生协议不生效（思考走 thinkingBudget）。
-    "astraflow_gemini": ProviderProfile(
-        label="AstraFlow Gemini",
-        base_url="https://api.modelverse.cn/v1beta",
-        thinking_field=False,
+        base_url="https://generativelanguage.googleapis.com/v1beta",
         effort_values=frozenset({"low", "high", "max"}),
     ),
 }
 
+# 旧厂商写法 → (目标协议, 对应厂商默认端点)：兼容升级前的 config.yaml。
+_LEGACY_PROVIDERS: dict[str, tuple[str, str]] = {
+    "deepseek": ("openai", "https://api.deepseek.com/v1"),
+    "doubao": ("openai", "https://ark.cn-beijing.volces.com/api/v3"),
+    "astraflow_gemini": ("gemini", "https://api.modelverse.cn/v1beta"),
+}
+
+
+def normalize_legacy_provider(provider: str, base_url: str | None = None) -> tuple[str, str | None]:
+    """把旧厂商名折成四协议之一，并在 ``base_url`` 留空时补回原厂商默认端点。"""
+    raw_provider = (provider or "").strip().lower()
+    raw_base = (base_url or "").strip() or None
+    mapped = _LEGACY_PROVIDERS.get(raw_provider)
+    if mapped is not None:
+        protocol, default_base = mapped
+        return protocol, raw_base or default_base
+    return raw_provider or "openai", raw_base
+
 
 def provider_profile(name: str) -> ProviderProfile:
-    """按配置名取 provider 画像（名字由 :class:`LLMConfig` 的 ``Literal`` 锁死）。"""
+    """按配置名取协议画像（名字由 :class:`LLMConfig` 的 ``Literal`` 锁死）。"""
     return PROVIDERS[name]
 
 
@@ -305,9 +302,24 @@ class LLMConfig(BaseModel):
     跟问答用同一个强度通常会超时后静默放弃。
     """
 
-    # 决定默认端点、thinking 字段写法与 effort 合法值；各家差异见 docs/CONFIGURATION.md。
-    # ``astraflow_gemini`` 走 Gemini 原生协议（generateContent），不是 OpenAI 兼容层。
-    provider: Literal["deepseek", "gemini", "doubao", "openai", "astraflow_gemini"] = "deepseek"
+    # 决定接口协议与默认端点（openai / anthropic / responses / gemini）；差异见 docs/CONFIGURATION.md。
+    provider: Literal["openai", "anthropic", "responses", "gemini"] = "openai"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_provider(cls, value: Any) -> Any:
+        """把旧厂商名（deepseek / doubao / astraflow_gemini）折成对应协议与默认端点。"""
+        if not isinstance(value, dict):
+            return value
+        raw_provider = str(value.get("provider") or "").strip().lower()
+        if raw_provider not in _LEGACY_PROVIDERS:
+            return value
+        protocol, default_base = normalize_legacy_provider(raw_provider, value.get("base_url"))
+        migrated = dict(value)
+        migrated["provider"] = protocol
+        if not str(value.get("base_url") or "").strip():
+            migrated["base_url"] = default_base
+        return migrated
 
     # —— 账号与模型（必填项缺失会进「缺失项清单」，不是类型错误）——
     api_key: str = ""
@@ -322,7 +334,7 @@ class LLMConfig(BaseModel):
     # 0 = 不重试。参数与鉴权错误（4xx）永远不重试：重试只会把同一份错误再花一次钱。
     max_retries: int = Field(2, description="只重试 429 / 5xx / 超时；鉴权失败永远不重试。")
     retry_base_s: float = Field(0.5, description="第 n 次重试等 base × 2ⁿ⁻¹，再乘抖动。")
-    # 发不发这个字段由 provider 决定（DeepSeek / 豆包发，Gemini / OpenAI 不认）。
+    # 发不发思考字段由具体协议客户端决定。
     thinking: str | None = Field(None, description="留空跟随服务端；disabled 才能真正关掉。")
     reasoning_effort: str | None = Field(None, description="官方只认 low / high / max；别名会自动归一。")
     join_thinking: str | None = Field(None, description="留空继承上面；接话预算只有 25 秒。")
@@ -345,11 +357,11 @@ class LLMConfig(BaseModel):
         False,
         description="默认关闭；填了地址也要打开它才走代理。换厂商只翻这个开关，不用删地址。",
     )
-    # 只有 astraflow_gemini 认它：把稳定段建成显式缓存，之后按 cache_id 复用。
+    # 只有 gemini 认它：把稳定段建成显式缓存，之后按 cache_id 复用。
     # 缓存与 tools 互斥（带缓存就不能带函数声明），所以只在无工具调用时生效。
     cache: bool = Field(
         False,
-        description="Gemini 显式缓存：复用稳定提示词前缀。只对 astraflow_gemini 生效。",
+        description="Gemini 显式缓存：复用稳定提示词前缀。只对 gemini 生效。",
     )
     cache_ttl_s: float = Field(
         3600.0,

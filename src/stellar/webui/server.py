@@ -208,7 +208,7 @@ secrets:
   qq_client_secret: ""
 
 llm:
-  provider: deepseek
+  provider: openai
   api_key: ""
   model: ""
 

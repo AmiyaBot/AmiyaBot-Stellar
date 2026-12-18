@@ -64,20 +64,18 @@ llm:
   billing_offpeak_output: null
   billing_peak_hours: ""
   billing_peak_days: ""
-  # 提供商：deepseek / gemini / doubao / openai / astraflow_gemini。
-  # 一个开关决定三件事：
+  # 协议：openai / anthropic / responses / gemini。
+  # 一个开关决定两件事：
   #   1. 默认端点（base_url 留空时生效）
-  #   2. thinking 字段发不发（DeepSeek / 豆包发；Gemini / OpenAI 不认，发了 400）
-  #   3. reasoning_effort 的合法值（Gemini 无 max；豆包全档；OpenAI 只有 low/medium/high）
-  # astraflow_gemini 是唯一走 Gemini 原生协议（/v1beta generateContent）的一项：
-  # 端点要写到 /v1beta，思考落到 generationConfig.thinkingConfig.thinkingBudget。
-  provider: deepseek
+  #   2. 请求体组装与响应解析方式（Chat Completions / Messages / Responses / generateContent）
+  # 旧写法（deepseek / doubao / astraflow_gemini）读取时会自动折成对应协议与默认端点。
+  provider: openai
 
   # —— 账号与模型 ——
   api_key: ""
-  # 端点：留空 = 用上面 provider 的默认地址（换厂商不用改这里）。
-  # 只有走自建网关 / 私有化部署时才填。DeepSeek 官方地址必须带 /v1 后缀；
-  # astraflow_gemini 必须带 /v1beta（代码会在后面拼 /models/{model}:generateContent）。
+  # 端点：留空 = 用上面 provider 的默认地址（换厂商填对应协议端点即可）。
+  # OpenAI / Responses 兼容地址通常带 /v1 后缀，Anthropic 带 /v1（自动拼 /messages），
+  # Gemini 必须带 /v1beta（代码会在后面拼 /models/{model}:generateContent）。
   base_url: ""
   # 必须支持 function calling（tools / tool_calls）
   model: ""
@@ -102,10 +100,10 @@ llm:
   retry_base_s: 0.5
 
   # —— 思考档位 ——
-  # 思考开关：enabled / disabled；留空 = 不传，跟随服务端（DeepSeek 默认开）。
+  # 思考开关：enabled / disabled；留空 = 不传，跟随服务端。
   # 提示词遵循度不够时（比如该给按钮却只用文字反问），设 enabled + reasoning_effort: high 再试。
-  # ⚠️ 开启后 temperature 会被服务端忽略（DeepSeek 思考模式的既定行为）；
-  #    带 tools 的请求必须回传每轮 reasoning_content，本项目已自动回传。
+  # ⚠️ DeepSeek 等兼容厂商要求在 extra_body 里显式写 thinking 字段，
+  #    且带 tools 的请求必须回传每轮 reasoning_content（本项目已自动回传）。
   thinking: ""
   # 思考强度：low / high / max。
   # 别名 minimal/medium/xhigh/ultra 会按官方映射表归一（→ low/high/high/max），可直接写。
@@ -163,14 +161,15 @@ profiles:
   #   - id: "p1"
   #     name: "便宜模型"
   #     llm:
-  #       provider: deepseek
+  #       provider: openai
+  #       base_url: "https://api.deepseek.com/v1"
   #       api_key: ""              # 留空复用顶层 key
   #       model: "deepseek-chat"
   #       temperature: 0.7
   #   - id: "p3"
-  #     name: "AstraFlow"
+  #     name: "Gemini 主力"
   #     llm:
-  #       provider: astraflow_gemini
+  #       provider: gemini
   #       model: "gemini-3.8-flash"
   #       cache: true              # 复用稳定提示词前缀（需 4096 token 起，与工具互斥）
   #       cache_ttl_s: 3600

@@ -958,7 +958,7 @@ async def test_build_video_llm_profile_selection() -> None:
                 LLMProfile(
                     id="p3",
                     name="AstraFlow",
-                    llm=LLMConfig(provider="astraflow_gemini", api_key="k2", model="gemini-3.8-flash"),
+                    llm=LLMConfig(provider="gemini", api_key="k2", model="gemini-3.8-flash"),
                 )
             ]
         ),
