@@ -162,7 +162,6 @@ def classify(
     ambient_cfg: AmbientConfig | None = None,
     *,
     quoted_self: bool = False,
-    allow_unmentioned_plugins: bool = False,
 ) -> Trigger:
     """判定一条消息的来路。
 
@@ -182,8 +181,7 @@ def classify(
     说明：``ambient`` **不受前缀约束**——前缀是「怎么跟我说话」的约定，
     不该决定「能不能听见别人聊天」；而「叫名字」属于被点名，所以要受前缀约束。
     """
-    raw_text = (getattr(data, "text", "") or "").strip()
-    text = raw_text
+    text = (getattr(data, "text", "") or "").strip()
     image_urls = extract_image_urls(data)
     video_urls = extract_video_urls(data)
     voice_url, _ = extract_voice(data)
@@ -223,8 +221,6 @@ def classify(
         return TRIGGER_MENTION if strip_prefix(text, bot_cfg)[0] else TRIGGER_IGNORE
 
     if ambient_cfg is None or not ambient_cfg.enabled:
-        if channel == "group" and allow_unmentioned_plugins:
-            return TRIGGER_AMBIENT
         return TRIGGER_IGNORE
     if channel != "group":
         # 频道（guild）暂不旁听：消息形态与群不同，先只把 QQ 群这条链路做对
@@ -247,8 +243,7 @@ def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestCon
     if trigger == TRIGGER_IGNORE:
         return None
 
-    raw_text = (getattr(data, "text", "") or "").strip()
-    text = raw_text
+    text = (getattr(data, "text", "") or "").strip()
     image_urls = extract_image_urls(data)
     video_urls = extract_video_urls(data)
     voice_url, voice_text = extract_voice(data)
@@ -319,7 +314,6 @@ def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestCon
         quoted_kind=quoted_kind,
         raw=data,
         faces=extract_faces(data),
-        raw_text=raw_text,
     )
     context.session_key = build_session_key(context)
     return context

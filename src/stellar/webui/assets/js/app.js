@@ -22,7 +22,6 @@
     records: '<path d="M4 6.5h16"/><path d="M4 12h16"/><path d="M4 17.5h10"/>',
     logs: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.2"/><path d="m7.5 10 2 2-2 2"/><path d="M12.5 14h4"/>',
     stickers: '<rect x="3.5" y="3.5" width="17" height="17" rx="4"/><circle cx="9" cy="9.5" r=".8" fill="currentColor"/><circle cx="15" cy="9.5" r=".8" fill="currentColor"/><path d="M8.5 14.2c1.8 2.4 5.2 2.4 7 0"/>',
-    plugins: '<path d="M14 4a2 2 0 1 1 4 0v2h2v5h-2a2 2 0 1 0 0 4h2v5h-6v-2a2 2 0 1 0-4 0v2H4v-6h2a2 2 0 1 0 0-4H4V6h6V4a2 2 0 1 1 4 0z"/>',
     menu: '<path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/>',
     sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
     moon: '<path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10z"/>',
@@ -58,13 +57,12 @@
         { key: "records", label: "回复记录", icon: "records" },
         { key: "profiles", label: "模型配置", icon: "profiles" },
         { key: "stickers", label: "表情包", icon: "stickers" },
-        { key: "plugins", label: "插件", icon: "plugins" },
         { key: "config", label: "系统配置", icon: "config" },
       ],
     },
   ];
 
-  const TITLES = { dashboard: "控制台", config: "系统配置", profiles: "模型配置", groups: "群聊管理", records: "回复记录", billing: "费用", logs: "运行日志", stickers: "表情包", plugins: "插件" };
+  const TITLES = { dashboard: "控制台", config: "系统配置", profiles: "模型配置", groups: "群聊管理", records: "回复记录", billing: "费用", logs: "运行日志", stickers: "表情包" };
 
   function currentFromHash() {
     const raw = (location.hash || "").replace(/^#\/?/, "").trim();

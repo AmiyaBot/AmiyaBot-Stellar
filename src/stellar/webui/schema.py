@@ -26,7 +26,6 @@ from stellar.config.models import (
     MCPSection,
     MediaConfig,
     MemoryConfig,
-    PluginsConfig,
     ReplyConfig,
     Secrets,
     ServerConfig,
@@ -1207,19 +1206,6 @@ SYSTEM = Section(
     fields=(Field("allow_expense_query", "允许机器人查询费用"),),
 )
 
-PLUGINS = Section(
-    id="plugins",
-    title="插件",
-    fields=(
-        Field("enabled", "启用插件", kind="bool"),
-        Field("allow_unmentioned", "允许无 @ 触发", kind="bool"),
-        Field("dirs", "插件来源目录", kind="tags", wide=True, mono=True),
-        Field("store_dir", "插件数据目录", kind="str", wide=True, mono=True, advanced=True),
-        Field("handler_timeout_s", "处理器超时", kind="float", unit="秒", step=1, advanced=True),
-    ),
-)
-
-
 SECTIONS: tuple[Section, ...] = (
     SYSTEM,
     SECRETS,
@@ -1240,7 +1226,6 @@ SECTIONS: tuple[Section, ...] = (
     CONCURRENCY,
     LOGGING,
     WEBUI,
-    PLUGINS,
 )
 
 # 段 id → pydantic 模型（默认值、类型、约束与说明文字都从这里取，避免两处维护）
@@ -1265,7 +1250,6 @@ SECTION_MODELS: dict[str, type[BaseModel]] = {
     "media": MediaConfig,
     "tts": TTSConfig,
     "logging": LoggingConfig,
-    "plugins": PluginsConfig,
 }
 
 # 凭据段没有默认值可实例化（必填字段），显式列出空默认

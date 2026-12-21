@@ -9,7 +9,6 @@ from __future__ import annotations
 import copy
 import os
 import re
-from pathlib import Path
 from typing import Any
 
 import yaml
@@ -585,24 +584,6 @@ def _cross_validate(
             invalid.append(
                 "webui.token：webui.host 不是环回地址时必须设置访问口令（否则任何人都能改你的 QQ 与模型凭据）"
             )
-
-    plugins = behavior.plugins
-    store_raw = (plugins.store_dir or "").strip()
-    if not store_raw:
-        invalid.append("plugins.store_dir：不能为空")
-    else:
-        repo_root = Path(__file__).resolve().parents[3]
-        store_path = Path(store_raw).resolve()
-        source_roots = [repo_root / name for name in ("src", "tests", "docs") if (repo_root / name).exists()]
-        if store_path == repo_root or any(store_path == root or root in store_path.parents for root in source_roots):
-            invalid.append(f"plugins.store_dir：不能指向仓库源码目录 {store_raw!r}")
-    for entry in plugins.dirs:
-        raw_dir = (entry or "").strip()
-        if not raw_dir:
-            continue
-        candidate = Path(raw_dir)
-        if not candidate.exists() or not os.access(candidate, os.R_OK):
-            warn(f"plugins.dirs：目录不存在或不可读 {raw_dir!r}，启动时将跳过")
 
 
 def check_config(raw: dict[str, Any], *, quiet: bool = False) -> tuple[list[str], list[str], Settings | None]:

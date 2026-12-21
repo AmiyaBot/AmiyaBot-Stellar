@@ -41,7 +41,6 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 | 11–12 | `style` / `groupkb` | 调「学不学群风格、记不记事」 |
 | 13–17 | `agent` / `memory` / `concurrency` / `logging` / `webui` | 排障与容量 |
 | 18 | `stickers` | 调群聊表情的收集、学习和发送 |
-| 19 | `plugins` | 加载插件目录与超时策略 |
 
 凭据跟着所属段落走：模型 key 在 `llm.api_key`、MCP 鉴权在 `mcp.auth_token`、搜索 key 在 `web.api_key`、语音 key 在 `tts.api_key`。
 `secrets` 只剩 QQ 三项（它们没有别的段可归）。
@@ -726,7 +725,6 @@ npm --prefix frontend run build
   单条正文截到 `PREVIEW_CHARS`、堆栈不在列表里传，展开时按 `id`（内存 `m<序号>`、
   文件 `f<字节偏移>`）走 `/api/logs/entry` 取全文。轮询只刷新第一页，翻出来的旧条目按 id 合并保留。
   数据源只读——清空日志靠运维删文件，页面上没有「清空」按钮。
-- **插件页**展示卡片网格（直接按服务端 `priority` 倒序渲染，不轮询，保留「立即刷新」）：支持 `.zip` 插件包上传、同 `plugin_id` 409 替换确认、单插件启停开关，以及详情弹窗查看文档、编辑独立 YAML 配置与卸载上传包（全部凭据与配置仍不写入 `config.yaml`）。
 
 ### 界面文案
 
@@ -751,13 +749,3 @@ npm --prefix frontend run build
 ### 费用计价与系统能力
 
 模型高级设置的 `billing_cache_hit`、`billing_cache_miss`、`billing_output` 为人民币每百万 Token 单价，`billing_offpeak_*` 为对应空闲价格。留空使用内置价格（仅 DeepSeek 官方端点），未匹配到价格时按零计。显式零不会回落。高峰时段与星期可通过 `billing_peak_hours`（如 `09:00-12:00,14:00-18:00`）及 `billing_peak_days`（如 `1,2,3,4,5`）覆盖，均按北京时间。价格覆盖作用于该模型配置的主模型和视觉模型。TTS 可设置 `tts.billing_per_10k_chars`（元/万计费字符）。`system.allow_expense_query` 默认关闭，打开后机器人只能查询当前群或当前私聊的已统计总费用，不返回 Key 或用途。
-
-## plugins
-
-| 字段 | 默认 | 说明 |
-|---|---|---|
-| `enabled` | `true` | 是否启用插件加载与优先分发（修改需重启） |
-| `allow_unmentioned` | `true` | 允许不要求 `@` 的插件处理器在关闭 AI 旁听时依然响应群消息 |
-| `dirs` | `[]` | 额外插件来源目录（源码根目录或 zip 目录，相对工作目录；修改需重启） |
-| `store_dir` | `data/plugins` | 上传插件包、解压副本、插件配置与状态的存储目录（不可指向源码目录；修改需重启） |
-| `handler_timeout_s` | `20.0` | 单个插件处理器执行超时（秒） |

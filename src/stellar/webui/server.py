@@ -72,10 +72,6 @@ from stellar.webui.groups_api import (
 from stellar.webui.logs_api import (
     _LogsStateMixin,
 )
-from stellar.webui.plugins_api import (
-    MAX_PLUGIN_BODY_BYTES,
-    _PluginsStateMixin,
-)
 from stellar.webui.probe import chat_probe as chat_probe
 from stellar.webui.profiles_api import (
     _llm_from_raw as _llm_from_raw,
@@ -181,10 +177,6 @@ _POST_ROUTES = (
     "/api/stickers/unblock",
     "/api/stickers/delete",
     "/api/stickers/clear",
-    "/api/plugins/upload",
-    "/api/plugins/toggle",
-    "/api/plugins/uninstall",
-    "/api/plugins/config",
 )
 
 # 模型配置整段重写时的段落标题（段已存在时保留原注释，不会重复追加）
@@ -541,7 +533,7 @@ class StickerSource:
 
 
 @dataclass
-class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsStateMixin, _PluginsStateMixin):
+class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsStateMixin):
     """控制台共享的可变状态（写盘用锁串行，避免两次保存互相覆盖）。"""
 
     config_path: Path
@@ -562,7 +554,6 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
     # 「知识库」「群风格」两页的数据来源（键是页面名：kb / style）
     sources: dict[str, PageSource] = field(default_factory=dict)
     stickers: StickerSource | None = None
-    plugins: Any | None = None
     # 群名解析：装配完成后注入的同步目录（内部会投递回机器人事件循环）。
     # None = 救援模式或尚未装配，页面显示群标识。
     group_directory: Any | None = None
@@ -1423,24 +1414,6 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, self.state.sticker_page(query))
         elif route == "/api/stickers/stats":
             self._json(HTTPStatus.OK, self.state.sticker_page(query, stats=True))
-        elif route == "/api/plugins":
-            self._json(HTTPStatus.OK, self.state.plugins_list())
-        elif route.startswith("/api/plugins/logo/"):
-            logo = self.state.plugin_logo(route[len("/api/plugins/logo/") :])
-            if logo is None:
-                self._json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "图标不存在"})
-            else:
-                body, mime = logo
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", mime)
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.end_headers()
-                self.wfile.write(body)
-        elif route.startswith("/api/plugins/config/"):
-            status, body = self.state.plugin_config_get(route[len("/api/plugins/config/") :])
-            self._json(status, body)
         elif route == "/api/stickers/export":
             self._sticker_binary(export=True)
         elif route.startswith("/api/stickers/file/"):
@@ -1527,40 +1500,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(status, body)
             return
 
-        if route == "/api/plugins/upload":
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
-            if length <= 0 or length > MAX_PLUGIN_BODY_BYTES:
-                self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "message": "请求体缺失或过大"})
-                return
-            replace_raw = (query.get("replace") or [""])[0].strip().lower()
-            replace = replace_raw in ("1", "true", "yes")
-            status, body = self.state.plugin_upload(
-                self.headers.get("Content-Type") or "",
-                self.rfile.read(length),
-                replace=replace,
-            )
-            self._json(status, body)
-            return
-
         payload = self._read_json(MAX_VOICE_BODY_BYTES if route == "/api/tts/voices/create" else MAX_BODY_BYTES)
         if payload is None:
             return  # _read_json 已经回过错误
-
-        if route == "/api/plugins/toggle":
-            status, body = self.state.plugin_toggle(payload)
-            self._json(status, body)
-            return
-        if route == "/api/plugins/uninstall":
-            status, body = self.state.plugin_uninstall(payload)
-            self._json(status, body)
-            return
-        if route == "/api/plugins/config":
-            status, body = self.state.plugin_config_save(payload)
-            self._json(status, body)
-            return
 
         if route.startswith("/api/stickers/"):
             status, body = self.state.sticker_action(route.rsplit("/", 1)[-1], payload)
@@ -1735,10 +1677,6 @@ class ConsoleHandle:
     def attach_reload(self, reloader: Callable[[], dict[str, Any]]) -> None:
         """注入热重载回调；保存成功后同步调用，返回值原样给前端。"""
         self.server.state.reloader = reloader  # type: ignore[attr-defined]
-
-    def attach_plugins(self, manager: Any) -> None:
-        """注入插件管理器，供「插件」管理页展示与热上传。"""
-        self.server.state.plugins = manager  # type: ignore[attr-defined]
 
     def close(self) -> None:
         try:

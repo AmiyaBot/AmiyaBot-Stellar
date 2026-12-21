@@ -182,30 +182,6 @@ def test_restart_items_group_by_reason() -> None:
     assert all({"reason", "fields"} <= set(item) for item in items)
 
 
-def test_plugins_config_reload_split() -> None:
-    """plugins.enabled/dirs/store_dir 需重启，allow_unmentioned/handler_timeout_s 原地生效。"""
-    current = _settings()
-    fresh = _settings(
-        {
-            "plugins": {
-                "enabled": False,
-                "dirs": ["../Amiya-Bot/pluginsDev/src"],
-                "store_dir": "data/plugins2",
-                "allow_unmentioned": False,
-                "handler_timeout_s": 10.0,
-            }
-        }
-    )
-    plan = apply_hot(current, fresh)
-
-    assert [path for path, _ in plan.restart] == ["plugins.dirs", "plugins.enabled", "plugins.store_dir"]
-    assert plan.hot == ("plugins.allow_unmentioned", "plugins.handler_timeout_s")
-    assert current.behavior.plugins.enabled is True
-    assert current.behavior.plugins.store_dir == "data/plugins"
-    assert current.behavior.plugins.allow_unmentioned is False
-    assert current.behavior.plugins.handler_timeout_s == 10.0
-
-
 # ---------------------------------------------------------------------------
 # 需要重建组件的字段：值先写入，由装配根重建
 # ---------------------------------------------------------------------------

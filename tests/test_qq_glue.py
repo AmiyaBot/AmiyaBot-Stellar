@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -893,21 +892,3 @@ async def test_bare_mention_records_no_model_placeholder_text() -> None:
     items, _ = log.history("GROUP")
     assert items[0]["text"] == "", "占位标记不该出现在聊天记录里"
     assert items[0]["at_bot"] == "阿米娅"
-
-
-async def test_channel_routes_images_between_url_and_local_target(tmp_path: Path) -> None:
-    """``images`` 按 http(s) 走 ``url=``、本地路径走 ``target=`` 分流（兼容旧插件本地图）。"""
-    local_img = tmp_path / "card.png"
-    local_img.write_bytes(b"png")
-
-    message = _StubMessage()
-    ctx = RequestContext(text="hi", user_id="MEMBER", channel="group", channel_id="GID", raw=message)
-    channel = AmiyaBotReplyChannel(ReplyConfig(), "102000001")
-
-    await channel.send(ctx, "", images=["https://example.com/a.png", str(local_img)])
-
-    items = message.sent[0].chain
-    assert len(items) == 2
-    assert items[0].url == "https://example.com/a.png"
-    assert items[1].url is None
-    assert items[1].content == b"png"

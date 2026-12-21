@@ -11,7 +11,6 @@ from typing import Any
 from stellar.agent.prompt import build_group_context, build_join_prompt
 from stellar.config import AmbientConfig, ImageConfig
 from stellar.conversation.ambient import AmbientEntry, ParticipationDecision, format_transcript
-from stellar.conversation.memory import build_session_key
 from stellar.conversation.pipeline_helpers import (
     _REPEAT_WINDOW_S,
     _agent_model,
@@ -43,7 +42,6 @@ from stellar.core.journal import (
     LEVEL_ERROR,
     LEVEL_INFO,
     MODE_JOIN,
-    MODE_PLUGIN,
     MODE_SKIP,
     STATUS_ERROR,
     STATUS_SKIPPED,
@@ -56,53 +54,7 @@ from stellar.core.logging import get_logger
 
 
 class _PipelineAmbientMixin:
-    """封装主动接话、无 @ 插件优先分发、旁听落盘记录与本群最近发言上下文拼装。"""
-
-    async def try_plugin_ambient(self, ctx: RequestContext) -> bool:
-        """在旁听入缓冲前尝试无 @ 插件分发；返回 ``True`` 表示已消费，无需入旁听。"""
-        if getattr(self, "plugins", None) is None or not self.has_ambient_plugins():
-            return False
-        if self.control is not None and ctx.channel == "group" and self.control.silenced(ctx.channel_id):
-            return False
-
-        key = ctx.session_key or build_session_key(ctx)
-        ctx.session_key = key
-        snap = self._group_snap(ctx)
-        queue_wait_s = snap.concurrency.queue_wait_s if snap is not None else self.queue_wait_s
-        started = time.monotonic()
-        rec = self.journal.begin(ctx, mode=MODE_PLUGIN, origin="ambient") if self.journal is not None else None
-        if rec is not None:
-            ctx.reply_record_id = str(rec.get("id") or "")
-
-        commit_record = False
-        try:
-            async with self.gate.enter(key, queue_wait_s):
-                if self.control is not None and ctx.channel == "group" and self.control.silenced(ctx.channel_id):
-                    return False
-                decision = await self._run_plugin(ctx, rec, trigger="ambient")
-            if decision.replied or decision.silent:
-                self._record_plugin_decision(rec, decision)
-                commit_record = True
-                return True
-            if decision.failed and rec is not None:
-                rec["plugin"] = {
-                    "plugin_id": decision.plugin_id,
-                    "handler": decision.handler,
-                    "elapsed_ms": decision.elapsed_ms,
-                }
-                self._mark(rec, MODE_PLUGIN, STATUS_ERROR, f"无 @ 插件 {decision.plugin_id or '-'} 执行失败")
-                commit_record = True
-            return False
-        except Exception as exc:
-            get_logger(key, stage="plugin").warning(f"ambient plugin failed err={type(exc).__name__}: {exc}")
-            return False
-        finally:
-            if commit_record and self.journal is not None and rec is not None:
-                ms = int((time.monotonic() - started) * 1000)
-                _finish(rec, mode=MODE_PLUGIN, ms=ms)
-                self.journal.commit(rec, ms=ms)
-            elif not commit_record:
-                ctx.reply_record_id = ""
+    """封装主动接话、旁听落盘记录与本群最近发言上下文拼装。"""
 
     async def handle_ambient(
         self,
