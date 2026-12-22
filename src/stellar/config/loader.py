@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -119,15 +120,52 @@ def _collect_secrets(
     missing: list[str],
     invalid: list[str],
 ) -> Secrets | None:
-    """校验 ``secrets`` 段，把错误分流到 missing / invalid。"""
+    """校验 ``secrets`` 段（单账号简写或多账号 ``accounts[]``），错误分流到 missing / invalid。"""
     if raw is not None and not isinstance(raw, dict):
         invalid.append("secrets：必须是映射（key: value）结构")
+        return None
+    block: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    accounts_raw = block.get("accounts")
+    if accounts_raw is not None and not isinstance(accounts_raw, list):
+        invalid.append("secrets.accounts：必须是列表（每个账号一项）")
+        return None
+    has_accounts = isinstance(accounts_raw, list) and bool(accounts_raw)
+    missing_before = len(missing)
+
+    if has_accounts:
+        for index, entry in enumerate(accounts_raw):
+            if not isinstance(entry, dict):
+                invalid.append(f"secrets.accounts[{index}]：必须是映射（id / name / qq_appid / ...）")
+                continue
+            for key, desc in (
+                ("qq_appid", "QQ 机器人 AppID"),
+                ("qq_client_secret", "QQ 机器人 AppSecret（qq_global client_secret）"),
+            ):
+                if not _filled(entry.get(key)):
+                    missing.append(f"secrets.accounts[{index}].{key}：{desc}")
+    else:
+        for key in ("qq_appid", "qq_client_secret"):
+            if not _filled(block.get(key)):
+                item = _label(f"secrets.{key}")
+                if item not in missing:
+                    missing.append(item)
+
     try:
-        return Secrets.model_validate(raw if isinstance(raw, dict) else {})
+        secrets = Secrets.model_validate(block)
     except ValidationError as exc:
         for error in exc.errors():
-            location = error.get("loc") or ()
-            name = f"secrets.{'.'.join(str(part) for part in location) or 'all'}"
+            location = [str(part) for part in (error.get("loc") or ())]
+            if location and location[0] == "accounts":
+                # 列表下标在 pydantic 里是数字段：显示成 accounts[i].field 便于对照 YAML
+                parts: list[str] = ["accounts"]
+                for part in location[1:]:
+                    if part.isdigit() and parts == ["accounts"]:
+                        parts[-1] += f"[{part}]"
+                    else:
+                        parts.append(part)
+                name = "secrets." + ".".join(parts)
+            else:
+                name = f"secrets.{'.'.join(location) or 'all'}"
             error_type = str(error.get("type", ""))
             if name in REQUIRED_FIELD_HINTS and error_type in _MISSING_ERROR_TYPES:
                 item = _label(name)
@@ -136,6 +174,21 @@ def _collect_secrets(
             else:
                 invalid.append(f"{_label(name)}：{error.get('msg', '取值非法')}")
         return None
+
+    seen_ids: dict[str, int] = {}
+    for index, account in enumerate(secrets.accounts):
+        if account.id in seen_ids:
+            invalid.append(
+                f"secrets.accounts[{index}].id：与第 {seen_ids[account.id]} 项重复"
+                "（账号 id 必须唯一；留空默认取 qq_appid）"
+            )
+        else:
+            seen_ids[account.id] = index
+
+    if len(missing) > missing_before:
+        # 必填缺失已经收集进 missing；不返回半成品，交给启动/保存校验报错
+        return None
+    return secrets
 
 
 def _read_config(
@@ -414,6 +467,13 @@ def check_group_behavior(behavior: BehaviorConfig, *, quiet: bool = True) -> lis
                 "该接口按成功请求计费（5 元/1000 次），确认成本可控再这样用"
             )
 
+    video = behavior.video
+    if video.enabled and video.timeout_s > behavior.agent.total_timeout_s:
+        warn(
+            f"video.timeout_s={video.timeout_s} 大于 agent.total_timeout_s="
+            f"{behavior.agent.total_timeout_s}，整轮超时会先掐断视频解析"
+        )
+
     tts = behavior.tts
     if tts.enabled:
         if tts.provider in {"deepseek", "modelverse"} and not (tts.api_key or "").strip():
@@ -525,6 +585,24 @@ def _cross_validate(
             invalid.append(
                 "webui.token：webui.host 不是环回地址时必须设置访问口令（否则任何人都能改你的 QQ 与模型凭据）"
             )
+
+    plugins = behavior.plugins
+    store_raw = (plugins.store_dir or "").strip()
+    if not store_raw:
+        invalid.append("plugins.store_dir：不能为空")
+    else:
+        repo_root = Path(__file__).resolve().parents[3]
+        store_path = Path(store_raw).resolve()
+        source_roots = [repo_root / name for name in ("src", "tests", "docs") if (repo_root / name).exists()]
+        if store_path == repo_root or any(store_path == root or root in store_path.parents for root in source_roots):
+            invalid.append(f"plugins.store_dir：不能指向仓库源码目录 {store_raw!r}")
+    for entry in plugins.dirs:
+        raw_dir = (entry or "").strip()
+        if not raw_dir:
+            continue
+        candidate = Path(raw_dir)
+        if not candidate.exists() or not os.access(candidate, os.R_OK):
+            warn(f"plugins.dirs：目录不存在或不可读 {raw_dir!r}，启动时将跳过")
 
 
 def check_config(raw: dict[str, Any], *, quiet: bool = False) -> tuple[list[str], list[str], Settings | None]:

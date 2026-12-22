@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -17,6 +17,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 Role = Literal["system", "user", "assistant", "tool"]
 ChannelKind = Literal["group", "channel", "direct"]
+PluginState = Literal["loaded", "disabled", "failed", "missing_dependency"]
 
 # 消息的来路，决定后续走哪条链路：
 # - direct  ：私聊，直接回；
@@ -40,16 +41,21 @@ STICKER_ONLY_TEXT = "〔表情〕"
 # 只引用了机器人自己的一条消息、没写别的：引用内容在 quoted_* 里，正文用这个顶替。
 QUOTED_SELF_TEXT = "（引用了你上一条消息）"
 
+# 以上都是**给模型看的**占位标记，不是用户真的打了这些字。
+# 控制台的聊天窗口按 @ / 语音 / 表情 / 引用块各自渲染，原样显示这串括号反而像乱码。
+PLACEHOLDER_TEXTS = frozenset({AT_ONLY_TEXT, VOICE_ONLY_TEXT, STICKER_ONLY_TEXT, QUOTED_SELF_TEXT})
+
 # 内置 web 工具（搜索/抓取）在工具注册表里的「服务端」名。
 #
 # 它们不走 MCP，但工具链把「服务端 + 工具名」当作唯一标识（命名去重、超时表、
 # 日志维度），所以给它们一个固定的伪服务端名，和真 MCP 服务并列。
 # 判定「知识库是否可用」时必须把它排除——搜索能用不代表干员数据能查到。
 WEB_TOOL_SERVER = "web"
+VIDEO_TOOL_SERVER = "video"
 SYSTEM_TOOL_SERVER = "stellar_system"
 GROUP_TUNE_TOOL_SERVER = "stellar_group"
 BUILTIN_TOOL_SERVERS: frozenset[str] = frozenset(
-    {WEB_TOOL_SERVER, SYSTEM_TOOL_SERVER, GROUP_TUNE_TOOL_SERVER}
+    {WEB_TOOL_SERVER, VIDEO_TOOL_SERVER, SYSTEM_TOOL_SERVER, GROUP_TUNE_TOOL_SERVER}
 )
 
 
@@ -272,6 +278,9 @@ class RequestContext:
     channel_id: str = ""
     guild_id: str = ""
     message_id: str = ""
+    # 收到这条消息的机器人账号（多账号时区分回复通道、聊天记录归属与记录筛选）
+    account_id: str = ""
+    account_name: str = ""
     is_admin: bool = False
     has_image: bool = False
     image_urls: list[str] = field(default_factory=list)  # 平台侧原图 URL（尚未下载）
@@ -279,6 +288,9 @@ class RequestContext:
     # 这个标记只用于日志与统计——「语音占比」是判断要不要接真正的 ASR 的依据。
     has_voice: bool = False
     session_key: str = ""  # 由 memory.build_session_key() 填充
+    # 本次处理对应的回复记录 id（控制台「聊天记录」点机器人消息时按它开详情）。
+    # 记录关闭时为空字符串——没有记录可看，聊天窗口里那条气泡也就不该可点。
+    reply_record_id: str = ""
     origin: Origin = "mention"  # 来路：direct / mention / ambient
     at_target: list[str] = field(default_factory=list)  # 这条消息 @ 了哪些人（不含机器人）
     reference_message_id: str = ""  # 引用的消息 id（引用机器人时是「被点名」的强信号）
@@ -293,6 +305,7 @@ class RequestContext:
     quoted_kind: str = ""
     raw: Any = None  # 框架 Message / 交互回调响应器；非框架层只做透传，不解释
     faces: list[FaceEmoji] = field(default_factory=list)
+    raw_text: str = ""  # 去前缀、拼引用块与占位替换前的原始用户正文
 
     @property
     def has_quoted(self) -> bool:
@@ -495,6 +508,68 @@ class TraceSink(Protocol):
         ...
 
 
+@dataclass
+class PluginInfo:
+    """控制台卡片与调度可读的只读元数据视图（不携带插件实例）。"""
+
+    plugin_id: str
+    name: str
+    version: str
+    priority: int = 1
+    plugin_type: str = ""
+    description: str = ""
+    document: str = ""
+    instruction: str = ""
+    source: str = ""  # legacy-source / legacy-zip / upload
+    path: str = ""
+    state: PluginState = "loaded"
+    error: str = ""
+    handler_count: int = 0
+    handled_count: int = 0
+    has_logo: bool = False
+    has_config: bool = False
+    legacy: bool = True
+
+
+@dataclass
+class PluginReply:
+    """单条插件回复内容（纯数据，由通道发送）。"""
+
+    text: str = ""
+    images: list[str] = field(default_factory=list)  # 公网 URL 或本地绝对文件路径
+    at: bool = False
+    proactive: bool = False
+
+
+@dataclass
+class PluginDecision:
+    """一次插件分发结果。"""
+
+    matched: bool = False
+    replied: bool = False  # 至少成功发出过一条回复（含 data.send 与返回值）
+    silent: bool = False  # 选中处理器但返回空 / 被钩子拦截
+    failed: bool = False
+    plugin_id: str = ""
+    handler: str = ""
+    replies: list[PluginReply] = field(default_factory=list)
+    elapsed_ms: int = 0
+
+
+@runtime_checkable
+class PluginDispatcher(Protocol):
+    """插件分发契约（``Pipeline`` 统一依赖它，不碰插件实现细节）。"""
+
+    async def dispatch(
+        self,
+        ctx: RequestContext,
+        trigger: str,
+        *,
+        send: Callable[[PluginReply], Awaitable[None]] | None = None,
+    ) -> PluginDecision:
+        """执行一次匹配与分发；``send`` 用于处理器内 ``data.send`` 实时出站。"""
+        ...
+
+
 __all__ = [
     "AT_ONLY_TEXT",
     "BUILTIN_TOOL_SERVERS",
@@ -511,6 +586,11 @@ __all__ = [
     "LLMResponse",
     "MCPToolInfo",
     "Origin",
+    "PluginDecision",
+    "PluginDispatcher",
+    "PluginInfo",
+    "PluginReply",
+    "PluginState",
     "ProbeReport",
     "ReplyChannel",
     "RequestContext",
@@ -529,6 +609,7 @@ __all__ = [
     "ToolSession",
     "ToolSpec",
     "TraceSink",
+    "VIDEO_TOOL_SERVER",
     "VOICE_ONLY_TEXT",
     "WEB_TOOL_SERVER",
     "tool_call_scope",

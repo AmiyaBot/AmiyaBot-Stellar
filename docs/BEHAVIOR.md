@@ -178,7 +178,7 @@
   接话倾向，只将衰减聚合统计存入风格档案，达到 `join_score_min_samples` 后影响普通 `score_join` 的问句加分（可用
   `question_bonus_scale` 缩放或 `join_score_overrides` 手工覆盖）。
 
-**屏蔽用户**（控制台「群聊管理 → 用户屏蔽」）也按群配，两档语义不同：
+**屏蔽用户**（控制台「群聊管理 → 屏蔽用户」）也按群配，两档语义不同：
 
 - `ignore`：消息**照常进上下文**（旁听与记录都在），但不学群风格/群记忆、不评估、不回复；
 - `drop`：消息在网关整条丢掉，不进上下文、不学习、不回复，附图也不抓取。
@@ -567,7 +567,8 @@ label ≤ 10 字、一行 ≤ 5 个、≤ 5 行；通道侧统一夹回，模型
 |---|---|---|
 | 图片 | `quoted_images` | 与原消息同样处理：下载 → data URL → 送模型 |
 | 文字 | `quoted_text` | 拼进输入时带 `[引用 @某人 的消息]` 标记 |
-| 卡片（分享 / 小程序） | `ark_data.prompt` 或 `fields.title` | 正文只有「这卡池值得抽吗」时，标题才是信息本体 |
+| 卡片（分享 / 小程序） | `ark_data.prompt` / `fields.title` 或文本卡片 | 正文只有「这卡池值得抽吗」时，标题才是信息本体；`[卡片消息]` 会先剥掉冗长 `preview:` / `source_logo:` |
+| 视频附件 | `[视频附件] <url>` | 引用消息里的 `video/*` 附件会保留完整下载链接供 `video_digest` 解析 |
 | 聊天记录 | `quoted_kind="record"` | 识别为**多人对话**并清空 sender，上限放宽到 1500 字 |
 
 六条容易踩的点：
@@ -602,7 +603,8 @@ label ≤ 10 字、一行 ≤ 5 个、≤ 5 行；通道侧统一夹回，模型
 
 - 抓取失败 / 超限 / 非 `image/*` 一律跳过，不把坏图喂给模型；
 - 超限直接跳过而不是截断——截断的图模型会读错；
-- 模型说看不清时由人设要求她直说，而不是编。
+- 模型说看不清时由人设要求她直说，而不是编；
+- B 站视频链接/卡片与 QQ 直发视频附件由 `video_digest` 工具按需下载并理解（详见 [`VIDEO.md`](VIDEO.md)），媒体本身不写入会话记忆。
 
 ### 出向
 
@@ -844,6 +846,24 @@ pipeline.handle()       回复前 style.block(group_id) → 拼进 system prompt
 
 边界说明**永远**跟着块一起下发，预算不够时优先丢特征、保留边界；连「标题 + 边界」都放不下就不注入
 （一个没有边界的「群里都这么说」等于给了模型一张通行证）。
+
+### 手改：删特征与手写注入块
+
+控制台「群聊管理 → 群风格」两个写操作都落在档案文件上，写入后回复路径的内存档案同步生效。
+
+| 操作 | 接口 | 落在档案里的是 |
+|---|---|---|
+| 点掉一条特征 | `POST /api/style/trait/delete` | 从 `traits[bucket]` 删掉这个值 |
+| 编辑注入文本 | `POST /api/style/block` | 整段存进 `block_override`，空串 = 交还自动 |
+
+- **手写块整段替代自动渲染**，自动块里的特征一条都不再出现；归纳照常进行、照常累积，
+  只是不参与渲染——点「恢复自动」立刻回到当前归纳结果。
+- **手写块不受档位限制**：档位是「自动学」的节奏控制，手写是用户显式要求，观察期也注入。
+  唯一的前提仍是 `style.enabled=true`。
+- **边界说明自动补回**：手写文本里没有边界就补在末尾，长度仍受 `block_max_chars` 约束，
+  但截断只截用户正文、不截边界。
+- **删特征只是删这一刻的权重**：文件里没有它了，但下一轮归纳若它仍反复出现，会重新被学进来。
+  要让某个词永远进不来，用 `style.blocked_words`（那才是黑名单）。
 
 ### 口头语为什么要写频率和位置
 
@@ -1180,3 +1200,12 @@ pipeline.handle()        回复前 groupkb.block(group_id, 用户这句话)
 ## 14. 群聊表情包
 
 群聊表情包为回复提供可选的图片表达。收集、学习、候选与发送的行为，以及控制台操作和文件布局，统一见 [群聊表情包](STICKER.md)。
+
+## 15. 插件优先
+
+启用 `plugins.enabled` 时，消息按 **内置命令 → 插件 → Agent / 旁听** 的顺序裁决（详见 [PLUGINS.md](PLUGINS.md)）：
+
+- **点名与私聊（`direct` / `mention`）**：`/reset`、`/help`、`/style`、`/memory` 由宿主优先保留；之后在 `SessionGate` 内执行插件分发（不占用 `ConcurrencyLimiter` 的 LLM 槽位，且早于图片下载），按钮交互回调（`InteractionReplyResponder`）直接跳过插件。
+- **无 @ 群消息（`ambient`）**：在入旁听缓冲前先经过 `Pipeline.try_plugin_ambient()`，仅 `check_prefix=False` 且非 `direct_only` 的处理器参与；当 `plugins.allow_unmentioned=true` 时，即使 `ambient.enabled=false` 也可触发无 @ 插件（未命中则直接丢弃，不进旁听）。群处于 `GroupControl` 静默期时同样拦截无 @ 插件。
+- **匹配与排序**：文本匹配读取原始正文 `RequestContext.raw_text`（不含引用块），对 `PLACEHOLDER_TEXTS` 跳过关键词匹配；所有候选按处理器 `level` / 动态 `weight` 降序、再按插件 `priority` 降序、再按加载顺序升序，全局仅选**一个**执行。
+- **回复与异常语义**：命中并产出回复时记为 `MODE_PLUGIN` 并结束（不调 LLM、不写会话记忆）；`message_before_handle` 返回 `False` 或返回空记为静默拦截并结束；未发出任何回复前抛异常/超时时记日志并继续回退 Agent/旁听，若已通过 `data.send` 发出部分回复后才异常，则记 `STATUS_ERROR` 并结束（不再回退 Agent，也不向群发兜底句）。

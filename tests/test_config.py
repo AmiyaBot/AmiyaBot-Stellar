@@ -347,52 +347,66 @@ def test_environment_variables_are_ignored(
 
 
 def test_provider_default_base_urls() -> None:
-    """每个 provider 自带默认端点，llm.base_url 留空时由它兜底。"""
-    assert provider_profile("deepseek").base_url == "https://api.deepseek.com/v1"
-    assert provider_profile("gemini").base_url.endswith("/v1beta/openai/")
-    assert provider_profile("doubao").base_url.endswith("/api/v3")
-    assert provider_profile("openai").base_url is None
-    # Gemini 原生协议走 /v1beta，不带 openai 兼容层的 /openai/
-    assert provider_profile("astraflow_gemini").base_url == "https://api.modelverse.cn/v1beta"
+    """四个协议自带默认端点，llm.base_url 留空时由它兜底。"""
+    assert provider_profile("openai").base_url == "https://api.openai.com/v1"
+    assert provider_profile("anthropic").base_url == "https://api.anthropic.com/v1"
+    assert provider_profile("responses").base_url == "https://api.openai.com/v1"
+    assert provider_profile("gemini").base_url == "https://generativelanguage.googleapis.com/v1beta"
 
 
-def test_astraflow_gemini_provider_loads(paths: dict[str, str]) -> None:
-    """新 provider 能被配置层接受，且思考档位照常校验。"""
+@pytest.mark.parametrize(
+    ("legacy", "expected_protocol", "expected_base"),
+    [
+        ("deepseek", "openai", "https://api.deepseek.com/v1"),
+        ("doubao", "openai", "https://ark.cn-beijing.volces.com/api/v3"),
+        ("astraflow_gemini", "gemini", "https://api.modelverse.cn/v1beta"),
+    ],
+)
+def test_legacy_providers_migrate_with_default_base_url(
+    paths: dict[str, str], legacy: str, expected_protocol: str, expected_base: str
+) -> None:
+    """旧厂商名读取时自动折成目标协议，base_url 留空时补回原默认端点。"""
     config_path = _config_with(
         paths,
         _VALID_SECRETS
-        + _llm_block("  provider: astraflow_gemini\n  reasoning_effort: max\n  thinking: disabled\n")
+        + _llm_block(f"  provider: {legacy}\n  reasoning_effort: max\n  thinking: disabled\n")
         + _MINIMAL_MCP,
     )
 
     llm = load_settings(config_path=config_path).behavior.llm
 
-    assert llm.provider == "astraflow_gemini"
+    assert llm.provider == expected_protocol
+    assert llm.base_url == expected_base
     assert llm.reasoning_effort == "max"
     assert llm.thinking == "disabled"
 
 
-def test_gemini_rejects_max_effort(paths: dict[str, str]) -> None:
-    """Gemini 的词表里没有 max：启动期就拦住，别等到第一次调用才 400。"""
+def test_legacy_provider_preserves_explicit_base_url(paths: dict[str, str]) -> None:
+    """旧厂商名若显式填了 base_url，迁移后不得被默认地址覆盖。"""
     config_path = _config_with(
         paths,
-        _VALID_SECRETS + _llm_block("  provider: gemini\n  reasoning_effort: max\n") + _MINIMAL_MCP,
+        _VALID_SECRETS
+        + _llm_block("  provider: deepseek\n  base_url: 'https://proxy.example.com/v1'\n")
+        + _MINIMAL_MCP,
+    )
+
+    llm = load_settings(config_path=config_path).behavior.llm
+
+    assert llm.provider == "openai"
+    assert llm.base_url == "https://proxy.example.com/v1"
+
+
+def test_unknown_provider_is_rejected(paths: dict[str, str]) -> None:
+    """未知协议直接报错拦下，不静默回落。"""
+    config_path = _config_with(
+        paths,
+        _VALID_SECRETS + _llm_block("  provider: unknown_proto\n") + _MINIMAL_MCP,
     )
 
     with pytest.raises(ConfigError) as excinfo:
         load_settings(config_path=config_path)
 
-    assert any(item.startswith("llm.reasoning_effort") for item in excinfo.value.invalid)
-
-
-def test_doubao_accepts_max_effort(paths: dict[str, str]) -> None:
-    """豆包的档位表包含 max，同一个值在它上面合法。"""
-    config_path = _config_with(
-        paths,
-        _VALID_SECRETS + _llm_block("  provider: doubao\n  reasoning_effort: max\n") + _MINIMAL_MCP,
-    )
-
-    assert load_settings(config_path=config_path).behavior.llm.reasoning_effort == "max"
+    assert any(item.startswith("llm.provider") for item in excinfo.value.invalid)
 
 
 def test_llm_proxy_blank_means_direct(paths: dict[str, str]) -> None:
@@ -697,3 +711,23 @@ def test_tts_amiya_requires_base_url(paths: dict[str, str]) -> None:
 
     filled = _config_with(paths, head + "  base_url: 'http://127.0.0.1:9880'\n")
     assert load_settings(config_path=filled).behavior.tts.effective_base_url == "http://127.0.0.1:9880"
+
+
+def test_plugins_config_defaults_and_store_dir_guard(paths: dict[str, str]) -> None:
+    """plugins 段默认配置合法、仅全局生效，且 store_dir 禁止指向仓库源码目录。"""
+    from stellar.config import GLOBAL_ONLY_SECTIONS, overridable_sections
+
+    assert "plugins" in GLOBAL_ONLY_SECTIONS
+    assert "plugins" not in overridable_sections()
+
+    settings = load_settings(config_path=_minimal_config(paths))
+    assert settings.behavior.plugins.enabled is True
+    assert settings.behavior.plugins.allow_unmentioned is True
+    assert settings.behavior.plugins.dirs == []
+    assert settings.behavior.plugins.store_dir == "data/plugins"
+    assert settings.behavior.plugins.handler_timeout_s == 20.0
+
+    bad = _config_with(paths, _CREDENTIALS + _MINIMAL_MCP + "plugins:\n  store_dir: 'src/stellar'\n")
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(config_path=bad)
+    assert "plugins.store_dir" in "\n".join(excinfo.value.invalid)

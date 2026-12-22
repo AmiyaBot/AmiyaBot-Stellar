@@ -24,8 +24,11 @@ from typing import Any, Literal
 from stellar.config import AmbientConfig, BotConfig
 from stellar.conversation.memory import build_session_key
 from stellar.conversation.payload import (
+    compact_card_text,
+    extract_card_text,
     extract_faces,
     extract_image_urls,
+    extract_video_urls,
     extract_voice,
     parse_quoted,
     quote_shape,
@@ -159,6 +162,7 @@ def classify(
     ambient_cfg: AmbientConfig | None = None,
     *,
     quoted_self: bool = False,
+    allow_unmentioned_plugins: bool = False,
 ) -> Trigger:
     """判定一条消息的来路。
 
@@ -178,9 +182,12 @@ def classify(
     说明：``ambient`` **不受前缀约束**——前缀是「怎么跟我说话」的约定，
     不该决定「能不能听见别人聊天」；而「叫名字」属于被点名，所以要受前缀约束。
     """
-    text = (getattr(data, "text", "") or "").strip()
+    raw_text = (getattr(data, "text", "") or "").strip()
+    text = raw_text
     image_urls = extract_image_urls(data)
+    video_urls = extract_video_urls(data)
     voice_url, _ = extract_voice(data)
+    card_text = extract_card_text(data)
     channel = channel_of(data)
 
     if bool(getattr(data, "is_self", False)):
@@ -205,8 +212,8 @@ def classify(
             return TRIGGER_IGNORE
         return TRIGGER_IGNORE
 
-    # 语音也算「有话可说」：只发一条语音、一个字都没打，同样是消息
-    if not text and not image_urls and not voice_url:
+    # 语音、直发视频与独立卡片也算「有话可说」：只发一条而不打字，同样是消息
+    if not text and not image_urls and not voice_url and not card_text and not video_urls:
         return TRIGGER_IGNORE
 
     # 没 @ 但直接叫名字（「兔兔在吗」「阿米娅……」）= 「隐性 @」，走完整 Agent，不进旁听缓冲。
@@ -216,6 +223,8 @@ def classify(
         return TRIGGER_MENTION if strip_prefix(text, bot_cfg)[0] else TRIGGER_IGNORE
 
     if ambient_cfg is None or not ambient_cfg.enabled:
+        if channel == "group" and allow_unmentioned_plugins:
+            return TRIGGER_AMBIENT
         return TRIGGER_IGNORE
     if channel != "group":
         # 频道（guild）暂不旁听：消息形态与群不同，先只把 QQ 群这条链路做对
@@ -238,9 +247,12 @@ def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestCon
     if trigger == TRIGGER_IGNORE:
         return None
 
-    text = (getattr(data, "text", "") or "").strip()
+    raw_text = (getattr(data, "text", "") or "").strip()
+    text = raw_text
     image_urls = extract_image_urls(data)
+    video_urls = extract_video_urls(data)
     voice_url, voice_text = extract_voice(data)
+    card_text = extract_card_text(data)
     quoted_text, quoted_images, quoted_sender, quoted_kind = parse_quoted(data)
 
     if not quoted_text and not quoted_images:
@@ -257,6 +269,9 @@ def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestCon
         if not satisfied:
             return None
 
+    if "[卡片消息]" in text:
+        text = compact_card_text(text)
+
     # 语音：平台自带转写时，转写就是用户说的话，直接当正文（标记保留，同音错字
     # 需要模型按原意理解）；只有音频没有转写时也不能丢——用户明明说了话，
     # 交给模型去请他打字，比装作没听见好。
@@ -264,6 +279,14 @@ def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestCon
         text = f"（语音转写）{voice_text}" if not text else f"{text}\n（语音转写）{voice_text}"
     elif voice_url and not text:
         text = VOICE_ONLY_TEXT
+
+    if card_text and card_text not in text:
+        text = card_text if not text else f"{text}\n{card_text}"
+
+    for vurl in video_urls:
+        if vurl not in text:
+            line = f"[视频附件] {vurl}"
+            text = line if not text else f"{text}\n{line}"
 
     # 引用内容也算「有话可说」：用户引用一张图只说「这个」，正文极短甚至为空，
     # 但被引用的图和文字才是他要问的东西，不能在这里丢掉。
@@ -296,6 +319,7 @@ def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestCon
         quoted_kind=quoted_kind,
         raw=data,
         faces=extract_faces(data),
+        raw_text=raw_text,
     )
     context.session_key = build_session_key(context)
     return context

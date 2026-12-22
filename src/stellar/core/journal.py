@@ -76,6 +76,7 @@ STATUS_ERROR = "error"
 MODE_ANSWER = "answer"  # 被点名 / 私聊，走完整 Agent
 MODE_JOIN = "join"  # 旁听后的主动接话
 MODE_COMMAND = "command"  # /reset、/style、/memory 等确定性命令
+MODE_PLUGIN = "plugin"  # 插件命中优先回复或拦截
 MODE_SKIP = "skip"  # 判定了但不该回（静默期、空消息、复读……）
 
 
@@ -245,9 +246,14 @@ class ReplyJournal:
         channel: str = "",
         query: str = "",
         session_key: str = "",
+        account: str = "",
     ) -> tuple[list[dict[str, Any]], int]:
         """按时间倒序取一页摘要；返回 ``(本页, 命中总数)``。"""
-        matched = [item for item in self._snapshot() if _matches(item, status, mode, channel, query, session_key)]
+        matched = [
+            item
+            for item in self._snapshot()
+            if _matches(item, status, mode, channel, query, session_key, account)
+        ]
         start = max(0, int(offset))
         size = max(1, min(200, int(limit)))
         page = [summary_of(item) for item in matched[start : start + size]]
@@ -337,6 +343,8 @@ class ReplyJournal:
             "mode": mode,
             "origin": origin or ctx.origin,
             "session_key": ctx.session_key,
+            "account_id": ctx.account_id or "",
+            "account_name": ctx.account_name or "",
             "channel": ctx.channel,
             "channel_id": ctx.channel_id or "",
             "guild_id": ctx.guild_id or "",
@@ -387,6 +395,7 @@ class ReplyJournal:
                 "chars": {},
             },
             "agent": None,
+            "plugin": None,
             "outbound": {
                 "text": "",
                 "chars": 0,
@@ -531,7 +540,9 @@ class ReplyJournal:
         _log.info(f"records loaded count={len(self._items)} path={self.path}")
 
 
-def _matches(item: dict[str, Any], status: str, mode: str, channel: str, query: str, session_key: str) -> bool:
+def _matches(
+    item: dict[str, Any], status: str, mode: str, channel: str, query: str, session_key: str, account: str = ""
+) -> bool:
     if status and item.get("status") != status:
         return False
     if mode and item.get("mode") != mode:
@@ -539,6 +550,8 @@ def _matches(item: dict[str, Any], status: str, mode: str, channel: str, query: 
     if channel and item.get("channel") != channel:
         return False
     if session_key and item.get("session_key") != session_key:
+        return False
+    if account and item.get("account_id") != account and item.get("account_name") != account:
         return False
     if not query:
         return True
@@ -551,6 +564,8 @@ def _matches(item: dict[str, Any], status: str, mode: str, channel: str, query: 
             str((item.get("user") or {}).get("id") or ""),
             str(item.get("session_key") or ""),
             str(item.get("channel_id") or ""),
+            str(item.get("account_id") or ""),
+            str(item.get("account_name") or ""),
         ]
     ).lower()
     return needle in haystack
@@ -577,6 +592,8 @@ def summary_of(item: dict[str, Any]) -> dict[str, Any]:
         "status": item.get("status"),
         "status_text": item.get("status_text") or "",
         "mode": item.get("mode"),
+        "account_id": item.get("account_id") or "",
+        "account_name": item.get("account_name") or "",
         "origin": item.get("origin"),
         "session_key": item.get("session_key") or "",
         "channel": item.get("channel") or "",

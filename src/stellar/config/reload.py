@@ -42,6 +42,9 @@ _RESTART_FIELDS: dict[str, str] = {
     "media.port": "媒体回调服务在启动时绑定",
     "media.download_images": "媒体下载方式在网关装配时绑定",
     "media.download_timeout": "媒体下载超时在网关装配时绑定",
+    "plugins.enabled": "插件系统在启动时装配加载",
+    "plugins.dirs": "插件扫描目录在启动时加载",
+    "plugins.store_dir": "插件存储目录在启动时绑定",
 }
 
 # 字段已原地写入，但持有连接/实例的组件要重建才是真的生效
@@ -50,6 +53,7 @@ _REBUILD_PREFIXES: tuple[tuple[str, str], ...] = (
     ("profiles.", "profiles"),
     ("tts.", "tts"),
     ("web.", "web"),
+    ("video.", "video"),
 )
 _REBUILD_FIELDS: dict[str, str] = {
     "concurrency.max_concurrent": "limiter",
@@ -103,6 +107,9 @@ def paths_of(settings: Settings) -> dict[str, Any]:
     flat = _flatten(settings.behavior)
     flat.update(_flatten(settings.profiles, "profiles."))
     flat.update(_flatten(settings.secrets, "secrets."))
+    if getattr(settings.secrets, "_legacy_single", False):
+        # 单账号简写会推导出 accounts：变更已由 secrets.qq_* 表达，别重复报需重启
+        flat.pop("secrets.accounts", None)
     return flat
 
 

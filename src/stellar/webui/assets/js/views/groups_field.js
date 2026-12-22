@@ -94,6 +94,14 @@
       },
     },
     methods: {
+      onLinesUpdate(raw) {
+        // 切行放在方法里：写在模板字符串里的正则会被 \r\n 转义成真换行，模板编译直接报错
+        const lines = String(raw || "")
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        this.$emit("update:value", lines);
+      },
       onJsonUpdate(raw) {
         this.jsonDraft = raw;
         const trimmed = String(raw || "").trim();
@@ -170,7 +178,7 @@
             :value="linesText"
             :disabled="!overridden && toggleable"
             spellcheck="false"
-            @update:value="(v) => $emit('update:value', String(v || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean))"
+            @update:value="onLinesUpdate"
           />
           <div v-else-if="field.kind === 'json'" class="stack" style="gap: 4px; width: 100%">
             <n-input
