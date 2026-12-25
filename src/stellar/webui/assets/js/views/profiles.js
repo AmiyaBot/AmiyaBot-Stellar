@@ -311,7 +311,12 @@
             billing_peak_days: item.billing_peak_days ?? "",
           },
         }));
-        if (extra) list.push(extra);
+        // 编辑已有预设时按 id 替换原项；只有新建（无 id）才追加，交给后端分配 id
+        if (extra) {
+          const index = extra.id ? list.findIndex((item) => item.id === extra.id) : -1;
+          if (index >= 0) list[index] = extra;
+          else list.push(extra);
+        }
         return list;
       }
 
@@ -322,7 +327,7 @@
           roles: { ...item.roles },
         }));
         if (extra) {
-          const index = list.findIndex((item) => item.id === extra.id);
+          const index = extra.id ? list.findIndex((item) => item.id === extra.id) : -1;
           if (index >= 0) list[index] = extra;
           else list.push(extra);
         }
