@@ -130,12 +130,32 @@ class LLMJudge:
         *,
         names: Sequence[str],
         cfg_of: Callable[[str], AmbientConfig] | None = None,
+        llm_for_group: Callable[[str], LLMClient | None] | None = None,
     ) -> None:
         self._llm = llm
         self._cfg = cfg
         self._names = list(names)
         # 分群覆盖：称呼与超时按群取，判官提示词里写错名字会直接判错人
         self._cfg_of = cfg_of
+        self._llm_for_group = llm_for_group
+
+    def set_llm(self, llm: LLMClient) -> None:
+        """热重载默认判官客户端。"""
+        self._llm = llm
+
+    def set_llm_for_group(self, fn: Callable[[str], LLMClient | None] | None) -> None:
+        """热重载按群客户端解析（传 None 回到只用默认）。"""
+        self._llm_for_group = fn
+
+    def _client_for(self, group_id: str) -> LLMClient:
+        if self._llm_for_group is not None:
+            try:
+                picked = self._llm_for_group(group_id)
+            except Exception:
+                picked = None
+            if picked is not None:
+                return picked
+        return self._llm
 
     def _cfg_for(self, group_id: str) -> AmbientConfig:
         if self._cfg_of is None:
@@ -176,7 +196,7 @@ class LLMJudge:
         started = time.monotonic()
         try:
             with billing_scope("group", group_id, "judge"):
-                response = await self._llm.complete(
+                response = await self._client_for(group_id).complete(
                     [ChatMessage(role="user", content=prompt)],
                     [],
                     # 不传 effort：判官只需要一个词，思考档位留给服务端默认，

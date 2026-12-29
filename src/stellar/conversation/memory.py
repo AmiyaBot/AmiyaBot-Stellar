@@ -14,6 +14,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from stellar.config import MemoryConfig
 from stellar.core.contracts import ChatMessage, RequestContext
@@ -143,9 +144,11 @@ class SessionMemory:
         clock: Callable[[], float] = time.monotonic,
         store: SessionStore | None = None,
         cfg_of: Callable[[str], MemoryConfig] | None = None,
+        direct_cfg_of: Callable[[str], MemoryConfig] | None = None,
     ) -> None:
         self._cfg = cfg
         self._cfg_of = cfg_of
+        self._direct_cfg_of = direct_cfg_of
         self._clock = clock
         self._sessions: OrderedDict[str, _Record] = OrderedDict()
         # None = 纯内存（``memory.persist=false``），重启即忘
@@ -154,16 +157,55 @@ class SessionMemory:
         self._loaded: set[str] = set()
 
     def _cfg_for(self, key: str) -> MemoryConfig:
-        """群会话按群解析记忆参数（``max_turns`` / ``idle_ttl_s`` / ``max_chars_per_message``）。"""
-        if self._cfg_of is None:
-            return self._cfg
+        """按会话解析记忆参数：群聊按群覆盖，私聊按用户覆盖，其余用全局。"""
         parts = key.split(":", 2)
-        if len(parts) >= 2 and parts[0] in ("group", "ambient") and parts[1]:
+        if len(parts) >= 2 and parts[0] in ("group", "ambient") and parts[1] and self._cfg_of is not None:
             try:
                 return self._cfg_of(parts[1])
             except Exception:
                 return self._cfg
+        if parts and parts[0] == "direct" and len(parts) >= 2 and parts[1] and self._direct_cfg_of is not None:
+            try:
+                return self._direct_cfg_of(parts[1])
+            except Exception:
+                return self._cfg
         return self._cfg
+
+    def inspect(self, key: str) -> dict[str, Any]:
+        """只读检查会话记忆（不刷新活跃时间，不触发落盘）。"""
+        cfg = self._cfg_for(key)
+        self._ensure_loaded(key)
+        record = self._sessions.get(key)
+        empty = {
+            "key": key,
+            "turns": [],
+            "turn_count": 0,
+            "message_count": 0,
+            "chars": 0,
+            "last_active": 0.0,
+            "ttl_remaining_s": 0.0,
+            "max_turns": cfg.max_turns,
+            "idle_ttl_s": cfg.idle_ttl_s,
+            "max_chars_per_message": cfg.max_chars_per_message,
+        }
+        if record is None:
+            return empty
+        elapsed = max(0.0, self._clock() - record.last_active)
+        if elapsed > cfg.idle_ttl_s:
+            return empty
+        turns = [{"role": message.role, "content": message.content} for message in record.turns]
+        return {
+            "key": key,
+            "turns": turns,
+            "turn_count": len(turns) // 2,
+            "message_count": len(turns),
+            "chars": sum(len(item["content"]) for item in turns),
+            "last_active": float(record.last_active),
+            "ttl_remaining_s": max(0.0, float(cfg.idle_ttl_s) - elapsed),
+            "max_turns": cfg.max_turns,
+            "idle_ttl_s": cfg.idle_ttl_s,
+            "max_chars_per_message": cfg.max_chars_per_message,
+        }
 
     # ---------- 读 ----------
 

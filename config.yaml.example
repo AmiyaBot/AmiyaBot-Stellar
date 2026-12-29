@@ -2,15 +2,15 @@
 # AmiyaBot-Stellar 配置模板（空凭据，可入库）
 #
 #   首次部署：cp config.yaml.example config.yaml
-#   然后填 4 个必填项（secrets 两项、llm 两项）+ mcp.servers[].url，即可启动。
+#   然后填 4 个必填项（secrets 两项、profiles.items[0].llm 两项）+ mcp.servers[].url，即可启动。
 #
 # 说明：config.yaml 是唯一配置源（不读 .env、不被环境变量覆盖）；
 #       它含密钥因此不入库，仓库里只保留这份空模板。
 #       行为参数全部有内置默认值，只改需要动的那几项即可。
 #
 # 我要改什么 → 看哪一段
-#   换模型 / 换厂商 / 换 key ... llm          账号与参数全在这一段
-#   给指定群换 AI .............. profiles     多套配置 + 默认 + 群绑定
+#   换模型 / 换厂商 / 换 key ... profiles     模型参数 + 角色预设 + 超量降级 + 群/单聊绑定
+#   单聊开关 / 准入名单 ......... direct       单聊回复开关、准入模式与聊天记录
 #   改 QQ 机器人凭据 ........... secrets
 #   改知识库地址 ............... mcp
 #   开联网搜索 ................. web
@@ -21,7 +21,7 @@
 #   并发打满上游 ............... concurrency
 #   在网页上改配置 ............. webui（保存即热重载）
 #
-# 凭据跟着所属段落走：模型 key 在 llm、MCP 鉴权在 mcp、搜索 key 在 web。
+# 凭据跟着所属段落走：模型 key 在 profiles.items[].llm、MCP 鉴权在 mcp、搜索 key 在 web。
 # 配一件事只翻一处，不用跨段对照。
 # ============================================================================
 
@@ -51,146 +51,153 @@ secrets:
   #     qq_token: ""
 
 # ----------------------------------------------------------------------------
-# 2. 默认模型（必填 api_key + model）
-#    控制台的「模型配置」页维护这一段；「系统配置」页不显示模型参数。
-#    未绑定模型配置的群使用它。
-# ----------------------------------------------------------------------------
-llm:
-  billing_cache_hit: null
-  billing_cache_miss: null
-  billing_output: null
-  billing_offpeak_cache_hit: null
-  billing_offpeak_cache_miss: null
-  billing_offpeak_output: null
-  billing_peak_hours: ""
-  billing_peak_days: ""
-  # 协议：openai / anthropic / responses / gemini。
-  # 一个开关决定两件事：
-  #   1. 默认端点（base_url 留空时生效）
-  #   2. 请求体组装与响应解析方式（Chat Completions / Messages / Responses / generateContent）
-  # 旧写法（deepseek / doubao / astraflow_gemini）读取时会自动折成对应协议与默认端点。
-  provider: openai
-
-  # —— 账号与模型 ——
-  api_key: ""
-  # 端点：留空 = 用上面 provider 的默认地址（换厂商填对应协议端点即可）。
-  # OpenAI / Responses 兼容地址通常带 /v1 后缀，Anthropic 带 /v1（自动拼 /messages），
-  # Gemini 必须带 /v1beta（代码会在后面拼 /models/{model}:generateContent）。
-  base_url: ""
-  # 必须支持 function calling（tools / tool_calls）
-  model: ""
-  # 带图片时改用视觉模型。deepseek-flash 原生支持图像，一般留空（= 复用 model）；
-  # 只有想用另一个模型读图时才填。
-  vision_model: ""
-
-  # —— 生成参数 ——
-  # 降低发散，优先事实准确（思考模式下服务端会忽略它）
-  temperature: 0.3
-  # 单次生成的 token 上限；0 = 不传，跟随服务端默认（思考开关不同，上限差异很大）。
-  # ⚠️ 思考内容也计入这个上限：设小了会「想完就没额度写答案」，表现为回复被切断。
-  #    别写 1024 —— 回复上限 reply.max_chars 是 1500 字，两者会打架。
-  max_tokens: 0
-  # 单次 LLM 调用超时（秒）
-  timeout_s: 60
-  # 可重试错误（429 / 5xx / 连接失败 / 超时）的额外尝试次数；0 = 不重试。
-  # 参数错误与鉴权失败（4xx）永远不重试——重试只是把同一份错误再花一次钱。
-  # 重试总耗时受 timeout_s 约束，不会突破 agent.total_timeout_s。
-  max_retries: 2
-  # 指数退避基数（秒）：第 n 次重试等 retry_base_s * 2^(n-1)，再乘 0.5~1.5 抖动
-  retry_base_s: 0.5
-
-  # —— 思考档位 ——
-  # 思考开关：enabled / disabled；留空 = 不传，跟随服务端。
-  # 提示词遵循度不够时（比如该给按钮却只用文字反问），设 enabled + reasoning_effort: high 再试。
-  # ⚠️ DeepSeek 等兼容厂商要求在 extra_body 里显式写 thinking 字段，
-  #    且带 tools 的请求必须回传每轮 reasoning_content（本项目已自动回传）。
-  thinking: ""
-  # 思考强度：low / high / max。
-  # 别名 minimal/medium/xhigh/ultra 会按官方映射表归一（→ low/high/high/max），可直接写。
-  # 别写 none —— 那是 Anthropic 格式的「关闭思考」，写这里会被服务端静默忽略，
-  # 校验会直接报错拦住你（想关思考请用 thinking: disabled）。
-  reasoning_effort: ""
-  # 主动接话专用档位，留空 = 继承上面两项。
-  # 接话只有 ambient.budget_s（默认 25s）的预算，跟问答共用 high 很容易思考到超时后静默放弃。
-  join_thinking: ""
-  join_reasoning_effort: ""
-
-  # —— 请求体与出网 ——
-  # 停止序列：模型生成到这里就截断。默认只放对话角色标记——模型偶尔在短回复
-  # 之后续写下一轮（形如 `-\n\nAssistant: -`），要在源头截断。
-  # 空列表 = 不传 stop；超过 4 个只取前 4（OpenAI 兼容实现的上限）
-  stop_sequences:
-    - "\n\nAssistant:"
-    - "\n\nUser:"
-    - "\nAssistant:"
-    - "\nUser:"
-  # 其它厂商私有字段，原样合并进 /chat/completions 请求体；
-  # 例：extra_body: {"enable_thinking": true}  # 某些自建网关用这个键
-  extra_body: {}
-  # 出网代理（只作用于 LLM；MCP / 搜索 / 图片各有自己的开关，保持直连）。
-  # 默认关：填了地址也要把 proxy_enabled 打开才生效；换厂商只翻这个开关，不用删地址。
-  proxy_enabled: false
-  # 写 http://host:port，留空 = 直连且不读 HTTP_PROXY/HTTPS_PROXY。
-  # 容器里要指向宿主机代理时用 host.docker.internal，127.0.0.1 是容器自己。
-  proxy: ""
-
-# ----------------------------------------------------------------------------
-# 2.1 模型配置（可选）：给指定群换一套模型，其他群不变
-#
-#   控制台「模型配置」页维护默认模型与这一段。
-#   不配这一段 = 所有群都用上面的 llm。
-#   配了之后：default 指定哪套是默认（留空 = 上面的 llm），bindings 把群号指到某一套。
-#   绑定只对群聊生效；私聊与频道走默认。
-#
-#   每条 items[] 的 llm 是一份完整的模型配置，但只管「对话模型」：
-#   web / tts 用自己的独立配置，不跟随群绑定；
-#   风格归纳 / 群记忆 / 灰区判官用「默认配置」的模型，不跟随群绑定。
-#   api_key 留空 = 复用顶层 llm.api_key；base_url 不继承，留空按自己的 provider 取默认端点。
-#
-#   items[].llm 可用的字段与上面 llm 段完全一致（provider / api_key / base_url / model /
-#   vision_model / temperature / max_tokens / timeout_s / max_retries / thinking /
-#   reasoning_effort / join_* / stop_sequences / extra_body / proxy_enabled / proxy）。
-#   控制台的「模型配置」页只编辑常用项，手写的高级字段保存时会按 id 保留。
+# 2. 模型配置（必填 api_key + model）
+#    items 是平级模型列表，每个条目自带完整模型参数（含自己的 api_key，不再继承顶层 key）。
+#    role_presets 把角色指到某个模型；id 为 default 的默认角色预设始终存在且不可删除。
+#    group_default_preset / direct_default_preset 分别指定群聊与单聊的默认角色预设，
+#    留空 = 默认角色预设。bindings / direct_bindings 给单个群或私聊用户换一套预设。
+#    控制台「模型配置」「群聊管理」「单聊管理」三页维护这一段。
+#    旧写法（顶层 llm 段 / profiles.default / roles / bindings[].profiles）读取时自动折叠，
+#    控制台保存一次即写回新结构。
 # ----------------------------------------------------------------------------
 profiles:
-  # 三层：items 是模型参数，role_presets 说谁用它，bindings 说哪个群用哪套组合。
-  # 都不配也能跑：全部走顶层 llm。
-  items: []
+  items:
+    # 一套模型参数。llm 可用的字段与旧顶层 llm 完全一致（provider / api_key / base_url /
+    # model / vision_model / temperature / max_tokens / timeout_s / max_retries /
+    # retry_base_s / thinking / reasoning_effort / join_* / stop_sequences /
+    # extra_body / proxy_enabled / proxy / cache / cache_ttl_s / billing_*）。
+    - id: main
+      name: 主力模型
+      llm:
+        billing_cache_hit: null
+        billing_cache_miss: null
+        billing_output: null
+        billing_offpeak_cache_hit: null
+        billing_offpeak_cache_miss: null
+        billing_offpeak_output: null
+        billing_peak_hours: ""
+        billing_peak_days: ""
+        # 协议：openai / anthropic / responses / gemini。
+        # 一个开关决定两件事：
+        #   1. 默认端点（base_url 留空时生效）
+        #   2. 请求体组装与响应解析方式（Chat Completions / Messages / Responses / generateContent）
+        # 旧写法（deepseek / doubao / astraflow_gemini）读取时会自动折成对应协议与默认端点。
+        provider: openai
+
+        # —— 账号与模型（必填）——
+        api_key: ""
+        # 端点：留空 = 用上面 provider 的默认地址（换厂商填对应协议端点即可）。
+        # OpenAI / Responses 兼容地址通常带 /v1 后缀，Anthropic 带 /v1（自动拼 /messages），
+        # Gemini 必须带 /v1beta（代码会在后面拼 /models/{model}:generateContent）。
+        base_url: ""
+        # 必须支持 function calling（tools / tool_calls）
+        model: ""
+        # 带图片时改用视觉模型。deepseek-flash 原生支持图像，一般留空（= 复用 model）；
+        # 只有想用另一个模型读图时才填。
+        vision_model: ""
+
+        # —— 生成参数 ——
+        # 降低发散，优先事实准确（思考模式下服务端会忽略它）
+        temperature: 0.3
+        # 单次生成的 token 上限；0 = 不传，跟随服务端默认（思考开关不同，上限差异很大）。
+        # ⚠️ 思考内容也计入这个上限：设小了会「想完就没额度写答案」，表现为回复被切断。
+        #    别写 1024 —— 回复上限 reply.max_chars 是 1500 字，两者会打架。
+        max_tokens: 0
+        # 单次 LLM 调用超时（秒）
+        timeout_s: 60
+        # 可重试错误（429 / 5xx / 连接失败 / 超时）的额外尝试次数；0 = 不重试。
+        # 参数错误与鉴权失败（4xx）永远不重试——重试只是把同一份错误再花一次钱。
+        # 重试总耗时受 timeout_s 约束，不会突破 agent.total_timeout_s。
+        max_retries: 2
+        # 指数退避基数（秒）：第 n 次重试等 retry_base_s * 2^(n-1)，再乘 0.5~1.5 抖动
+        retry_base_s: 0.5
+
+        # —— 思考档位 ——
+        # 思考开关：enabled / disabled；留空 = 不传，跟随服务端。
+        # 提示词遵循度不够时（比如该给按钮却只用文字反问），设 enabled + reasoning_effort: high 再试。
+        # ⚠️ DeepSeek 等兼容厂商要求在 extra_body 里显式写 thinking 字段，
+        #    且带 tools 的请求必须回传每轮 reasoning_content（本项目已自动回传）。
+        thinking: ""
+        # 思考强度：low / high / max。
+        # 别名 minimal/medium/xhigh/ultra 会按官方映射表归一（→ low/high/high/max），可直接写。
+        # 别写 none —— 那是 Anthropic 格式的「关闭思考」，写这里会被服务端静默忽略，
+        # 校验会直接报错拦住你（想关思考请用 thinking: disabled）。
+        reasoning_effort: ""
+        # 主动接话专用档位，留空 = 继承上面两项。
+        # 接话只有 ambient.budget_s（默认 25s）的预算，跟问答共用 high 很容易思考到超时后静默放弃。
+        join_thinking: ""
+        join_reasoning_effort: ""
+
+        # —— 请求体与出网 ——
+        # 停止序列：模型生成到这里就截断。默认只放对话角色标记——模型偶尔在短回复
+        # 之后续写下一轮（形如 `-\n\nAssistant: -`），要在源头截断。
+        # 空列表 = 不传 stop；超过 4 个只取前 4（OpenAI 兼容实现的上限）
+        stop_sequences:
+          - "\n\nAssistant:"
+          - "\n\nUser:"
+          - "\nAssistant:"
+          - "\nUser:"
+        # 其它厂商私有字段，原样合并进 /chat/completions 请求体；
+        # 例：extra_body: {"enable_thinking": true}  # 某些自建网关用这个键
+        extra_body: {}
+        # 出网代理（只作用于 LLM；MCP / 搜索 / 图片各有自己的开关，保持直连）。
+        # 默认关：填了地址也要把 proxy_enabled 打开才生效；换厂商只翻这个开关，不用删地址。
+        proxy_enabled: false
+        # 写 http://host:port，留空 = 直连且不读 HTTP_PROXY/HTTPS_PROXY。
+        # 容器里要指向宿主机代理时用 host.docker.internal，127.0.0.1 是容器自己。
+        proxy: ""
+        # 只有 gemini 认它：把稳定段建成显式缓存，之后按 cache_id 复用（与工具互斥）。
+        cache: false
+        cache_ttl_s: 3600
+
+  # 角色配置预设：roles 里每个角色指向 items 中的一个模型 id。
+  #   chat 是用户看得见的对话；join_prefilter 是接话前的"要不要开口"预判（仅群聊生效，
+  #   单聊会跳过）。留空 = 沿用默认角色预设里对应角色的模型。
+  #   downgrade：某会话当天对话轮数达到 max_turns 后改用 model（模型 id）；
+  #   model 留空时沿用默认角色预设的降级模型。
+  # id 为 default 的默认角色预设是所有路由的最后一道网，不可删除、id 不可改。
+  role_presets:
+    - id: default
+      name: 默认角色预设
+      roles:
+        chat: main
+        join_prefilter: ""
+      downgrade:
+        enabled: false
+        model: ""
+        max_turns: 0
+        window: daily
+
+  # 群聊 / 单聊的默认角色预设；留空 = default。
+  group_default_preset: ""
+  direct_default_preset: ""
+
+  # 精确绑定：把某个群 / 私聊用户指到某套角色预设。
+  # 控制台下拉只列已经记录过的群 / 用户；手写时可填任意真实 id。
+  # 绑定只覆盖该会话的 chat；后台角色与降级模型仍取生效预设。
+  bindings: []
   # 例：
-  # items:
-  #   - id: "p1"
-  #     name: "便宜模型"
-  #     llm:
-  #       provider: openai
-  #       base_url: "https://api.deepseek.com/v1"
-  #       api_key: ""              # 留空复用顶层 key
-  #       model: "deepseek-chat"
-  #       temperature: 0.7
-  #   - id: "p3"
-  #     name: "Gemini 主力"
-  #     llm:
-  #       provider: gemini
-  #       model: "gemini-3.8-flash"
-  #       cache: true              # 复用稳定提示词前缀（需 4096 token 起，与工具互斥）
-  #       cache_ttl_s: 3600
-  #
-  # 角色组合：一套模型搭配，每个角色指向 items 里的一个 id。
-  #   chat 是群友看得见的回复；join_prefilter 是接话前的"要不要开口"预判；
-  #   sticker_learn 是表情包打标。留空 = 沿用生效组合 / 顶层 llm。
-  # role_presets:
-  #   - id: "main"
-  #     name: "Gemini 对话 + DeepSeek 后台"
-  #     roles:
-  #       chat: "p3"
-  #       join_prefilter: "p1"
-  #       sticker_learn: "p1"
-  # active: "main"               # 生效组合：未绑定群与后台调用用它；留空 = 顶层 llm
-  #
   # bindings:
-  #   # 控制台下拉只列「群风格」已经记录过的群；手写时可填任意真实群 id。
-  #   # presets 是有序兜底链：前面的组合调用失败就用下一档，链尾自动补顶层 llm。
   #   - group: "B1A2C3D4..."
   #     preset: "main"
+  direct_bindings: []
+  # 例：
+  # direct_bindings:
+  #   - user: "USER_OPENID..."
+  #     preset: "main"
+
+# ----------------------------------------------------------------------------
+# 2.1 单聊控制（私聊回复开关、准入与聊天记录）
+#     控制台「单聊管理」页顶部「所有单聊 · 默认」维护这一段；
+#     单个用户的访问档位（默认 / 白名单 / 屏蔽）与私聊配置覆盖也在这一页。
+# ----------------------------------------------------------------------------
+direct:
+  # 关闭后所有私聊消息都不再回复（仍会记入用户目录）。
+  enabled: true
+  # all：允许所有人（block 用户除外）；allowlist：只允许 allow 用户。
+  access_mode: all
+  # 是否把单聊消息写入控制台聊天记录（data/chat-log.jsonl 归档同步生效）。
+  record_chat: true
 
 # ----------------------------------------------------------------------------
 # 3. 知识库（必填 servers[].url）
@@ -231,7 +238,7 @@ web:
   # 按**成功请求**计费：各 5 元 / 1000 次（失败、空结果、超时都不计费）；QPS 上限
   # Search 100 / Fetch 25。默认关闭；打开时必须单独填 DeepSeek 官方 key。
   enabled: false
-  # 搜索专用 key：**开启时必填**，不复用 llm.api_key（主模型不一定就是 DeepSeek）。
+  # 搜索专用 key：**开启时必填**，不复用模型 key（主模型不一定就是 DeepSeek）。
   api_key: ""
   # 只换域名用（走自建代理时改这里）；路径固定 /v1/tools/{search,fetch}
   base_url: "https://api.deepseek.com"
@@ -666,7 +673,7 @@ groupkb:
   long_term_inject_top_k: 2
   # 注入块里 [长期记忆] 段的字数上限
   long_term_block_max_chars: 350
-  # 归纳/整合优先用该群绑定的模型组合，失败回落到默认模型
+  # 归纳/整合优先用该群绑定的模型组合，失败回落到默认角色预设
   use_group_model: true
 
   # —— 注入（回复侧，零额外调用） ——
@@ -703,7 +710,7 @@ groupkb:
 agent:
   # 工具调用最大轮数，用尽后强制要求模型用已有信息汇总回答
   max_tool_rounds: 6
-  # 整轮 Agent 超时（秒），应大于 llm.timeout_s，否则会先被整轮超时掐断
+  # 整轮 Agent 超时（秒），应大于 profiles.items[].llm.timeout_s，否则会先被整轮超时掐断
   total_timeout_s: 120
   # 单次工具结果回填给模型的最大字符数（超出按 70% 头 + 30% 尾截断）
   tool_result_max_chars: 4000
@@ -803,7 +810,7 @@ stickers:
 
   # 学习
   learn_enabled: true
-  learn_profile: ""         # 支持图片输入的模型配置 id，留空用顶层 llm
+  learn_profile: ""         # 支持图片输入的模型预设 id，留空用默认角色预设的对话模型
   learn_timeout_s: 40
   learn_queue_limit: 200
   learn_max_per_hour: 30

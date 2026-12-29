@@ -1380,17 +1380,24 @@ class VideoToolSession:
         *,
         client: VideoDigestClient | None = None,
         cfg_of: Callable[[str], VideoConfig] | None = None,
+        direct_cfg_of: Callable[[str], VideoConfig] | None = None,
     ) -> None:
         self._cfg = cfg
         self._cfg_of = cfg_of
+        self._direct_cfg_of = direct_cfg_of
         self._client = client or VideoDigestClient(cfg, llm_of)
         self._turn_var: ContextVar[int] = ContextVar(f"video_turn_{id(self)}", default=0)
 
     def _current_cfg(self) -> VideoConfig:
-        if self._cfg_of is None:
+        if self._cfg_of is None and self._direct_cfg_of is None:
             return self._cfg
         ctx = tool_context_now()
-        if ctx.channel == "group" and ctx.channel_id:
+        if ctx.channel == "direct" and ctx.user_id and self._direct_cfg_of is not None:
+            try:
+                return self._direct_cfg_of(ctx.user_id)
+            except Exception:
+                return self._cfg
+        if ctx.channel == "group" and ctx.channel_id and self._cfg_of is not None:
             try:
                 return self._cfg_of(ctx.channel_id)
             except Exception:

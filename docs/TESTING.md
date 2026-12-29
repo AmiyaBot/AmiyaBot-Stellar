@@ -36,8 +36,10 @@
 | 本群发言倾向内置自调节工具 | `BEHAVIOR.md` §5 | `test_group_tune.py` |
 | 分群屏蔽名单（两档语义、落盘、容错） | `BEHAVIOR.md` §5 | `test_blocklist.py` |
 | 保存后的热重载 | `OPERATIONS.md` §配置控制台 | `test_reload.py` |
-| 模型预设、角色组合、群绑定、旧写法折叠 | `MODELS.md`、`CONFIGURATION.md` §profiles | `test_profiles.py` |
-| 角色派发（对话 / 预筛 / 表情打标）与默认组合 | `MODELS.md` | `test_roles.py` |
+| 模型预设、角色预设、群/单聊绑定、旧写法折叠 | `MODELS.md`、`CONFIGURATION.md` §profiles | `test_profiles.py` |
+| 角色派发（对话 / 预筛 / 表情打标）与默认角色预设 | `MODELS.md` | `test_roles.py` |
+| 每日对话配额、跨天清零与超量降级 | `BEHAVIOR.md` §1.2、`CONFIGURATION.md` §profiles | `test_quota.py` |
+| 单聊门禁、用户目录、私聊覆盖与单聊管理接口 | `BEHAVIOR.md` §1.1、`CONFIGURATION.md` §direct、`OPERATIONS.md` §配置控制台 | `test_direct_manage.py` |
 | 触发判定、叫名字、@ 别的机器人 | `BEHAVIOR.md` §1–4 | `test_summon.py`、`test_bot_filter.py` |
 | 机器人互刷熔断 | `BEHAVIOR.md` §4 | `test_loopguard.py` |
 | 旁听与主动接话 | `BEHAVIOR.md` §5 | `test_ambient.py` |
@@ -50,7 +52,7 @@
 | 提示词结构与缓存前缀 | `BEHAVIOR.md` §10 | `test_prompt_cache.py` |
 | 人设文本 | `persona/amiya.md` | `test_persona.py` |
 | 思考档位与请求体 | `CONFIGURATION.md` §思考档位 | `test_thinking.py`、`test_llm_request.py` |
-| LLM 重试 | `CONFIGURATION.md` §llm | `test_llm_retry.py` |
+| LLM 重试 | `CONFIGURATION.md` §profiles | `test_llm_retry.py` |
 | Gemini 原生协议 | `UPSTREAM.md` §Gemini 原生协议 | `test_gemini.py` |
 | Anthropic Messages 协议 | `UPSTREAM.md` §Anthropic Messages 协议 | `test_anthropic.py` |
 | OpenAI Responses 协议 | `UPSTREAM.md` §OpenAI Responses 协议 | `test_responses.py` |

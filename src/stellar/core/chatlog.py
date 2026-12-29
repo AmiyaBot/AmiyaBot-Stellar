@@ -114,9 +114,9 @@ class ChatLog:
         self.path = Path(path).expanduser() if path else None
         self.max_bytes = max(64 * 1024, int(max_bytes))
         self.backups = max(0, int(backups))
-        self._items: dict[str, deque[dict[str, Any]]] = {}
-        # 群 → 收到它的账号 id：控制台按账号切换群聊列表时用来分组
-        self._accounts: dict[str, str] = {}
+        self._items: dict[tuple[str, str], deque[dict[str, Any]]] = {}
+        # (渠道, 会话) → 收到它的账号 id：控制台按账号切换列表时用来分组
+        self._accounts: dict[tuple[str, str], str] = {}
         self._seq = 0
         self._lock = threading.Lock()
         self._queue: queue.Queue[str | None] = queue.Queue()
@@ -140,24 +140,36 @@ class ChatLog:
         """是否记录（``webui.chat_capacity=0`` 时整体关闭）。"""
         return self.capacity > 0
 
-    def count(self, group: str) -> int:
-        """该群内存里有多少条。"""
+    def count(self, group: str, *, channel: str = "group") -> int:
+        """该会话内存里有多少条。"""
         with self._lock:
-            bucket = self._items.get(group)
+            bucket = self._items.get(self._key(channel, group))
             return len(bucket) if bucket else 0
 
-    def groups(self, account: str | None = None) -> list[str]:
-        """当前有记录的群（启动时会从归档里恢复）；给了账号只返回该账号下的群。"""
+    def groups(self, account: str | None = None, *, channel: str = "group") -> list[str]:
+        """当前有记录的会话（启动时会从归档里恢复）；给了账号只返回该账号下的。"""
+        chan = self._channel(channel)
         with self._lock:
             if account is None:
-                return list(self._items)
+                return [target for (kind, target) in self._items if kind == chan]
             owner = str(account or "").strip()
-            return [group for group in self._items if self._accounts.get(group, "") == owner]
+            return [
+                target
+                for (kind, target) in self._items
+                if kind == chan and self._accounts.get((kind, target), "") == owner
+            ]
 
-    def account_of(self, group: str) -> str:
-        """这个群是在哪个账号下收到的；未知返回空串。"""
+    def targets(self, account: str | None = None, *, channel: str = "group") -> list[str]:
+        """``groups`` 的别名：群聊与私聊共用同一套会话列表口径。"""
+        return self.groups(account, channel=channel)
+
+    def directs(self, account: str | None = None) -> list[str]:
+        return self.groups(account, channel="direct")
+
+    def account_of(self, group: str, *, channel: str = "group") -> str:
+        """这个会话是在哪个账号下收到的；未知返回空串。"""
         with self._lock:
-            return self._accounts.get(str(group or "").strip(), "")
+            return self._accounts.get(self._key(channel, group), "")
 
     def history(
         self,
@@ -167,6 +179,7 @@ class ChatLog:
         before: int = 0,
         after: int = 0,
         account: str = "",
+        channel: str = "group",
     ) -> tuple[list[dict[str, Any]], bool]:
         """取一页消息（旧→新），返回 ``(本页, 是否还有更早的)``。
 
@@ -177,11 +190,11 @@ class ChatLog:
         if not self.enabled or not group:
             return [], False
         if account:
-            owner = self.account_of(group)
+            owner = self.account_of(group, channel=channel)
             if owner and owner != account:
                 return [], False
         size = max(1, min(500, int(limit)))
-        items = self._snapshot(group)
+        items = self._snapshot(group, channel)
         if after:
             fresh = [item for item in items if int(item.get("seq") or 0) > after]
             return fresh[:size], False
@@ -211,6 +224,7 @@ class ChatLog:
         forward: Sequence[dict[str, Any]] | None = None,
         account_id: str = "",
         account_name: str = "",
+        channel: str = "group",
     ) -> dict[str, Any] | None:
         """记一条消息；关闭记录、群为空或没有任何内容时返回 ``None``。
 
@@ -254,15 +268,16 @@ class ChatLog:
                 forward=forwards,
                 account_id=account_id,
                 account_name=account_name,
+                channel=channel,
             )
         except Exception as exc:  # 记录是旁路
             _log.debug(f"chat append skipped err={type(exc).__name__}: {exc}")
             return None
 
-    def clear(self, group: str) -> int:
-        """清空某个群的记录（归档文件不动，旧行随轮转自然淘汰）。返回清掉的条数。"""
+    def clear(self, group: str, *, channel: str = "group") -> int:
+        """清空某个会话的记录（归档文件不动，旧行随轮转自然淘汰）。返回清掉的条数。"""
         with self._lock:
-            bucket = self._items.pop(group, None)
+            bucket = self._items.pop(self._key(channel, group), None)
             return len(bucket) if bucket else 0
 
     def close(self) -> None:
@@ -297,14 +312,17 @@ class ChatLog:
         forward: list[dict[str, Any]],
         account_id: str = "",
         account_name: str = "",
+        channel: str = "group",
     ) -> dict[str, Any]:
         is_bot = role == ROLE_BOT
         account = clip((account_id or "").strip(), NAME_LIMIT)
+        kind = self._channel(channel)
         with self._lock:
             self._seq += 1
             entry = {
                 "seq": self._seq,
                 "ts": round(time.time(), 3),
+                "channel": kind,
                 "group": group,
                 "account_id": account,
                 "account_name": clip((account_name or "").strip(), NAME_LIMIT),
@@ -323,15 +341,24 @@ class ChatLog:
                 "admin": bool(admin),
                 "forward": forward,
             }
-            bucket = self._items.get(group)
+            key = (kind, group)
+            bucket = self._items.get(key)
             if bucket is None:
                 bucket = deque(maxlen=max(1, self.capacity))
-                self._items[group] = bucket
+                self._items[key] = bucket
             if account:
-                self._accounts[group] = account
+                self._accounts[key] = account
             bucket.append(entry)
         self._persist(entry)
         return entry
+
+    @staticmethod
+    def _channel(channel: str) -> str:
+        value = str(channel or "").strip()
+        return value if value in ("group", "direct") else "group"
+
+    def _key(self, channel: str, group: str) -> tuple[str, str]:
+        return self._channel(channel), str(group or "").strip()
 
     def _clean_forward(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """按注入的规则去重；没有规则或规则报错时原样返回（展示不能因此变空）。"""
@@ -356,9 +383,9 @@ class ChatLog:
             item["forward"] = parsed
             item["text"] = ""
 
-    def _snapshot(self, group: str) -> list[dict[str, Any]]:
+    def _snapshot(self, group: str, channel: str = "group") -> list[dict[str, Any]]:
         with self._lock:
-            bucket = self._items.get(group)
+            bucket = self._items.get(self._key(channel, group))
             return list(bucket) if bucket else []
 
     def _persist(self, entry: dict[str, Any]) -> None:
@@ -443,13 +470,18 @@ class ChatLog:
             role = item.get("role")
             if not group or role not in (ROLE_USER, ROLE_BOT):
                 continue
+            channel = self._channel(item.get("channel") or "group")
+            item["channel"] = channel
+            key = self._key(channel, group)
+            if not key[1]:
+                continue
             seq = item.get("seq")
             if not isinstance(seq, int) or isinstance(seq, bool):
                 continue
-            bucket = self._items.get(group)
+            bucket = self._items.get(key)
             if bucket is None:
                 bucket = deque(maxlen=max(1, self.capacity))
-                self._items[group] = bucket
+                self._items[key] = bucket
             item.setdefault("record", "")
             item.setdefault("at", [])
             item.setdefault("at_bot", "")
@@ -460,7 +492,7 @@ class ChatLog:
             item.setdefault("account_name", "")
             account = str(item.get("account_id") or "").strip()
             if account:
-                self._accounts[group] = account
+                self._accounts[key] = account
             self._migrate_forward(item)
             # 旧记录可能存了平台写两遍的条目：迁移时就地合并，不必等它轮转掉
             item["forward"] = self._clean_forward(item["forward"])

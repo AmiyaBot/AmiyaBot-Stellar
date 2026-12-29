@@ -1,6 +1,6 @@
 /* ==========================================================================
    群聊管理：左侧群列表、右侧当前群。
-   一个群能配五件事：聊天记录、群风格、群记忆、按群配置（接话倾向 / 模型组合）、屏蔽用户。
+   一个群能配五件事：聊天记录、群风格、群记忆、按群配置（接话倾向 / 角色预设）、屏蔽用户。
    接话参数的全局默认留在「所有群」这一项；单个群只记录**显式改过**的字段，
    删掉覆盖即恢复继承——这与 data/group-config 的存储约定一致。
    ========================================================================== */
@@ -119,6 +119,18 @@
       );
       const isDefault = computed(() => selected.value === "");
       const editable = computed(() => Boolean(view.value?.ambient?.editable));
+      const defaultPresetValue = computed(() => {
+        const value = view.value?.group_default_preset || "";
+        return value === "default" ? "" : value;
+      });
+      const groupPresetValue = computed(() => {
+        const value = detail.value?.preset || "";
+        return value === "default" ? "" : value;
+      });
+      const quota = computed(() => {
+        const data = detail.value?.quota || {};
+        return Object.keys(data).length ? data : null;
+      });
 
       const filtered = computed(() => {
         const needle = query.value.trim().toLowerCase();
@@ -188,9 +200,36 @@
 
       function presetOptions() {
         return [
-          { value: PRESET_NONE, label: "不指定：用默认组合" },
-          ...presets.value.map((item) => ({ value: item.id, label: item.name || item.id })),
+          { value: PRESET_NONE, label: "默认角色预设" },
+          ...presets.value
+            .filter((item) => item.id !== "default")
+            .map((item) => ({ value: item.id, label: item.name || item.id })),
         ];
+      }
+
+      function defaultPresetOptions() {
+        return [
+          { value: "", label: "默认角色预设" },
+          ...presets.value
+            .filter((item) => item.id !== "default")
+            .map((item) => ({ value: item.id, label: item.name || item.id })),
+        ];
+      }
+
+      function quotaText(data) {
+        if (!data) return "";
+        const used = data.used ?? 0;
+        if (data.enabled) return `今日对话：${used} / ${data.max_turns ?? 0}`;
+        return `今日对话：${used}`;
+      }
+
+      function quotaTag(data) {
+        if (!data) return { label: "", type: "default" };
+        if (data.downgraded) {
+          return { label: `已降级 -> ${data.model_name || data.model || "降级模型"}`, type: "warning" };
+        }
+        if (data.enabled) return { label: "主力模型", type: "info" };
+        return { label: "未启用降级", type: "default" };
       }
 
       function valueOf(field, sectionId = currentSection.value?.id || "ambient") {
@@ -812,7 +851,7 @@
         }
       }
 
-      // ---------------------------------------------------------- 模型组合
+      // ---------------------------------------------------------- 角色预设
 
       function currentBindings() {
         return (view.value?.bindings || []).map((item) => ({ group: item.group, preset: item.preset || "" }));
@@ -831,19 +870,19 @@
           if (status === 401) return;
           if (!data.ok) {
             const first = (data.issues || [])[0];
-            return S.toast("模型组合没保存", "error", first ? `${first.path}：${first.message}` : data.message);
+            return S.toast("角色预设没保存", "error", first ? `${first.path}：${first.message}` : data.message);
           }
           if (detail.value) {
             detail.value.preset = value;
             detail.value.preset_name = value
               ? presets.value.find((item) => item.id === value)?.name || value
-              : "默认模型";
+              : "默认角色预设";
           }
           await refresh();
           await S.bootstrap();
-          S.toast("这个群已改用新组合", "success", data.backup ? "备份在 config.yaml.bak" : "");
+          S.toast("已切换角色预设", "success", data.backup ? "备份在 config.yaml.bak" : "");
         } catch (err) {
-          S.toast("模型组合没保存", "error", String(err));
+          S.toast("角色预设没保存", "error", String(err));
         } finally {
           saving.value = false;
         }
@@ -851,20 +890,41 @@
 
       async function setActivePreset(value) {
         if (saving.value) return;
-        if ((value || "") === (view.value?.active || "")) return;
+        const next = value || "";
+        if (next === defaultPresetValue.value) return;
         saving.value = true;
         try {
           const { status, data } = await S.request("/api/profiles/save", {
             method: "POST",
-            body: JSON.stringify({ active: value || "" }),
+            body: JSON.stringify({ group_default_preset: next }),
           });
           if (status === 401) return;
-          if (!data.ok) return S.toast("默认组合没保存", "error", data.message);
+          if (!data.ok) return S.toast("默认角色预设没保存", "error", data.message);
           await refresh();
           await S.bootstrap();
-          S.toast("默认组合已更新", "success");
+          S.toast("默认角色预设已更新", "success");
         } catch (err) {
-          S.toast("默认组合没保存", "error", String(err));
+          S.toast("默认角色预设没保存", "error", String(err));
+        } finally {
+          saving.value = false;
+        }
+      }
+
+      async function resetQuota() {
+        if (saving.value || !selected.value) return;
+        saving.value = true;
+        try {
+          const { status, data } = await S.request("/api/quota/reset", {
+            method: "POST",
+            body: JSON.stringify({ channel: "group", id: selected.value }),
+          });
+          if (status === 401) return;
+          if (!data.ok) return S.toast("今日计数没重置", "error", data.message || `HTTP ${status}`);
+          if (data.quota && detail.value) detail.value.quota = data.quota;
+          await loadDetail(selected.value);
+          S.toast("已重置今日计数", "success");
+        } catch (err) {
+          S.toast("今日计数没重置", "error", String(err));
         } finally {
           saving.value = false;
         }
@@ -964,7 +1024,7 @@
           if (data.view) view.value = data.view;
           if (selected.value === target) selected.value = "";
           else await load();
-          S.toast("已删除这个群", "success", "模型绑定、分群覆盖、群风格与群记忆已清理");
+          S.toast("已删除这个群", "success", "角色预设绑定、分群覆盖、群风格与群记忆已清理");
         } catch (err) {
           S.toast("没删掉", "error", String(err));
         } finally {
@@ -1186,11 +1246,12 @@
         sectionDrafts, activeSection, currentSection, sectionOptions, totalOverrideCount,
         globalDraft, advancedOpen, styleOpen,
         groups, presets, fields, groupSections, coreFields, advancedFields, filtered, isDefault, editable,
-        dirtyCount, presetOptions, valueOf, isOverridden, observingBadge,
+        dirtyCount, presetOptions, defaultPresetOptions, defaultPresetValue, groupPresetValue, quota,
+        quotaText, quotaTag, valueOf, isOverridden, observingBadge,
         selfTune, selfTuneLevels, selfTuneHistory, selfTuneCanReset, joinScoreItems,
         activeTab, blockInput, blockLevel, blocking, blockedUsers, blockLevelOptions, blockHint, BLOCK_LABELS,
         load, refresh, loadMembership, selectGroup, saveGroupConfig, saveGlobalAmbient, resetGlobalAmbient,
-        resetGroupConfig, resetSelfTune, toggleField, setField, setPreset, setActivePreset, resetArchive,
+        resetGroupConfig, resetSelfTune, toggleField, setField, setPreset, setActivePreset, resetQuota, resetArchive,
         deleteGroup, addBlocked, setBlockedLevel, removeBlocked, shortUser,
         addManualGroup, avatarText, info, botState, infoTags, fmtJoined,
         styleInfo, styleSurface, styleTraits, notes, longTerm, longTermLabel, longTermType,
@@ -1270,12 +1331,13 @@
                   <n-tag v-if="group.in_group !== false && group.override_count" size="tiny" :bordered="false" type="info">
                     {{ group.override_count }}
                   </n-tag>
+                  <n-tag v-if="group.quota?.downgraded" size="tiny" type="warning" :bordered="false">已降级</n-tag>
                 </div>
                 <div class="gm-item-sub">
                   <span v-if="group.in_group === false" class="gm-left-note">机器人已不在群内</span>
                   <template v-else>
                     <span v-if="S.groupNameReason(group.id)" class="gm-name-bad" :title="S.groupNameReason(group.id)">群名未取到</span>
-                    <span>{{ group.preset ? group.preset_name : '默认组合' }}</span>
+                    <span>{{ group.preset_name || '默认角色预设' }}</span>
                     <span v-if="group.messages"> · {{ S.fmtNumber(group.messages) }} 条</span>
                     <span v-if="group.notes || group.long_term"> · {{ group.notes }} 记忆<template v-if="group.long_term">/{{ group.long_term }} 长期</template></span>
                   </template>
@@ -1304,11 +1366,11 @@
               <div class="stack">
                 <div class="row" style="gap: 10px; align-items: flex-end; flex-wrap: wrap">
                   <div style="min-width: 240px; flex: 1; max-width: 360px">
-                    <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">默认模型组合</div>
+                    <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">默认角色预设</div>
                     <n-select
                       size="small"
-                      :value="view?.active || ''"
-                      :options="[{ value: '', label: '不指定：直接用默认模型' }, ...presets.map((item) => ({ value: item.id, label: item.name || item.id }))]"
+                      :value="defaultPresetValue"
+                      :options="defaultPresetOptions()"
                       @update:value="setActivePreset"
                     />
                   </div>
@@ -1368,7 +1430,7 @@
                     <template #trigger>
                       <n-button size="tiny" quaternary type="error">删除这个群</n-button>
                     </template>
-                    删除后不可撤销：模型绑定、分群覆盖、群风格、群记忆与屏蔽名单都会一起清掉。
+                    删除后不可撤销：角色预设绑定、分群覆盖、群风格、群记忆与屏蔽名单都会一起清掉。
                   </n-popconfirm>
                   <n-button quaternary size="tiny" :loading="detailLoading" @click="refresh">刷新</n-button>
                 </div>
@@ -1384,7 +1446,7 @@
                 <div class="row-between" style="gap: 12px; align-items: center; flex-wrap: wrap">
                   <div style="min-width: 0">
                     <div style="font-size: 12.5px">
-                      它收不到这里的消息，也不会再回复。可以删掉这个群：解绑模型组合，并清掉分群覆盖、群风格、群记忆与屏蔽名单。
+                      它收不到这里的消息，也不会再回复。可以删掉这个群：解绑角色预设，并清掉分群覆盖、群风格、群记忆与屏蔽名单。
                     </div>
                     <div v-if="detail.info_error" class="mono" style="font-size: 11px; margin-top: 4px; opacity: .8">
                       {{ detail.info_error }}
@@ -1394,7 +1456,7 @@
                     <template #trigger>
                       <n-button size="small" type="error" secondary>删除这个群</n-button>
                     </template>
-                    删除后不可撤销：模型绑定、分群覆盖、群风格、群记忆与屏蔽名单都会一起清掉。
+                    删除后不可撤销：角色预设绑定、分群覆盖、群风格、群记忆与屏蔽名单都会一起清掉。
                   </n-popconfirm>
                 </div>
               </n-alert>
@@ -1807,16 +1869,32 @@
                   <div class="stack">
                     <div class="row-between" style="gap: 12px; align-items: flex-end; flex-wrap: wrap">
                       <div style="min-width: 220px; flex: 1; max-width: 360px">
-                        <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">模型组合</div>
+                        <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">角色配置预设</div>
                         <n-select
                           size="small"
-                          :value="detail.preset || ''"
+                          :value="groupPresetValue"
                           :options="presetOptions()"
                           :loading="saving"
                           @update:value="setPreset"
                         />
                       </div>
-                      <span class="muted" style="font-size: 11.5px">调用失败由链尾默认模型接手</span>
+                    </div>
+
+                    <div
+                      v-if="quota"
+                      class="row-between row-wrap"
+                      style="gap: 8px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px"
+                    >
+                      <div class="row row-wrap" style="gap: 8px; align-items: center">
+                        <span class="mono" style="font-size: 12.5px">{{ quotaText(quota) }}</span>
+                        <n-tag size="tiny" :bordered="false" :type="quotaTag(quota).type">{{ quotaTag(quota).label }}</n-tag>
+                      </div>
+                      <n-popconfirm @positive-click="resetQuota">
+                        <template #trigger>
+                          <n-button size="tiny" quaternary :loading="saving">重置今日计数</n-button>
+                        </template>
+                        把今天这个群的对话计数清零？
+                      </n-popconfirm>
                     </div>
 
                     <div v-if="groupSections.length > 1" class="row-between" style="gap: 12px; align-items: flex-end; flex-wrap: wrap">

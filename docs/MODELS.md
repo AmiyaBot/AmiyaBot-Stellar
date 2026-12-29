@@ -1,37 +1,42 @@
-# 模型预设与角色组合
+# 模型预设与角色预设
 
-一句话：`profiles.items` 只是**参数**，`role_presets` 说「谁用哪套参数」，`bindings`
-说「哪个群用哪套组合」。加一处后台调用不用再造一份模型配置结构，换一个群的模型也不用改参数。
+一句话：`profiles.items` 只是**参数**，`role_presets` 说「谁用哪套参数」，`bindings` /
+`direct_bindings` 说「哪个群 / 哪个私聊用户用哪套预设」。
 
-## 三层结构
+## 结构
 
 ```
-profiles.items[]        模型预设：provider / model / key / 温度 / 思考档位
+profiles.items[]               平级模型列表：provider / model / key / 温度 / 思考档位（各自带 key）
         │
         └── role_presets[].roles
-              ├── chat            对话（群友看得见；可被群绑定替换）
-              └── join_prefilter  接话前判断「要不要开口」
+              ├── chat            对话（群聊与单聊都可见；可被绑定替换）
+              └── join_prefilter  接话前判断「要不要开口」（仅群聊；单聊清空并跳过）
+        role_presets[].downgrade   当天轮数达到阈值后的降级模型
 
-stickers.learn_profile  表情包打标：全局唯一，不进角色组合、不跟群换
-video.profile           视频理解：全局唯一，留空则沿用当前会话模型
+stickers.learn_profile         表情包打标：全局唯一，不进角色预设、不跟会话换
+video.profile                  视频理解：全局唯一，留空则沿用当前会话模型
 
-profiles.active         默认组合：未绑定群 + 不随群走的调用用它
-profiles.bindings[]     群 → 一套组合，只替换该群的 chat；失败由默认模型接手
-llm 段                  默认模型配置：唯一能当「默认」的那套，页面顶部直接编辑
+profiles.group_default_preset  群聊默认角色预设（留空 = default）
+profiles.direct_default_preset 单聊默认角色预设（留空 = default）
+profiles.bindings[]            群 → 一套角色预设
+profiles.direct_bindings[]     私聊用户 → 一套角色预设
+role_presets[id=default]       默认角色预设：不可删除、id 固定，所有路由的锚点
 ```
 
-一个模型预设可以被多套组合引用；装配时只给「被默认组合或群绑定组合引用到」的模型建客户端，
-没被引用的不占连接池。
+一个模型预设可以被多套角色预设引用；装配时只给「被默认角色预设、类型默认或绑定引用到」
+的模型（含降级模型）建客户端，没被引用的不占连接池。
 
 ## 为什么分两层
 
 - **模型参数**和**谁用它**是两件会分别变化的事。同一个 Gemini 端点，对话和预筛可能都想用，
   也可能只有一个想用；混在一张表里，复制三次参数就漂了。
-- **一套组合**表达的是「这个群/这个进程的模型搭配」，例如「Gemini 对话 + DeepSeek 预筛」。
-  群绑定必须是组合：只绑模型的话，群里「说话用贵的、判断用便宜的」就表达不出来。
+- **一套角色预设**表达的是「这个群 / 这个私聊的模型搭配」，例如「Gemini 对话 + DeepSeek 预筛」。
+  群 / 单聊绑定必须是预设：只绑模型的话，「说话用贵的、判断用便宜的」就表达不出来。
 - 对话要语气和判断力，值得用好模型；预筛只输出「接 / 不接」，便宜模型就够。
 - 表情包打标是**全局唯一的业务配置**（`stickers.learn_profile`）：它跟的是「表情包」这个功能，
-  不跟群走，也不该被某套组合顺手换掉——否则换个群绑定就悄悄改了打标模型。
+  不跟会话走，也不该被某套预设顺手换掉。
+- 默认角色预设是**结构性锚点**：没有「顶层默认模型」这个隐式回退，未绑定会话、后台兜底与
+  配置校验都落到 `id: default` 的预设上，所以它必须存在且不可删除。
 
 ## 配置
 
@@ -43,50 +48,77 @@ profiles:
       llm:
         provider: openai
         base_url: "https://api.deepseek.com/v1"
+        api_key: "sk-..."
         model: "deepseek-flash"
     - id: "chat"
       name: "对话"
       llm:
         provider: gemini
+        api_key: "sk-..."
         model: "gemini-3.8-flash"
   role_presets:
+    - id: default
+      name: "默认角色预设"
+      roles:
+        chat: "chat"
+        join_prefilter: "cheap"
+      downgrade:
+        enabled: false
+        model: ""
+        max_turns: 0
+        window: daily
     - id: "main"
       name: "Gemini 对话 + DeepSeek 预筛"
       roles:
         chat: "chat"
         join_prefilter: "cheap"
-  active: "main"
+      downgrade:
+        enabled: true
+        model: "cheap"
+        max_turns: 50
+        window: daily
+  group_default_preset: ""
+  direct_default_preset: ""
   bindings:
     - group: "B1A2C3D4..."
+      preset: "main"
+  direct_bindings:
+    - user: "USER_OPENID..."
       preset: "main"
 ```
 
 规则：
 
-- 组合里的值是**模型预设 id**，写不存在的 id 启动直接报错，不静默退回。
-- 角色留空 = 沿用上一层：群绑的组合 → 默认组合 → 默认模型（`llm` 段）。
-- 群绑定只填一套组合：不做多档链。模型失败由默认模型接手，不再按群排先后。
-- `active` 是进程级的：未绑定群的对话与接话预筛都从它取值，不能按群区分。
-- 默认模型只有一处：`llm` 段。模型预设**不能**当默认——它们只被角色组合和群绑定消费。
-- 群绑定只替换 `chat`：后台角色是进程级资源，不跟着群走。
+- 预设里的值是**模型预设 id**，写不存在的 id 启动直接报错，不静默退回。
+- 角色留空 = 沿用默认角色预设里对应角色的模型。
+- 绑定只替换该会话的 `chat` 与降级配置；`join_prefilter` 只对群聊生效，单聊解析时会被清空。
+- 路由顺序：群聊 `bindings` → `group_default_preset` → `default`；单聊 `direct_bindings` →
+  `direct_default_preset` → `default`；其他渠道走 `default`。
+- 每个模型预设各自维护 `api_key`（必填）；`base_url` 不继承，留空按自己的 `provider` 取默认端点。
+- 降级：`enabled` 打开、`model` 非空且 `max_turns > 0` 时生效；启用但未填 `model` 时沿用默认
+  角色预设的降级模型。当天轮数达到阈值后，候选链切换为「降级模型 → 默认预设降级模型 →
+  默认预设 `chat`」；未超限时为「生效 `chat` → 默认预设 `chat` → 已启用时的降级模型」。
+  当天计数按 `(渠道, 会话标识)` 存 `data/chat-quota.json`，跨天（UTC+8）清零。
 - 群记忆例外：`groupkb.use_group_model`（默认 `true`）让归纳与长期整合优先走该群绑定的
-  `chat` 链（未绑定群走默认组合的 `chat`），失败逐档回落到默认模型；关掉后固定用默认模型。
-- 表情包打标与视频理解不进组合：分别固定读 `stickers.learn_profile` 与 `video.profile`（在「系统配置」对应卡片选模型预设，`video.profile` 留空时沿用当前会话模型）；
-  组合里写 `sticker_learn` 会被忽略。
-- 旧写法（`default` / `roles` / `bindings[].profiles`）读进来会折成组合，行为不变：
-  `default` 与 `roles` 合成一套「原有配置」，群绑的模型预设各折成一套只含 `chat` 的组合。
-  在控制台保存一次即写回新结构。
+  `chat` 路由（未绑定群走默认角色预设的 `chat`），失败逐档回落；关掉后固定用默认角色预设。
+- 表情包打标与视频理解不进角色预设：分别固定读 `stickers.learn_profile` 与 `video.profile`。
+- 旧写法读入时自动折叠：顶层 `llm` 段在 `items` 为空时折成一套模型预设（`legacy_default`，
+  名为「默认模型」），顶层 `llm.api_key` 会补到 `api_key` 留空的条目；`default` / `roles` 合成
+  「原有配置」预设，旧 `bindings[].profiles` 链只取第一档并折成只含 `chat` 的预设；缺少
+  `default` 时自动补齐。在控制台保存一次即写回新结构。
 
 ## 控制台
 
-两个页面，职责不重叠：
+三个页面，职责不重叠：
 
-- **模型配置**：顶部是「默认模型配置」（参数 + 编辑 + 测试连接），中间是模型预设，下面是角色组合。
-  顶部那张卡编辑的就是 `llm` 段——模型相关的编辑都在这一页完成，不用去别的页面。
-  「设为默认」改 `active`。
-- **群聊管理**：顶部「所有群 · 默认」选默认组合，左侧列表选群，右侧改该群的组合、接话覆盖、群风格与群记忆。
+- **模型配置**：平级模型列表（新建 / 编辑 / 测试连接 / 删除）+ 角色配置预设（角色与超量降级）。
+  `id: default` 的预设标记「默认 · 不可删除」，只能编辑内容。
+- **群聊管理**：顶部「所有群 · 默认」选群聊默认预设与全局接话参数，左侧列表选群，右侧改该群的
+  预设绑定、今日配额 / 重置今日计数、接话覆盖、群风格与群记忆。
+- **单聊管理**：顶部「所有单聊 · 默认」改 `direct` 开关与单聊默认预设，左侧列表选用户，右侧改
+  预设绑定、访问档位、按用户覆盖、会话与聊天记录、今日配额 / 重置今日计数。
 
-保存只提交改动的那一段（只改 `active` 不会重写预设，只改绑定不会重写组合）。
+保存只提交改动的那一段（只改绑定不会重写预设，只改预设不会重写绑定）。
 
 模型预设弹窗里的「复用提示词缓存 / 缓存有效期」只在 `provider = gemini` 时有用，
 见 [`CACHING.md`](CACHING.md)。
@@ -105,23 +137,14 @@ profiles:
 
 `tests/test_roles.py` 锁住兜底规则与校验；新增角色时在那里加一条断言即可。
 
-## 启动日志
-
-```text
-llm chat=对话 preset=Gemini 对话 + DeepSeek 后台 provider=gemini model=gemini-3.8-flash proxy=off default=deepseek-flash
-role models=join_prefilter->便宜
-group ai bindings=<群>->对话
-```
-
-第一行是「实际会回话的模型」与默认模型，第二行是角色指派，第三行是群绑定（链尾的默认模型
-不打印）。排障先看这三行：`role models` 里没有某个角色，就是那一路还在用默认组合或默认模型。
-
 ## 常见误配
 
 | 现象 | 原因 |
 |---|---|
-| 组合配了没反应 | 组合没被设为默认，也没被任何群绑定——它只是一份存在配置里的组合 |
+| 预设配了没反应 | 没设成类型默认，也没被任何群 / 单聊绑定——它只是一份存在配置里的预设 |
 | 角色配了没反应 | 指向的 id 拼错——不会静默退回，启动会报错；先看启动日志 |
-| 后台任务比对话还贵 | 组合里没写后台角色，落到了默认组合的同一条 `chat` 或默认模型 |
-| 某个群不走绑定 | 绑定只对群聊生效，私聊与频道恒走默认组合 |
-| 保存后默认组合清空 | 默认组合指向的组合被删了；删除时页面会一并把 `active` 清空 |
+| 后台任务比对话还贵 | 预设里没写 `join_prefilter`，回落到该预设的 `chat` |
+| 单聊没有接话预筛 | `join_prefilter` 只对群聊生效，单聊会清空该角色 |
+| 模型条目报缺少 key | 每套模型各自维护 `api_key`，不再从顶层 `llm` 继承 |
+| 保存后默认预设被改 | 默认预设不可删除、id 不可改；删除其他预设时绑定会回落到它 |
+| 今日突然换了便宜模型 | 当天轮数达到角色预设的 `downgrade.max_turns`，页面显示「已降级」，可重置今日计数 |

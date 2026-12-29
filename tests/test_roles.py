@@ -77,36 +77,41 @@ def _load(work_dir: Path, body: str):
 def test_default_preset_drives_each_role(work_dir: Path) -> None:
     settings = _load(work_dir, _PRIMARY)
 
-    assert settings.llm_for_role(ROLE_CHAT).model == "gemini-3.8-flash"
-    assert settings.llm_for_role(ROLE_JOIN_PREFILTER).model == "deepseek-flash"
+    assert settings.llm_for_role(ROLE_CHAT)[1].model == "gemini-3.8-flash"
+    assert settings.llm_for_role(ROLE_JOIN_PREFILTER)[1].model == "deepseek-flash"
     assert settings.active_preset_name() == "主力"
     assert settings.presets_in_use() == {"p1", "p3"}
     assert check_profiles(settings.profiles, settings.behavior.llm) == []
 
 
-def test_unbound_role_falls_back_to_default_model(work_dir: Path) -> None:
-    """组合里没写的角色用默认模型——后台任务不该被顺带换走。"""
+def test_unbound_role_falls_back_to_default_preset(work_dir: Path) -> None:
+    """组合里没写的角色落到默认角色预设——后台任务不被顺带换走。"""
     settings = _load(
         work_dir,
         _ITEMS
         + """\
   role_presets:
+    - id: "default"
+      roles:
+        chat: "p3"
+        join_prefilter: "p1"
     - id: "chat-only"
       roles:
         chat: "p3"
-  active: "chat-only"
+  group_default_preset: "chat-only"
 """,
     )
 
-    assert settings.llm_for_role(ROLE_CHAT).model == "gemini-3.8-flash"
-    assert settings.llm_for_role(ROLE_JOIN_PREFILTER).model == "deepseek-chat"
+    assert settings.llm_for_role(ROLE_CHAT, channel="group", scope_id="g1")[1].model == "gemini-3.8-flash"
+    assert settings.llm_for_role(ROLE_JOIN_PREFILTER, channel="group", scope_id="g1")[1].model == "deepseek-flash"
+    assert settings.profile_for_role(ROLE_JOIN_PREFILTER) == "p1"
 
 
-def test_no_preset_means_default_model(work_dir: Path) -> None:
+def test_no_preset_folds_first_model_as_default_chat(work_dir: Path) -> None:
     settings = _load(work_dir, _ITEMS)
 
-    assert settings.profile_for_role(ROLE_CHAT) == ""
-    assert settings.llm_for_role(ROLE_CHAT).model == "deepseek-chat"
+    assert settings.profile_for_role(ROLE_CHAT) == "p1"
+    assert settings.llm_for_role(ROLE_CHAT)[1].model == "deepseek-flash"
 
 
 def test_group_binding_only_overrides_chat(work_dir: Path) -> None:
@@ -223,7 +228,7 @@ stickers:
 
     assert built[-1].model == "deepseek-flash"
     # 与对话组合无关：组合里的 chat 是 p3
-    assert settings.llm_for_role(ROLE_CHAT).model == "gemini-3.8-flash"
+    assert settings.llm_for_role(ROLE_CHAT)[1].model == "gemini-3.8-flash"
 
 
 def test_sticker_learn_profile_missing_pauses(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:

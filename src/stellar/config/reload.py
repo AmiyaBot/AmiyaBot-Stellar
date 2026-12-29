@@ -45,8 +45,9 @@ _RESTART_FIELDS: dict[str, str] = {
 }
 
 # 字段已原地写入，但持有连接/实例的组件要重建才是真的生效
+# 顶层 llm 是旧写法，折叠后与 profiles 共用同一套模型客户端重建。
 _REBUILD_PREFIXES: tuple[tuple[str, str], ...] = (
-    ("llm.", "llm"),
+    ("llm.", "profiles"),
     ("profiles.", "profiles"),
     ("tts.", "tts"),
     ("web.", "web"),

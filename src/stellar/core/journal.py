@@ -607,6 +607,8 @@ def summary_of(item: dict[str, Any]) -> dict[str, Any]:
         "tool_failures": sum(1 for call in calls if not call.get("ok")),
         "tokens": tokens,
         "degraded": bool(agent.get("degraded")),
+        "downgraded": bool(agent.get("downgraded")),
+        "preset": str(agent.get("preset") or ""),
         "reason": agent.get("reason") or "",
         "error": str(error.get("type") or ""),
         "notes": item.get("notes") or [],

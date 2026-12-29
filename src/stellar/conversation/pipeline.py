@@ -18,8 +18,9 @@ from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
 from stellar.agent.agent import Agent, AgentResult
-from stellar.agent.pool import AgentPool, AgentRoute
-from stellar.config import AmbientConfig, BehaviorConfig, Blocklist, BotConfig, ImageConfig, ReplyConfig
+from stellar.agent.pool import AgentPool, AgentRoute, ChatRoutePlan
+from stellar.config import AmbientConfig, BehaviorConfig, Blocklist, BotConfig, ImageConfig, ReplyConfig, TTSConfig
+from stellar.config.groupconfig import DirectConfigStore, GroupConfigStore
 from stellar.conversation.ambient import AmbientBuffer
 from stellar.conversation.control import GroupControl, detect_silence_command
 from stellar.conversation.groupkb import GroupKnowledge
@@ -115,6 +116,7 @@ from stellar.core.journal import (
     short_urls,
 )
 from stellar.core.logging import get_logger
+from stellar.core.quota import ChatQuotaTracker
 
 if TYPE_CHECKING:
     from stellar.stickers import StickerService
@@ -136,6 +138,8 @@ class Pipeline(_PipelineAmbientMixin):
         ambient_cfg: AmbientConfig | None = None,
         ambient_cfg_of: Callable[[str], AmbientConfig] | None = None,
         group_cfg_of: Callable[[str], BehaviorConfig] | None = None,
+        group_config: GroupConfigStore | None = None,
+        direct_config: DirectConfigStore | None = None,
         blocklist: Blocklist | None = None,
         tickets: ButtonTicketStore | None = None,
         limiter: ConcurrencyLimiter | None = None,
@@ -144,14 +148,21 @@ class Pipeline(_PipelineAmbientMixin):
         groupkb: GroupKnowledge | None = None,
         control: GroupControl | None = None,
         tts: TTSClient | None = None,
+        tts_cfg: TTSConfig | None = None,
         voice_prob: float = 0.0,
         journal: ReplyJournal | None = None,
         agents: AgentPool | None = None,
+        quota: ChatQuotaTracker | None = None,
         stickers: StickerService | None = None,
     ) -> None:
         self.agent = agent
-        # 模型配置：None = 这个部署只有一套模型；有它时按群解析 Agent，默认副本仍是上面那个 ``agent``。
+        # 模型配置：None = 这个部署只有一套模型；有它时按会话解析 Agent，默认副本仍是上面那个 ``agent``。
         self.agents = agents
+        # 每日轮次计数：每次完成一轮 Agent 后记一次，供路由层判断是否降级
+        self.quota = quota
+        # 按会话覆盖：群与私聊各自一套 store，解析失败回退全局配置
+        self.group_config = group_config
+        self.direct_config = direct_config
         self.memory = memory
         self.gate = gate
         self.channel = channel
@@ -177,6 +188,9 @@ class Pipeline(_PipelineAmbientMixin):
         self.groupkb = groupkb
         # 语音合成：None = 没开 TTS（模型也不会看到 [[语音]] 的写法）。
         self.tts = tts
+        # 全局 TTS 开关与参数：没有分群/私聊快照时以它为准；
+        # 直接构造 Pipeline 并注入 tts 时默认视为已开启，装配根会传入 behavior.tts。
+        self.tts_cfg = tts_cfg if tts_cfg is not None else TTSConfig(enabled=tts is not None)
         # 回复记录：只读不写流程；装配根把同一个实例也交给控制台。
         self.journal = journal
         # 群级控制（静默期）：与旁听链路共用同一个实例，
@@ -214,20 +228,31 @@ class Pipeline(_PipelineAmbientMixin):
                 self.journal.commit(rec, ms=ms)
 
     def _route(self, ctx: RequestContext) -> AgentRoute:
-        """这条消息的首选模型：群绑定第一档，未绑定/私聊走默认。"""
-        return self._routes(ctx)[0]
+        """这条消息的首选模型：按会话角色预设解析。"""
+        return self._route_plan(ctx).routes[0]
 
     def _routes(self, ctx: RequestContext) -> list[AgentRoute]:
-        """候选链：群绑定的兜底顺序在前，默认模型兜底在最后。"""
-        if self.agents is None:
-            return [AgentRoute("", "默认", self.agent)]
-        if ctx.channel != "group":
-            return [self.agents.default_route]
-        return self.agents.chain_for_group(ctx.channel_id)
+        """候选链：按会话类型交给 AgentPool 解析（含降级切换）。"""
+        return self._route_plan(ctx).routes
+
+    def _route_plan(self, ctx: RequestContext) -> ChatRoutePlan:
+        """解析该会话的角色预设、候选链与降级状态；群聊与私聊都走同一套预设。"""
+        scope_id = (
+            ctx.channel_id
+            if ctx.channel == "group"
+            else (ctx.user_id if ctx.channel == "direct" else "")
+        )
+        if self.agents is not None:
+            return self.agents.plan_for(ctx.channel, scope_id)
+        return ChatRoutePlan(
+            preset_id="default",
+            preset_name="默认角色预设",
+            routes=[AgentRoute("", "默认", self.agent)],
+        )
 
     async def _run_agent(
         self,
-        routes: Sequence[AgentRoute],
+        routes_or_plan: Sequence[AgentRoute] | ChatRoutePlan,
         *,
         billing_ctx: RequestContext | None = None,
         sticker_group: str = "",
@@ -240,6 +265,10 @@ class Pipeline(_PipelineAmbientMixin):
         ``degraded + reason``。只兜 ``llm_*``：工具不可用、整轮超时换模型也救不了，
         重跑一遍只会让用户多等一个完整预算。
         """
+        plan = routes_or_plan if isinstance(routes_or_plan, ChatRoutePlan) else None
+        routes = list(plan.routes) if plan is not None else list(routes_or_plan)
+        if not routes:
+            routes = [AgentRoute("", "默认", self.agent)]
         session_key = str(kwargs.get("session_key") or "")
         if sticker_menu is not None and self.stickers is not None:
             kwargs["sticker_block"] = sticker_menu[0]
@@ -253,6 +282,8 @@ class Pipeline(_PipelineAmbientMixin):
                 channel_id = f"{billing_ctx.guild_id}:{channel_id}"
             if not channel_id or (channel == "direct" and channel_id == "unknown"):
                 channel, channel_id = "public", ""
+        result: AgentResult | None = None
+        route: AgentRoute | None = None
         for index, route in enumerate(routes):
             purpose = "join" if kwargs.get("mode") == "join" else "answer"
             scope_channel = billing_ctx.channel if billing_ctx is not None else channel
@@ -271,22 +302,42 @@ class Pipeline(_PipelineAmbientMixin):
                     result = await route.agent.run(**kwargs)
             reason = str(result.reason or "")
             if not reason.startswith("llm_") or index == len(routes) - 1:
-                return result, route
+                break
             get_logger(session_key, stage="llm").warning(
                 f"fallback from profile={route.name} reason={reason} "
                 f"next={routes[index + 1].name} attempt={index + 2}/{len(routes)}"
             )
+        if result is None or route is None:
+            result = AgentResult(text="")
+            route = routes[0]
+        # 只有真正完成过一轮模型调用（或产出了正文）才计配额；
+        # 命令、屏蔽、提前中止与单次降级重试都不该消耗会话额度。
+        tracker = self.quota
+        if tracker is None and self.agents is not None:
+            tracker = self.agents.quota
+        if tracker is not None and billing_ctx is not None:
+            mode = str(kwargs.get("mode") or "answer")
+            channel = billing_ctx.channel
+            scope_id = (
+                billing_ctx.channel_id
+                if channel == "group"
+                else (billing_ctx.user_id if channel == "direct" else "")
+            )
+            completed = bool(result.llm_calls) or bool((result.text or "").strip())
+            if completed and mode in ("answer", "join") and channel in ("group", "direct") and scope_id:
+                tracker.record(channel, scope_id)
         return result, route
 
     async def _dispatch(self, ctx: RequestContext, key: str, rec: dict[str, Any] | None) -> None:
         """一条消息的实际处理流程（``rec`` 为空表示这个部署没开记录）。"""
         log = get_logger(key, stage="recv")
-        snap = self._group_snap(ctx)
+        snap = self._scope_snap(ctx)
         reply_cfg = snap.reply if snap is not None else self.reply_cfg
         image_cfg = snap.images if snap is not None else self.image_cfg
         ambient_cfg = snap.ambient if snap is not None else self._ambient_for(ctx)
         queue_wait_s = snap.concurrency.queue_wait_s if snap is not None else self.queue_wait_s
-        tts_on = (snap.tts.enabled and self.tts is not None) if snap is not None else (self.tts is not None)
+        tts_cfg = snap.tts if snap is not None else self.tts_cfg
+        tts_on = bool(tts_cfg.enabled and self.tts is not None)
         tts_params = self._tts_params(snap)
         text = (ctx.text or "").strip()
         event(
@@ -459,10 +510,12 @@ class Pipeline(_PipelineAmbientMixin):
                     # 只在群聊、只取最近几分钟——几小时前的是噪声。
                     context_block = self._group_context(ctx, ambient_cfg=ambient_cfg)
                     self._fill_context(rec, history, style_block, memory_block, context_block)
-                    routes = self._routes(ctx)
+                    plan = self._route_plan(ctx)
+                    routes = plan.routes
                     route = routes[0]
                     log.info(
                         f"agent start profile={route.name} model={_agent_model(route.agent)} "
+                        f"preset={plan.preset_name} downgraded={plan.downgraded} "
                         f"chain={'/'.join(item.name for item in routes)} "
                         f"history_messages={len(history)} text_chars={len(text)} "
                         f"images={len(images)} slot={self.limiter.active}/{self.limiter.limit} "
@@ -474,11 +527,15 @@ class Pipeline(_PipelineAmbientMixin):
                         "agent",
                         "start",
                         summary=(
-                            f"进入 Agent · profile={route.name} · 候选 {'/'.join(item.name for item in routes)} · "
+                            f"进入 Agent · profile={route.name} · 预设 {plan.preset_name} · "
+                            f"候选 {'/'.join(item.name for item in routes)} · "
                             f"历史 {len(history)} 条"
                         ),
                         data={
                             "profile": route.name,
+                            "preset_id": plan.preset_id,
+                            "preset_name": plan.preset_name,
+                            "downgraded": bool(plan.downgraded),
                             "chain": [item.name for item in routes],
                             "model": _agent_model(route.agent),
                             "history": len(history),
@@ -495,7 +552,7 @@ class Pipeline(_PipelineAmbientMixin):
                     sticker_menu = await self._sticker_menu(ctx, snap=snap) if not speak else None
                     agent_started = time.monotonic()
                     result, route = await self._run_agent(
-                        routes,
+                        plan,
                         billing_ctx=ctx,
                         sticker_group=ctx.channel_id,
                         sticker_menu=sticker_menu,
@@ -508,11 +565,11 @@ class Pipeline(_PipelineAmbientMixin):
                         group_context=context_block,
                         speak=speak,
                         behavior_cfg=snap,
-                        voice_ok=tts_on if snap is not None else None,
+                        voice_ok=tts_on,
                         trace=_trace_sink(rec),
                     )
                     self._stage(rec, "Agent", agent_started)
-                    self._fill_agent(rec, result)
+                    self._fill_agent(rec, result, plan=plan)
 
                     raw_answer = (result.text or "").strip()
                     if rec is not None:
@@ -729,14 +786,34 @@ class Pipeline(_PipelineAmbientMixin):
     # ---------- 主动接话 ----------
 
 
+    def _scope_snap(self, ctx: RequestContext) -> BehaviorConfig | None:
+        """一次处理开始时读取该会话完整配置快照；群聊与私聊分别解析，失败回退 ``None``。"""
+        if ctx.channel == "group" and ctx.channel_id:
+            if self.group_config is not None:
+                try:
+                    return self.group_config.resolve(ctx.channel_id)
+                except Exception:  # 覆盖文件损坏、并发写盘等
+                    return None
+            if self._group_cfg_of is not None:
+                try:
+                    return self._group_cfg_of(ctx.channel_id)
+                except Exception:  # 覆盖文件损坏、并发写盘等
+                    return None
+            return None
+        if ctx.channel == "direct" and ctx.user_id and self.direct_config is not None:
+            try:
+                return self.direct_config.resolve(ctx.user_id)
+            except Exception:  # 覆盖文件损坏、并发写盘等
+                return None
+        return None
+
     def _group_snap(self, ctx: RequestContext) -> BehaviorConfig | None:
-        """一次处理开始时读取该群完整配置快照；非群聊或未启用分群配置返回 ``None``。"""
-        if self._group_cfg_of is None or ctx.channel != "group" or not ctx.channel_id:
-            return None
-        try:
-            return self._group_cfg_of(ctx.channel_id)
-        except Exception:  # 覆盖文件损坏、并发写盘等
-            return None
+        """兼容旧调用名：按会话取场景快照。"""
+        return self._scope_snap(ctx)
+
+    def apply_config(self, behavior: BehaviorConfig) -> None:
+        """热重载同步全局配置引用（``tts`` 段整体替换时这里必须跟着换）。"""
+        self.tts_cfg = behavior.tts
 
     @staticmethod
     def _tts_params(snap: BehaviorConfig | None) -> TTSParams | None:
@@ -1360,7 +1437,13 @@ class Pipeline(_PipelineAmbientMixin):
                 data={"chars": len(block or ""), "text": clip(block or "", BLOCK_LIMIT)},
             )
 
-    def _fill_agent(self, rec: dict[str, Any] | None, result: Any) -> None:
+    def _fill_agent(
+        self,
+        rec: dict[str, Any] | None,
+        result: Any,
+        *,
+        plan: ChatRoutePlan | None = None,
+    ) -> None:
         """把 Agent 的轨迹（轮次、LLM 调用、工具调用、系统提示词）写进记录。"""
         if rec is None:
             return
@@ -1419,6 +1502,14 @@ class Pipeline(_PipelineAmbientMixin):
             "llm_calls": calls,
             "tool_calls": tools,
         }
+        if plan is not None:
+            rec["agent"].update(
+                {
+                    "preset_id": plan.preset_id,
+                    "preset_name": plan.preset_name,
+                    "downgraded": bool(plan.downgraded),
+                }
+            )
         rec["context"]["system"] = clip(result.system_prompt, SYSTEM_LIMIT)
         rec["context"]["chars"]["system"] = len(result.system_prompt or "")
         # 最后一次请求实际发出去的消息（含工具回填）：前端「消息」视图直接读这里

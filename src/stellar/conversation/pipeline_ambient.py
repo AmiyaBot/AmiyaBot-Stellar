@@ -222,10 +222,11 @@ class _PipelineAmbientMixin:
         key = f"ambient:{ctx.channel_id or ctx.session_key}"
         log = get_logger(key, stage="ambient")
         started = time.monotonic()
-        snap = self._group_snap(ctx)
+        snap = self._scope_snap(ctx)
         cfg = snap.ambient if snap is not None else self._ambient_for(ctx)
         image_cfg = snap.images if snap is not None else self.image_cfg
-        tts_on = (snap.tts.enabled and self.tts is not None) if snap is not None else (self.tts is not None)
+        tts_cfg = snap.tts if snap is not None else self.tts_cfg
+        tts_on = bool(tts_cfg.enabled and self.tts is not None)
         tts_params = self._tts_params(snap)
         voice_prob = (
             max(0.0, min(1.0, float(snap.tts.proactive_voice_prob)))
@@ -269,19 +270,24 @@ class _PipelineAmbientMixin:
         style_block = self.style.block(ctx.channel_id) if self.style else None
         # 接话不带历史与群记忆，只注入风格块：记录里也照实写，别让人以为漏了
         self._fill_context(rec, [], style_block, None, None)
-        routes = self._routes(ctx)
+        plan = self._route_plan(ctx)
+        routes = plan.routes
         route = routes[0]
         log.info(
             f"join start profile={route.name} model={_agent_model(route.agent)} "
+            f"preset={plan.preset_name} downgraded={plan.downgraded} "
             f"chain={'/'.join(item.name for item in routes)} budget={budget:g}s"
         )
         event(
             rec,
             "agent",
             "start",
-            summary=f"进入接话 Agent · profile={route.name} · 预算 {budget:g}s",
+            summary=f"进入接话 Agent · profile={route.name} · 预设 {plan.preset_name} · 预算 {budget:g}s",
             data={
                 "profile": route.name,
+                "preset_id": plan.preset_id,
+                "preset_name": plan.preset_name,
+                "downgraded": bool(plan.downgraded),
                 "chain": [item.name for item in routes],
                 "model": _agent_model(route.agent),
                 "budget_s": budget,
@@ -303,7 +309,7 @@ class _PipelineAmbientMixin:
             # 整条链共享同一份接话预算：切换档位不该多等一个 budget
             result, route = await asyncio.wait_for(
                 self._run_agent(
-                    routes,
+                    plan,
                     billing_ctx=ctx,
                     sticker_group=ctx.channel_id,
                     sticker_menu=sticker_menu,
@@ -315,7 +321,7 @@ class _PipelineAmbientMixin:
                     # 主动接话比问答更吃「像不像这个群的人」，风格块同样注入
                     style=style_block,
                     behavior_cfg=snap,
-                    voice_ok=tts_on if snap is not None else None,
+                    voice_ok=tts_on,
                     trace=_trace_sink(rec),
                 ),
                 timeout=remaining,
@@ -347,7 +353,7 @@ class _PipelineAmbientMixin:
                 )
             return
         self._stage(rec, "Agent", agent_started)
-        self._fill_agent(rec, result)
+        self._fill_agent(rec, result, plan=plan)
 
         answer = (result.text or "").strip()
         if rec is not None:
@@ -483,7 +489,7 @@ class _PipelineAmbientMixin:
 
     def _ambient_for(self, ctx: RequestContext) -> AmbientConfig:
         """该群生效的接话参数；解析失败退回全局值，主链路不能因此出错。"""
-        snap = self._group_snap(ctx)
+        snap = self._scope_snap(ctx)
         if snap is not None:
             return snap.ambient
         if self._ambient_cfg_of is None:

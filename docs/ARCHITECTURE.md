@@ -21,9 +21,11 @@
 | 旁听 | 收到群里没点名的消息，放进缓冲，不直接回 |
 | 主动接话 | 旁听后按规则决定要不要插一句。代码与日志里叫 `join` |
 | 话轮 | 一个人连发的几条消息合并成的一段话。旁听按话轮评估，不逐条判断 |
-| 模型预设 | `profiles.items[]`：一套模型参数，不含「谁用它」 |
-| 角色组合 | `profiles.role_presets[]`：一套模型搭配，每个角色指向一个模型预设 |
-| 群绑定 | `profiles.bindings[]`：群 → 一套角色组合 |
+| 模型预设 | `profiles.items[]`：一套完整模型参数（含自己的 key），不含「谁用它」 |
+| 角色预设 | `profiles.role_presets[]`：一套模型搭配，每个角色指向一个模型预设；`id: default` 为不可删的默认角色预设 |
+| 超量降级 | 角色预设的 `downgrade`：某会话当天对话轮数达到阈值后改用降级模型 |
+| 群绑定 / 单聊绑定 | `profiles.bindings[]` / `profiles.direct_bindings[]`：群 / 私聊用户 → 一套角色预设 |
+| 单聊 | 私聊会话；受 `direct` 段门禁控制，可带按用户配置覆盖 |
 
 ## 分层
 
@@ -74,12 +76,15 @@ src/stellar/
 │   ├── wire.py          HTTP 报文采集：URL / 状态 / 头 / 体（凭据打码、体积截断）
 │   ├── journal.py       回复记录：环形缓冲 + 可选 JSONL 归档 + 统计聚合
 │   ├── accounts.py      群归属账号映射：记录与持久化群 → 账号 id（控制台按账号切换）
+│   ├── quota.py         每日对话轮次配额：按会话累计、UTC+8 跨天、落盘与重置（降级判断）
 │   ├── chatlog.py       群聊聊天记录：按群环形缓冲 + 可选 JSONL 归档（控制台聊天窗口）
 │   └── logging.py       日志格式：补 session_key / stage、框架重复输出去重、内存日志环
 ├── config/
 │   ├── models.py        pydantic 模型：默认值、约束、界面说明（Field 的 description）
 │   ├── loader.py        只读 config.yaml，一次性汇总校验
-│   ├── groupconfig.py   分群覆盖：data/group-config 多段读写、乐观锁版本与自调节状态
+│   ├── groupconfig.py   分群 / 私聊覆盖：data/group-config 与 data/direct-config 多段读写、
+│   │                    乐观锁版本、自调节状态与 DirectConfigStore
+│   ├── directusers.py   单聊用户目录：备注、账号归属、allow/block 准入名单与原子落盘
 │   ├── blocklist.py     分群屏蔽名单：data/group-block（ignore / drop 两档）
 │   └── reload.py        保存后的热重载：哪些字段原地生效、哪些要重启
 ├── integrations/
@@ -102,7 +107,7 @@ src/stellar/
 │       └── payload.py   事件体归一化
 ├── agent/
 │   ├── agent.py         多轮工具调用循环 + 各类降级
-│   ├── pool.py          按群选择 Agent（默认组合 / 群绑定链 / 默认模型兜底）
+│   ├── pool.py          按会话选择 Agent（默认角色预设 / 群聊与单聊绑定 / 超量降级 / 默认角色预设兜底）
 │   ├── prompt.py        提示词拼装（稳定段 / 本轮段，人设 + 风格 + 事实 + 流程 + 按钮）
 │   └── tools.py         工具命名 / 去重 / schema 转换 / 回填映射
 ├── stickers/
@@ -137,14 +142,15 @@ src/stellar/
 ├── webui/               控制台（标准库 http.server；前端是入库的 Vue 3 + Naive UI 静态资源）
 │   ├── server.py        HTTP 服务、状态核心与 YAML 解析缓存
 │   ├── groups_api.py    群聊管理页接口（群配置 / 观察状态 / 聊天记录 / 自调节撤销 / 屏蔽）
-│   ├── profiles_api.py  模型配置页接口（预设 / 角色组合 / 连通测试）
+│   ├── directs_api.py   单聊管理页接口（用户目录 / 私聊覆盖 / 聊天记录 / 会话 / 删除）
+│   ├── profiles_api.py  模型配置页接口（模型预设 / 角色预设 / 降级 / 绑定 / 连通测试）
 │   ├── stickers_api.py  表情包与音色管理页接口
 │   ├── logs_api.py      运行日志页接口（内存日志环 / 日志文件尾读）
 │   ├── chat_image.py    群聊图片代理：只允许 QQ 图床、不跟随跳转、限大小
 │   ├── schema.py        字段表：分组、标签、控件类型（默认值、约束与说明文字取自 config/models.py）
 │   ├── yamlpatch.py     文本级补丁：改值不丢注释
 │   ├── probe.py         模型配置页「测试连接」的连通性探测
-│   └── assets/          index.html、css/、js/（core.js、app.js、views/）、vendor/
+│   └── assets/          index.html、css/、js/（core.js、app.js、views/ 含 directs.js）、vendor/
 ├── gateway.py           QQ 侧装配根（建 Bot、注册 handler、启停）
 ├── app.py               全局装配根（依赖注入、生命周期）
 └── __main__.py          CLI 入口
@@ -158,7 +164,7 @@ src/stellar/
 QQ 平台
   │  payload
   ▼
-gateway.py        解析 payload / @ 归属复核
+gateway.py        解析 payload / @ 归属复核 / 单聊门禁（direct 开关、用户目录、按用户覆盖）
   │  RequestContext
   ▼
 trigger.py        四态判定：direct / mention / ambient / ignore
@@ -181,7 +187,7 @@ trigger.py        四态判定：direct / mention / ambient / ignore
         ▼
      groupkb.py       取该群记忆块（本地检索；不相关就是 None）
         ▼
-     agent.py         多轮：LLM → tool_calls → MCP → 回填 → 再 LLM
+     agent.py         多轮：LLM → tool_calls → MCP → 回填 → 再 LLM（按会话配额判断是否降级）
         ▼
      reply.py         归一 → 剥图片链接 → 剥按钮指令 → 分片
         ▼
@@ -249,6 +255,11 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 数据对象：`ChatMessage`、`ToolCall`、`ToolSpec`、`ToolResult`、`LLMResponse`、`RequestContext`、
 `Button`、`ProbeReport`、`FaceEmoji`、`StickerFingerprint`。
 
+每日对话配额 `ChatQuotaTracker`（`core/quota.py`）、单聊用户目录 `DirectRegistry`
+（`config/directusers.py`）与私聊配置覆盖 `DirectConfigStore`（`config/groupconfig.py`）由装配根
+注入 `Pipeline` / `AgentPool` / `QQBotGateway` / 控制台状态，不新增 Protocol；路由计划
+`ChatRoutePlan` 在 `agent/pool.py` 里统一给出候选链、降级状态与当日用量。
+
 日志只从 `core/logging.py` 取。用户可读文案按用途各有一个位置，不在函数体里另写：
 
 | 文案 | 位置 |
@@ -272,9 +283,10 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 | 群记忆用本地关键词检索，不做向量库、不做工具调用 | 一个群几百条记忆，中文二元组足够；向量库换来依赖与一个额外失败点，工具调用则多一轮计费、还会在无关问题上试探 |
 | 群记忆与群风格分成两个模块、两份档案 | 一个学「怎么说」、一个记「说过什么」；混在一起时淘汰与注入的节奏会互相拖累，安全闸也不同（风格拦脏话，记忆还要拦个人信息） |
 | 提示词拆成「稳定段 + 本轮段」两条 system 消息 | 上下文缓存按前缀命中：日期、群风格、群记忆、群近况、表情菜单每轮都变，留在 system 开头会让整段历史永远吃不到缓存。`_TRUTH_BLOCK` / `_FLOW_BLOCK` 跟着本轮段走，保住「群风格 < 群记忆 < 事实约束」的优先级 |
-| 模型配置用「Agent 副本 + 按群路由」而不是每次换 LLM 参数 | 模型客户端、`llm_cfg`（超时/重试/思考档位）与提示词是一起用的；拆开传会把状态散到四处。副本共享工具提供方、并发闸门与记忆，只有模型账号不同 |
+| 模型配置用「Agent 副本 + 按会话路由」而不是每次换 LLM 参数 | 模型客户端、`llm_cfg`（超时/重试/思考档位）与提示词是一起用的；拆开传会把状态散到四处。副本共享工具提供方、并发闸门与记忆，只有模型账号不同；路由链与每日降级由 `AgentPool.plan_for()` 统一解析 |
+| 模型配置是平级列表 + 不可删默认角色预设 | 每个模型自带 key，不再有「顶层默认模型」这个隐式回退；所有路由都落到默认角色预设，配置校验与界面只有一个锚点 |
 | 配置字段的默认值、约束与界面说明只在 `config/models.py` 定义 | 控制台字段表（`webui/schema.py`）从 pydantic 模型读取这三样，新增字段不需要在别处再抄一遍说明 |
-| 任何异常都给用户一句人话 | 文案集中在 `core/errors.py`，日志带 `session_key` + `stage` 便于定位 |
+| 异常不进对话，只记日志与回复记录 | 文案集中在 `core/errors.py`，日志带 `session_key` + `stage` 便于定位；向群里发兜底句会被别的机器人接话成循环 |
 
 ## 扩展点
 
@@ -284,7 +296,7 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 | 加内置命令（不烧 token） | `conversation/pipeline.py` 的命令分支 + `tests/test_pipeline.py` |
 | 加一个内置工具（不走 MCP） | 在 `integrations/` 写一个实现 `ToolSession` 的类，装配根塞进 `CompositeToolProvider`；`Agent` 不用改 |
 | 加一种触发方式 | `conversation/trigger.py`（保持纯数据），在 `gateway.py` 只做取字段 |
-| 换 LLM 供应商 | `config.yaml` 的 `llm` 段（`provider` + `api_key` / `model`）；私有字段走 `llm.extra_body` |
+| 换 LLM 供应商 | `config.yaml` 的 `profiles.items[].llm`（`provider` + `api_key` / `model`）；私有字段走 `llm.extra_body` |
 | 加一个配置字段 | 在 `config/models.py` 的对应段加字段，用 `Field(description=...)` 写界面说明；在 `webui/schema.py` 的对应段加一行控件声明 |
 | 改说话语气 | `persona/amiya.md`（不要动 `prompt.py`） |
 | 改群风格适应（阈值 / 学什么 / 什么时候注入） | `conversation/style.py` + `config.yaml` 的 `style` 段（见 BEHAVIOR.md §11） |

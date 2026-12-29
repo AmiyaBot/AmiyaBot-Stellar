@@ -40,7 +40,7 @@ import httpx2
 
 from stellar.config import WebSearchConfig
 from stellar.core.billing import BillingMeter, BillingStore, scope_now
-from stellar.core.contracts import WEB_TOOL_SERVER, MCPToolInfo, ToolResult
+from stellar.core.contracts import WEB_TOOL_SERVER, MCPToolInfo, ToolResult, tool_context_now
 from stellar.core.logging import get_logger
 from stellar.integrations.llm import backoff_seconds
 
@@ -674,9 +674,11 @@ class WebToolSession:
         client: WebSearchClient | None = None,
         billing: BillingStore | None = None,
         cfg_of: Callable[[str], WebSearchConfig] | None = None,
+        direct_cfg_of: Callable[[str], WebSearchConfig] | None = None,
     ) -> None:
         self._cfg = cfg
         self._cfg_of = cfg_of
+        self._direct_cfg_of = direct_cfg_of
         self._client = client or WebSearchClient(cfg, api_key, billing=billing)
         # 本轮（一次 Agent 运行）的调用计数存进任务级 ContextVar，避免并发跑多轮时串扰。
         # 单轮上限是「同一话题反复搜」最可靠的一道闸：提示词只能劝，计数能拦。
@@ -709,13 +711,29 @@ class WebToolSession:
         self._turn_counts()[1] = int(value)
 
     def _current_cfg(self) -> WebSearchConfig:
-        """按当前会话上下文解析有效的联网配置（私聊/频道用全局，群聊支持按群覆盖）。"""
-        if self._cfg_of is None:
+        """按当前会话上下文解析有效的联网配置（群聊/私聊都支持覆盖）。"""
+        if self._cfg_of is None and self._direct_cfg_of is None:
             return self._cfg
+        tool_ctx = tool_context_now()
+        if tool_ctx.channel == "direct" and tool_ctx.user_id and self._direct_cfg_of is not None:
+            try:
+                return self._direct_cfg_of(tool_ctx.user_id)
+            except Exception:
+                return self._cfg
         channel, channel_id, _, _ = scope_now()
-        if channel == "group" and channel_id:
+        if channel == "direct" and channel_id and self._direct_cfg_of is not None:
+            try:
+                return self._direct_cfg_of(channel_id)
+            except Exception:
+                return self._cfg
+        if channel == "group" and channel_id and self._cfg_of is not None:
             try:
                 return self._cfg_of(channel_id)
+            except Exception:
+                return self._cfg
+        if tool_ctx.channel == "group" and tool_ctx.channel_id and self._cfg_of is not None:
+            try:
+                return self._cfg_of(tool_ctx.channel_id)
             except Exception:
                 return self._cfg
         return self._cfg

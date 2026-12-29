@@ -161,6 +161,11 @@
       const trace = computed(() => rec.value.trace || []);
       const messages = computed(() => (rec.value.context || {}).messages || []);
       const stages = computed(() => rec.value.stages || []);
+      const agentPreset = computed(() => {
+        const agent = rec.value.agent || {};
+        return agent.preset_name || agent.preset || agent.preset_id || rec.value.preset || "";
+      });
+      const isDowngraded = computed(() => Boolean((rec.value.agent || {}).downgraded));
 
       const stageOptions = computed(() => {
         const seen = new Set();
@@ -293,6 +298,7 @@
       return {
         traceFilter, view, expanded, viewOptions, levelOptions, stageOptions,
         rec, trace, traceRows, shadowed, messages, stages, contextBlocks, summaryRows, rawJson,
+        agentPreset, isDowngraded,
         levelType, isOpen, toggle, rawOf, httpSections, isWire, blockLabel, copyText,
         S,
       };
@@ -308,6 +314,8 @@
               <n-tag size="small" :bordered="false" :type="S.modeMeta(rec.mode).type">
                 {{ S.modeMeta(rec.mode).label }}
               </n-tag>
+              <n-tag v-if="agentPreset" size="small" :bordered="false" type="info">预设 · {{ agentPreset }}</n-tag>
+              <n-tag v-if="isDowngraded" size="small" :bordered="false" type="warning">已降级</n-tag>
               <span class="muted mono" style="font-size: 11.5px">{{ rec.id }}</span>
             </div>
           </template>

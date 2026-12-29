@@ -19,6 +19,7 @@ from stellar.config import (
     fold_profiles,
     normalize_legacy_provider,
 )
+from stellar.config.models import DEFAULT_PRESET_ID, DEFAULT_PRESET_NAME
 from stellar.core.logging import get_logger
 from stellar.webui.probe import chat_probe
 from stellar.webui.schema import describe_profile_fields
@@ -31,20 +32,29 @@ _PATH_RE = re.compile(
     r"secrets\.[\w]+|webui\.[\w]+|[\w]+\.[\w]+"
     r"|mcp\.servers\[\d+\]\.[\w]+"
     r"|profiles\.items\[\d+\]\.(?:id|name|llm\.[\w]+)"
-    r"|profiles\.role_presets\[\d+\]\.(?:id|name|roles\.[\w]+)"
-    r"|profiles\.active"
+    r"|profiles\.role_presets\[(?:\d+|default)\]\.(?:id|name|roles\.[\w]+|downgrade\.[\w]+)"
+    r"|profiles\.(?:active|group_default_preset|direct_default_preset)"
     r"|profiles\.bindings\[\d+\]\.(?:group|preset)"
+    r"|profiles\.direct_bindings\[\d+\]\.(?:user|preset)"
     r")$"
 )
 _PROFILES_HEADER = """\
 # ----------------------------------------------------------------------------
-# 模型配置（由控制台维护）：模型预设 + 角色配置预设 + 群绑定
+# 模型配置（由控制台维护）：模型预设 + 角色预设 + 群/私聊绑定
 #   items[]          模型预设：provider / model / key / 温度 / 思考档位
-#   role_presets[]   角色配置预设：一套「模型组合」，每个角色指向一个模型预设
-#   active           进程生效的组合；留空 = 上面的 llm 段
-#   bindings[].preset  群绑哪一套角色组合；调用失败由链尾的默认模型接手
-#   在控制台「模型配置 / 群聊管理」页保存会重写本段，段外内容不受影响
+#   role_presets[]   角色预设：模型组合 + 每日轮数降级；default 为内置默认预设
+#   group_default_preset / direct_default_preset  各类会话的默认角色预设
+#   bindings[].preset        群绑定哪套角色预设
+#   direct_bindings[].preset 私聊用户绑定哪套角色预设
+#   在控制台「模型配置 / 群聊管理 / 单聊管理」页保存会重写本段，段外内容不受影响
 # ----------------------------------------------------------------------------"""
+_CHOICE_FOLLOW_DEFAULT = "不指定（跟随默认角色预设对话模型）"
+_MODEL_REF_STICKERS = "表情包打标"
+_MODEL_REF_VIDEO = "视频理解"
+_MISSING_API_KEY = "没有可用的 API Key：请先填这一套模型的 API Key"
+_MISSING_MODEL = "还没有填模型名"
+_MISSING_PROFILE = "没有这套模型配置：{profile_id}"
+_DEFAULT_PRESET_PROTECTED = {"path": "profiles.role_presets", "message": "默认角色预设不可删除"}
 
 
 def _issue(text: str, level: str) -> dict[str, str]:
@@ -69,16 +79,32 @@ def _mask(value: str) -> dict[str, Any]:
     return {"set": True, "hint": hint}
 
 
+def _downgrade_view(value: Any) -> dict[str, Any]:
+    """把降级配置归一成稳定的展示形状（坏值退回关闭状态）。"""
+    block = value if isinstance(value, dict) else {}
+    raw_turns = block.get("max_turns", 0)
+    try:
+        max_turns = max(0, int(raw_turns or 0))
+    except (TypeError, ValueError):
+        max_turns = 0
+    window = str(block.get("window") or "daily").strip() or "daily"
+    return {
+        "enabled": bool(block.get("enabled", False)),
+        "model": str(block.get("model") or "").strip(),
+        "max_turns": max_turns,
+        "window": window,
+    }
+
+
 def _profile_choices(raw: dict[str, Any]) -> list[dict[str, str]]:
-    """「学习模型配置」下拉的候选：留空 = 顶层模型，其余是 ``profiles.items`` 的 id。
+    """「学习模型配置」下拉的候选：留空跟随默认角色预设对话模型，其余是模型预设。
 
     从原始 yaml 读而不是从运行中的 settings：控制台看到的是文件里的现状，
     刚加进去、还没重载的模型配置也要能选中。
     """
-    choices = [{"value": "", "label": "顶层模型"}]
-    block = raw.get("profiles")
-    items = block.get("items") if isinstance(block, dict) else None
-    for entry in items if isinstance(items, list) else ():
+    choices = [{"value": "", "label": _CHOICE_FOLLOW_DEFAULT}]
+    folded = fold_profiles(raw.get("profiles"), raw.get("llm"))
+    for entry in folded.get("items") or []:
         if not isinstance(entry, dict):
             continue
         profile_id = str(entry.get("id") or "").strip()
@@ -106,7 +132,7 @@ def _next_preset_id(used: set[str]) -> str:
 
 
 def _llm_from_raw(raw: dict[str, Any]) -> LLMConfig:
-    """从文件里的 ``llm`` 段尽力取一份模型参数（只用于「key 是否复用」判断）。"""
+    """从文件里的 ``llm`` 段尽力取一份模型参数（只用于旧配置兼容判断）。"""
     block = raw.get("llm")
     try:
         return LLMConfig.model_validate(block if isinstance(block, dict) else {})
@@ -114,12 +140,26 @@ def _llm_from_raw(raw: dict[str, Any]) -> LLMConfig:
         return LLMConfig()
 
 
+def _member_ids(folded: dict[str, Any], key: str, field: str, preset_id: str) -> list[str]:
+    """折叠结构里引用某预设的成员（校验失败时仍能把绑定关系显示出来）。"""
+    result: list[str] = []
+    for entry in folded.get(key) or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("preset") or "").strip() != preset_id:
+            continue
+        value = str(entry.get(field) or "").strip()
+        if value:
+            result.append(value)
+    return result
+
+
 class _ProfilesStateMixin:
     """模型预设、角色组合、默认模型视图与测试连接方法集。"""
 
     @staticmethod
     def _llm_view(llm: dict[str, Any]) -> dict[str, Any]:
-        """一套模型参数的展示形态（默认模型卡与配置项共用，明文 key 只给掩码）。"""
+        """一套模型参数的展示形态（模型项共用，明文 key 只给掩码）。"""
         provider, base_url = normalize_legacy_provider(
             str(llm.get("provider") or "openai"),
             str(llm.get("base_url") or ""),
@@ -157,15 +197,25 @@ class _ProfilesStateMixin:
         刚写进去的内容，否则用户会以为保存失败了。旧写法（``default`` / ``roles``
         / 群绑模型预设）在读的时候折叠成新结构，页面永远只呈现一套形状。
         """
-        text, meta = self.read_text()
+        _text, meta = self.read_text()
         raw, parse_error = self._read_parsed()
+        folded = fold_profiles(raw.get("profiles"), raw.get("llm"))
 
-        block = raw.get("profiles")
-        block = block if isinstance(block, dict) else {}
-        folded = fold_profiles(block)
+        issues: list[dict[str, str]] = []
+        section = ProfilesSection()
+        if not parse_error:
+            try:
+                section = ProfilesSection.model_validate(folded)
+                issues = [_issue(item, "invalid") for item in check_profiles(section)]
+            except ValidationError as exc:
+                for error in exc.errors():
+                    location = ".".join(str(part) for part in (error.get("loc") or ()))
+                    issues.append(_issue(f"profiles.{location}：{error.get('msg', '取值非法')}", "invalid"))
 
         models: list[dict[str, Any]] = []
         for entry in folded["items"]:
+            if not isinstance(entry, dict):
+                continue
             llm = entry.get("llm")
             llm = llm if isinstance(llm, dict) else {}
             models.append(
@@ -173,36 +223,57 @@ class _ProfilesStateMixin:
                     "id": str(entry.get("id") or ""),
                     "name": str(entry.get("name") or ""),
                     **self._llm_view(llm),
-                    # 哪个组合的哪个角色在用它——删之前先看这里
+                    # 哪个组合 / 全局功能在用它——删之前先看这里
                     "used_by": [],
                 }
             )
         model_index = {item["id"]: item for item in models}
 
-        role_presets: list[dict[str, Any]] = []
-        for entry in folded["role_presets"]:
-            preset_id = str(entry.get("id") or "")
-            roles = entry.get("roles") if isinstance(entry.get("roles"), dict) else {}
-            role_presets.append(
-                {
-                    "id": preset_id,
-                    "name": str(entry.get("name") or ""),
-                    "roles": {role: str(roles.get(role) or "").strip() for role in LLM_ROLES},
-                    "groups": [],
-                }
-            )
-        preset_index = {item["id"]: item for item in role_presets}
-
-        bindings: list[dict[str, Any]] = []
+        bindings: list[dict[str, str]] = []
         for entry in folded["bindings"]:
+            if not isinstance(entry, dict):
+                continue
             group = str(entry.get("group") or "").strip()
             if not group:
                 continue
-            preset_id = str(entry.get("preset") or "").strip()
-            bindings.append({"group": group, "preset": preset_id})
-            hit = preset_index.get(preset_id)
-            if hit is not None and group not in hit["groups"]:
-                hit["groups"].append(group)
+            bindings.append({"group": group, "preset": str(entry.get("preset") or "").strip()})
+
+        direct_bindings: list[dict[str, str]] = []
+        for entry in folded["direct_bindings"]:
+            if not isinstance(entry, dict):
+                continue
+            user = str(entry.get("user") or "").strip()
+            if not user:
+                continue
+            direct_bindings.append({"user": user, "preset": str(entry.get("preset") or "").strip()})
+
+        role_presets: list[dict[str, Any]] = []
+        for entry in folded["role_presets"]:
+            if not isinstance(entry, dict):
+                continue
+            preset_id = str(entry.get("id") or "").strip()
+            roles = entry.get("roles") if isinstance(entry.get("roles"), dict) else {}
+            name = str(entry.get("name") or "").strip() or (
+                DEFAULT_PRESET_NAME if preset_id == DEFAULT_PRESET_ID else preset_id
+            )
+            groups = section.groups_of_preset(preset_id) if section.role_presets else _member_ids(
+                folded, "bindings", "group", preset_id
+            )
+            directs = section.directs_of_preset(preset_id) if section.role_presets else _member_ids(
+                folded, "direct_bindings", "user", preset_id
+            )
+            role_presets.append(
+                {
+                    "id": preset_id,
+                    "name": name,
+                    "builtin": preset_id == DEFAULT_PRESET_ID,
+                    "roles": {role: str(roles.get(role) or "").strip() for role in LLM_ROLES},
+                    "downgrade": _downgrade_view(entry.get("downgrade")),
+                    "groups": groups,
+                    "directs": directs,
+                }
+            )
+        role_presets.sort(key=lambda item: 0 if item["builtin"] else 1)
 
         for preset in role_presets:
             for role, model_id in preset["roles"].items():
@@ -213,35 +284,50 @@ class _ProfilesStateMixin:
                     hit["used_by"].append(
                         {"preset": preset["id"], "name": preset["name"] or preset["id"], "role": role}
                     )
+            downgrade_model = preset["downgrade"]["model"]
+            if downgrade_model:
+                hit = model_index.get(downgrade_model)
+                if hit is not None:
+                    hit["used_by"].append(
+                        {"preset": preset["id"], "name": preset["name"] or preset["id"], "role": "downgrade"}
+                    )
 
-        base_llm = raw.get("llm")
-        base_llm = base_llm if isinstance(base_llm, dict) else {}
+        for section_name, field_key, label, role in (
+            ("stickers", "learn_profile", _MODEL_REF_STICKERS, "learn_profile"),
+            ("video", "profile", _MODEL_REF_VIDEO, "profile"),
+        ):
+            block = raw.get(section_name)
+            if not isinstance(block, dict):
+                continue
+            model_id = str(block.get(field_key) or "").strip()
+            if not model_id:
+                continue
+            hit = model_index.get(model_id)
+            if hit is not None:
+                hit["used_by"].append({"preset": "", "name": label, "role": role})
 
-        issues: list[dict[str, str]] = []
-        section = ProfilesSection()
-        if not parse_error:
-            try:
-                section = ProfilesSection.model_validate(folded)
-                issues = [_issue(item, "invalid") for item in check_profiles(section, _llm_from_raw(raw))]
-            except ValidationError as exc:
-                for error in exc.errors():
-                    location = ".".join(str(part) for part in (error.get("loc") or ()))
-                    issues.append(_issue(f"profiles.{location}：{error.get('msg', '取值非法')}", "invalid"))
+        default_preset = section.default_preset()
+        effective = {
+            role: (default_preset.roles.get(role) if default_preset is not None else "")
+            for role in LLM_ROLES
+        }
 
         return {
             "ok": True,
             "meta": {**meta, "parse_error": parse_error},
             "models": models,
-            # 角色组合：页面上的「角色配置预设」
+            # 角色组合：页面上的「角色配置预设」；default 永远排第一
             "role_presets": role_presets,
-            "active": section.active,
-            # 生效组合解析出来的角色派发：空串表示落到顶层 llm
-            "effective": {role: section.base_roles().get(role) for role in LLM_ROLES},
+            "group_default_preset": section.group_default_preset,
+            "direct_default_preset": section.direct_default_preset,
+            "active": section.group_default_preset,
+            # 生效组合解析出来的角色派发：空串表示沿用默认角色预设
+            "effective": effective,
             "bindings": bindings,
+            "direct_bindings": direct_bindings,
             "role_labels": [{"id": role, "label": ROLE_LABELS[role]} for role in LLM_ROLES],
             # 群绑定只能选「群风格已记录」的群：至少说明这个群有历史、不是凭空填的 id
             "style_groups": self._style_groups(),
-            "base": {**self._llm_view(base_llm), "groups": [item["group"] for item in bindings]},
             "fields": describe_profile_fields(),
             "issues": issues,
         }
@@ -250,7 +336,7 @@ class _ProfilesStateMixin:
         """校验并整段重写 ``profiles``；其余段落逐字节不动。
 
         ``api_key`` 的约定：字段**缺省** = 保持原值（界面不回显密钥），
-        显式传空串 = 清空（改成复用顶层 key），传非空 = 覆盖。
+        显式传空串 = 清空，传非空 = 覆盖。
         """
         with self.lock:
             text, _meta = self.read_text()
@@ -265,7 +351,7 @@ class _ProfilesStateMixin:
 
             existing_block = raw.get("profiles")
             existing_block = existing_block if isinstance(existing_block, dict) else {}
-            existing = fold_profiles(existing_block)
+            existing = fold_profiles(existing_block, raw.get("llm"))
             old_models = {
                 str(entry["id"]): entry
                 for entry in existing["items"]
@@ -274,8 +360,13 @@ class _ProfilesStateMixin:
             existing_presets = {
                 str(entry["id"]) for entry in existing["role_presets"] if isinstance(entry, dict) and entry.get("id")
             }
+            old_presets = {
+                str(entry["id"]): entry
+                for entry in existing["role_presets"]
+                if isinstance(entry, dict) and entry.get("id")
+            }
 
-            # 缺哪个键就保留哪个：接口可以被单独调用（只改生效组合 / 只改绑定），
+            # 缺哪个键就保留哪个：接口可以被单独调用（只改默认组合 / 只改绑定），
             # 不能因为请求里没带 models 就把整段删掉。
             replace_models = isinstance(payload.get("models"), list)
             models_payload = payload["models"] if replace_models else existing["items"]
@@ -283,9 +374,30 @@ class _ProfilesStateMixin:
             presets_payload = payload["role_presets"] if replace_presets else existing["role_presets"]
             replace_bindings = isinstance(payload.get("bindings"), list)
             bindings_payload = payload["bindings"] if replace_bindings else existing["bindings"]
-            active = (
-                str(payload.get("active") or "").strip() if "active" in payload else str(existing["active"] or "")
+            replace_direct_bindings = isinstance(payload.get("direct_bindings"), list)
+            direct_bindings_payload = (
+                payload["direct_bindings"] if replace_direct_bindings else existing["direct_bindings"]
             )
+
+            if replace_presets and not any(
+                isinstance(entry, dict) and str(entry.get("id") or "").strip() == DEFAULT_PRESET_ID
+                for entry in presets_payload
+            ):
+                return HTTPStatus.UNPROCESSABLE_ENTITY, {
+                    "ok": False,
+                    "issues": [dict(_DEFAULT_PRESET_PROTECTED)],
+                }
+
+            if "group_default_preset" in payload:
+                group_default = str(payload.get("group_default_preset") or "").strip()
+            elif "active" in payload:
+                group_default = str(payload.get("active") or "").strip()
+            else:
+                group_default = str(existing.get("group_default_preset") or "").strip()
+            if "direct_default_preset" in payload:
+                direct_default = str(payload.get("direct_default_preset") or "").strip()
+            else:
+                direct_default = str(existing.get("direct_default_preset") or "").strip()
 
             used: set[str] = set()
             built: list[dict[str, Any]] = []
@@ -307,17 +419,32 @@ class _ProfilesStateMixin:
                     }
                 used.add(profile_id)
 
-                submitted = entry.get("llm")
-                submitted = submitted if isinstance(submitted, dict) else {}
-                # 只校验客户端提交的字段；原样透传的旧配置不该因为一条历史拼写错误
-                # 让「只改生效组合」这种请求整个失败（pydantic 会忽略未知键）。
-                if replace_models:
-                    unknown = sorted(set(submitted) - _PROFILE_LLM_FIELDS)
-                    if unknown:
-                        return HTTPStatus.BAD_REQUEST, {
-                            "ok": False,
-                            "message": f"模型预设 {profile_id} 含未知字段：{', '.join(unknown)}",
-                        }
+                raw_llm = entry.get("llm")
+                if isinstance(raw_llm, dict):
+                    submitted = dict(raw_llm)
+                    if replace_models:
+                        unknown = sorted(set(submitted) - _PROFILE_LLM_FIELDS)
+                        if unknown:
+                            return HTTPStatus.BAD_REQUEST, {
+                                "ok": False,
+                                "message": f"模型预设 {profile_id} 含未知字段：{', '.join(unknown)}",
+                            }
+                elif raw_llm is not None:
+                    return HTTPStatus.BAD_REQUEST, {
+                        "ok": False,
+                        "message": f"模型预设 {profile_id} 的 llm 应当是字段表",
+                    }
+                else:
+                    if replace_models:
+                        allowed_top = {"id", "name", "used_by"} | _PROFILE_LLM_FIELDS
+                        unknown = sorted(key for key in entry if key not in allowed_top)
+                        if unknown:
+                            return HTTPStatus.BAD_REQUEST, {
+                                "ok": False,
+                                "message": f"模型预设 {profile_id} 含未知字段：{', '.join(unknown)}",
+                            }
+                    submitted = {key: entry[key] for key in _PROFILE_LLM_FIELDS if key in entry}
+
                 old = old_models.get(profile_id)
                 old_llm = old.get("llm") if isinstance(old, dict) and isinstance(old.get("llm"), dict) else {}
                 # 手写的高级字段（stop_sequences / extra_body / join_*）不在界面上，
@@ -336,7 +463,9 @@ class _ProfilesStateMixin:
             for index, entry in enumerate(presets_payload):
                 if not isinstance(entry, dict):
                     continue
-                preset_id = str(entry.get("id") or "").strip() or _next_preset_id(used_presets | existing_presets)
+                preset_id = str(entry.get("id") or "").strip() or _next_preset_id(
+                    used_presets | existing_presets
+                )
                 if preset_id in used_presets:
                     return HTTPStatus.UNPROCESSABLE_ENTITY, {
                         "ok": False,
@@ -360,27 +489,53 @@ class _ProfilesStateMixin:
                             "ok": False,
                             "message": f"角色预设 {preset_id} 含未知角色：{', '.join(unknown_roles)}",
                         }
-                presets.append(
-                    {
-                        "id": preset_id,
-                        "name": str(entry.get("name") or "").strip() or preset_id,
-                        "roles": {role: str(roles_raw.get(role) or "").strip() for role in LLM_ROLES},
-                    }
-                )
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    name = DEFAULT_PRESET_NAME if preset_id == DEFAULT_PRESET_ID else preset_id
+                preset_built: dict[str, Any] = {
+                    "id": preset_id,
+                    "name": name,
+                    "roles": {role: str(roles_raw.get(role) or "").strip() for role in LLM_ROLES},
+                }
+                if isinstance(entry.get("downgrade"), dict):
+                    downgrade_payload = dict(entry["downgrade"])
+                else:
+                    old_preset = old_presets.get(preset_id) or {}
+                    downgrade_payload = (
+                        old_preset.get("downgrade") if isinstance(old_preset.get("downgrade"), dict) else {}
+                    )
+                if downgrade_payload:
+                    preset_built["downgrade"] = downgrade_payload
+                presets.append(preset_built)
 
             bindings: list[dict[str, Any]] = []
             for entry in bindings_payload:
                 if not isinstance(entry, dict):
                     continue
                 group = str(entry.get("group") or "").strip()
-                preset_id = str(entry.get("preset") or "").strip()
                 if not group:
                     continue
-                bindings.append({"group": group, "preset": preset_id})
+                bindings.append({"group": group, "preset": str(entry.get("preset") or "").strip()})
+
+            direct_bindings: list[dict[str, Any]] = []
+            for entry in direct_bindings_payload:
+                if not isinstance(entry, dict):
+                    continue
+                user = str(entry.get("user") or entry.get("user_id") or "").strip()
+                if not user:
+                    continue
+                direct_bindings.append({"user": user, "preset": str(entry.get("preset") or "").strip()})
 
             try:
                 section = ProfilesSection.model_validate(
-                    {"items": built, "role_presets": presets, "active": active, "bindings": bindings}
+                    {
+                        "items": built,
+                        "role_presets": presets,
+                        "group_default_preset": group_default,
+                        "direct_default_preset": direct_default,
+                        "bindings": bindings,
+                        "direct_bindings": direct_bindings,
+                    }
                 )
             except ValidationError as exc:
                 issues = []
@@ -393,7 +548,7 @@ class _ProfilesStateMixin:
                     "issues": issues,
                 }
 
-            issues = [_issue(item, "invalid") for item in check_profiles(section, _llm_from_raw(raw))]
+            issues = [_issue(item, "invalid") for item in check_profiles(section)]
             if issues:
                 return HTTPStatus.UNPROCESSABLE_ENTITY, {
                     "ok": False,
@@ -402,7 +557,6 @@ class _ProfilesStateMixin:
                 }
 
             # exclude_none：null 在这里等于「用默认」，写出来只是噪声。
-            # 空串（例如被清空的 api_key）保留——它表达「不自己填，复用顶层 key」。
             block = render_section("profiles", section.model_dump(exclude_unset=True, exclude_none=True))
             document = ConfigDocument(text)
             document.replace_section("profiles", block, header=_PROFILES_HEADER)
@@ -418,7 +572,10 @@ class _ProfilesStateMixin:
             _log.info(
                 f"profiles saved path={self.config_path} models={len(section.items)} "
                 f"presets={len(section.role_presets)} bindings={len(section.bindings)} "
-                f"active={section.active or 'llm'} backup={backup.name if backup else '-'}"
+                f"direct_bindings={len(section.direct_bindings)} "
+                f"group_default={section.group_default_preset or DEFAULT_PRESET_ID} "
+                f"direct_default={section.direct_default_preset or DEFAULT_PRESET_ID} "
+                f"backup={backup.name if backup else '-'}"
             )
             reload = self._reload()
             return HTTPStatus.OK, {
@@ -435,33 +592,31 @@ class _ProfilesStateMixin:
         """用提交值（或已存配置）发一次最小补全，验证端点、密钥与模型能不能通。
 
         读**文件**而不是运行中的 :class:`Settings`：刚保存、还没重启的配置也要能测。
-        提交里的 ``api_key`` 为空 = 沿用原值（这套自己的 key，其次顶层 ``llm.api_key``），
-        与界面「留空保持不变」的约定一致。
+        这套模型的 key 自己维护，不从顶层 ``llm`` 回退。
         """
         target = str(payload.get("id") or "").strip()
         draft = payload.get("llm")
         draft = draft if isinstance(draft, dict) else {}
+        if not draft:
+            draft = {key: payload[key] for key in _PROFILE_LLM_FIELDS if key in payload}
 
         raw = self._read_parsed()[0]
-        # 顶层 llm 既充当默认模型卡的底稿，也是这套配置没自己 key 时的回落来源
-        base_llm = raw.get("llm")
-        base_llm = base_llm if isinstance(base_llm, dict) else {}
-        base = _llm_from_raw(raw)
-
-        stored: dict[str, Any] = dict(base_llm)
+        stored: dict[str, Any] = {}
         if target:
-            block = raw.get("profiles")
-            items = block.get("items") if isinstance(block, dict) else None
+            folded = fold_profiles(raw.get("profiles"), raw.get("llm"))
             entry = next(
                 (
                     item
-                    for item in items or []
+                    for item in folded.get("items") or []
                     if isinstance(item, dict) and str(item.get("id") or "").strip() == target
                 ),
                 None,
             )
             if entry is None:
-                return HTTPStatus.NOT_FOUND, {"ok": False, "message": f"没有这套模型配置：{target}"}
+                return HTTPStatus.NOT_FOUND, {
+                    "ok": False,
+                    "message": _MISSING_PROFILE.format(profile_id=target),
+                }
             entry_llm = entry.get("llm") if isinstance(entry, dict) else None
             stored = dict(entry_llm) if isinstance(entry_llm, dict) else {}
         stored.update({key: value for key, value in draft.items() if key in _PROFILE_LLM_FIELDS})
@@ -474,21 +629,18 @@ class _ProfilesStateMixin:
             message = f"{where}：{first.get('msg', '取值非法')}" if where else str(first.get("msg") or "取值非法")
             return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "message": f"模型参数不合法 · {message}"}
 
-        api_key = (llm.api_key or "").strip() or (base.api_key or "").strip()
+        api_key = (llm.api_key or "").strip()
         if not api_key:
-            return HTTPStatus.BAD_REQUEST, {
-                "ok": False,
-                "message": "没有可用的 API Key：先填这一套的 key，或先填默认模型的 key",
-            }
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": _MISSING_API_KEY}
         if not llm.model:
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "还没有填模型名"}
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": _MISSING_MODEL}
 
         probe_fn = getattr(sys.modules.get("stellar.webui.server"), "chat_probe", chat_probe)
         result = (
             probe_fn(llm, api_key, billing=self.billing) if self.billing is not None else probe_fn(llm, api_key)
         )
         _log.info(
-            f"profile probe id={target or 'base'} model={llm.model} endpoint={result.get('endpoint')} "
+            f"profile probe id={target or 'new'} model={llm.model} endpoint={result.get('endpoint')} "
             f"proxy={'on' if result.get('proxy') else 'off'} ok={result.get('ok')} "
             f"status={result.get('status')} ms={result.get('latency_ms')}"
         )

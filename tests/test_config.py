@@ -115,21 +115,75 @@ def test_null_value_counts_as_missing(paths: dict[str, str]) -> None:
     assert excinfo.value.invalid == []
 
 
-def test_missing_llm_credentials_are_reported_as_missing(paths: dict[str, str]) -> None:
-    """模型账号是必填：空值归进 missing（不是 invalid），路径指向它所属的 llm 段。"""
-    config_path = _config_with(
-        paths,
-        _VALID_SECRETS + "llm:\n  api_key: ''\n  model: ''\n" + _MINIMAL_MCP,
+def test_missing_flat_model_credentials_are_reported_as_missing(paths: dict[str, str]) -> None:
+    """扁平模型预设的 model / api_key 各自必填：空值归进 missing（不是 invalid）。"""
+    flat = (
+        "profiles:\n"
+        "  items:\n"
+        "    - id: main\n"
+        "      llm:\n"
+        "        api_key: ''\n"
+        "        model: ''\n"
+        "  role_presets:\n"
+        "    - id: default\n"
+        "      roles:\n"
+        "        chat: main\n"
     )
+    config_path = _config_with(paths, _VALID_SECRETS + flat + _MINIMAL_MCP)
 
     with pytest.raises(ConfigError) as excinfo:
         load_settings(config_path=config_path)
 
     error = excinfo.value
-    assert error.invalid == []
     joined = "\n".join(error.missing)
-    assert "llm.api_key" in joined
-    assert "llm.model" in joined
+    assert "profiles.items[0].llm.api_key" in joined
+    assert "profiles.items[0].llm.model" in joined
+    assert any("profiles.items[0].llm.api_key" in item for item in error.invalid), error.invalid
+    assert any("profiles.items[0].llm.model" in item for item in error.invalid), error.invalid
+
+
+def test_legacy_llm_folds_into_flat_profiles(paths: dict[str, str]) -> None:
+    """旧顶层 llm 仍能读：折叠成扁平模型预设与默认角色预设，行为不变。"""
+    settings = load_settings(config_path=_minimal_config(paths))
+
+    assert [item.id for item in settings.profiles.items] == ["legacy_default"]
+    default = settings.profiles.default_preset()
+    assert default is not None and default.roles.chat == "legacy_default"
+    assert settings.default_llm().model == "gpt-4o-mini"
+    assert settings.profiles.default_chat_profile() == "legacy_default"
+
+
+def test_flat_profiles_load_without_legacy_llm(paths: dict[str, str]) -> None:
+    """新写法：模型完全写在 profiles.items，不再需要顶层 llm 段。"""
+    flat = (
+        "profiles:\n"
+        "  items:\n"
+        "    - id: main\n"
+        "      name: 主力\n"
+        "      llm:\n"
+        "        provider: openai\n"
+        "        api_key: 'sk-flat'\n"
+        "        model: 'gpt-4o-mini'\n"
+        "  role_presets:\n"
+        "    - id: default\n"
+        "      roles:\n"
+        "        chat: main\n"
+        "    - id: cheap\n"
+        "      roles:\n"
+        "        chat: main\n"
+        "  group_default_preset: cheap\n"
+        "  direct_bindings:\n"
+        "    - user: u1\n"
+        "      preset: default\n"
+    )
+    config_path = _config_with(paths, _VALID_SECRETS + flat + _MINIMAL_MCP)
+
+    settings = load_settings(config_path=config_path)
+
+    assert settings.default_llm().model == "gpt-4o-mini"
+    assert settings.default_llm().api_key == "sk-flat"
+    assert settings.profiles.group_default_preset == "cheap"
+    assert settings.profiles.preset_of_direct("u1").id == "default"
 
 
 # ---------------------------------------------------------------------------
@@ -457,7 +511,7 @@ def test_llm_proxy_requires_scheme(paths: dict[str, str]) -> None:
     with pytest.raises(ConfigError) as excinfo:
         load_settings(config_path=config_path)
 
-    assert any(item.startswith("llm.proxy") for item in excinfo.value.invalid)
+    assert any(item.startswith("profiles.items[0].llm.proxy") for item in excinfo.value.invalid)
 
 
 # ---------------------------------------------------------------------------

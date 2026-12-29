@@ -1,7 +1,7 @@
 /* ==========================================================================
-   模型配置：只配置「模型预设」与「角色配置预设」，不碰业务配置。
-   模型预设 = 一组模型参数；角色配置预设 = 一套模型组合（每个角色选一个预设）。
-   群怎么用这套组合，在「群聊管理」页。
+   模型配置：平级模型列表 + 角色配置预设。
+   每个模型各自维护密钥；角色配置预设选择模型并配置超量降级。
+   群/私聊怎么绑定角色预设，在「群聊管理 / 单聊管理」页。
    密钥不回显：留空 = 保持原值，点「清除」才写空。
    ========================================================================== */
 
@@ -23,6 +23,12 @@
     anthropic: "https://api.anthropic.com/v1",
     responses: "https://api.openai.com/v1",
     gemini: "https://generativelanguage.googleapis.com/v1beta",
+  };
+
+  const EXTRA_ROLE_LABELS = {
+    downgrade: "超量降级",
+    learn_profile: "表情包打标",
+    profile: "视频理解",
   };
 
   function fieldVisible(field, llm) {
@@ -154,6 +160,16 @@
     return draft;
   }
 
+  function normalizeDowngrade(value) {
+    const block = value || {};
+    return {
+      enabled: Boolean(block.enabled),
+      model: block.model || "",
+      max_turns: Number(block.max_turns || 0),
+      window: block.window || "daily",
+    };
+  }
+
   const StProfilesView = {
     name: "StProfilesView",
     components: { StProfileField },
@@ -166,8 +182,6 @@
 
       const modelModal = reactive({
         open: false,
-        // true = 编辑默认模型（llm 段），保存写 llm.* 而不是模型预设
-        isBase: false,
         id: "",
         name: "",
         llm: { ...BLANK_LLM },
@@ -183,7 +197,9 @@
         open: false,
         id: "",
         name: "",
+        builtin: false,
         roles: {},
+        downgrade: normalizeDowngrade(null),
         note: "",
         noteType: "",
         busy: false,
@@ -212,42 +228,60 @@
       // ---------------------------------------------------------------- 展示
 
       const models = computed(() => view.value?.models || []);
-      // 默认模型（llm 段）：所有路由的最后一道网
-      const base = computed(() => view.value?.base || {});
       const presets = computed(() => view.value?.role_presets || []);
       const bindings = computed(() => view.value?.bindings || []);
-      const activeId = computed(() => view.value?.active || "");
-      const activeName = computed(() => presetName(activeId.value));
       const roleLabels = computed(() => view.value?.role_labels || []);
       // api_key 有自己的「留空不改 / 清除」语义，不走通用字段
       const fields = computed(() => (view.value?.fields || []).filter((item) => item.key !== "api_key"));
 
       function modelName(id) {
-        if (!id) return "默认模型";
+        if (!id) return "—";
         const hit = models.value.find((item) => item.id === id);
         return hit ? hit.name || hit.id : id;
       }
 
       function presetName(id) {
-        if (!id) return "默认模型";
+        if (!id) return "默认角色预设";
         const hit = presets.value.find((item) => item.id === id);
         return hit ? hit.name || hit.id : id;
       }
 
       function roleLabel(id) {
         const hit = roleLabels.value.find((item) => item.id === id);
-        return hit ? hit.label : id;
+        if (hit) return hit.label;
+        return EXTRA_ROLE_LABELS[id] || id;
       }
 
-      function presetGroups(id) {
-        const hit = presets.value.find((item) => item.id === id);
-        return (hit?.groups || []).length;
+      function roleModel(item, role) {
+        const id = item?.roles?.[role] || "";
+        if (id) return modelName(id);
+        if (role === "join_prefilter") return "跟随对话模型";
+        return item?.id === "default" || item?.builtin ? "未设置" : "继承默认角色预设";
       }
 
-      const modelOptions = computed(() => [
-        { value: "", label: "不指定（沿用上一层 / 默认模型）" },
-        ...models.value.map((item) => ({ value: item.id, label: item.name || item.id })),
+      function downgradeText(item) {
+        const dg = item?.downgrade || {};
+        if (!dg.enabled) return "未启用";
+        return `超 ${dg.max_turns} 轮切 ${modelName(dg.model)}`;
+      }
+
+      const modelChoices = computed(() =>
+        models.value.map((item) => ({ value: item.id, label: item.name || item.id })),
+      );
+
+      const presetIsBuiltin = computed(() => presetModal.builtin || presetModal.id === "default");
+
+      const chatOptions = computed(() => {
+        if (presetIsBuiltin.value) return modelChoices.value;
+        return [{ value: "", label: "继承默认角色预设" }, ...modelChoices.value];
+      });
+
+      const joinOptions = computed(() => [
+        { value: "", label: "继承默认角色预设 / 跟随对话模型" },
+        ...modelChoices.value,
       ]);
+
+      const downgradeOptions = computed(() => modelChoices.value);
 
       // ---------------------------------------------------------------- 保存
 
@@ -281,7 +315,7 @@
         }
       }
 
-      // 提交整段模型预设时只带界面管得住的字段；手写的高级字段由后端按 id 合并保留
+      // 提交整段模型时只带界面管得住的字段；手写的高级字段由后端按 id 合并保留
       function modelsPayload(extra) {
         const list = models.value.map((item) => ({
           id: item.id,
@@ -311,7 +345,7 @@
             billing_peak_days: item.billing_peak_days ?? "",
           },
         }));
-        // 编辑已有预设时按 id 替换原项；只有新建（无 id）才追加，交给后端分配 id
+        // 编辑已有模型时按 id 替换原项；只有新建（无 id）才追加，交给后端分配 id
         if (extra) {
           const index = extra.id ? list.findIndex((item) => item.id === extra.id) : -1;
           if (index >= 0) list[index] = extra;
@@ -324,7 +358,8 @@
         const list = presets.value.map((item) => ({
           id: item.id,
           name: item.name || item.id,
-          roles: { ...item.roles },
+          roles: { ...(item.roles || {}) },
+          downgrade: normalizeDowngrade(item.downgrade),
         }));
         if (extra) {
           const index = extra.id ? list.findIndex((item) => item.id === extra.id) : -1;
@@ -334,29 +369,12 @@
         return list;
       }
 
-      // ---------------------------------------------------------------- 模型预设
+      // ---------------------------------------------------------------- 模型
 
-      function openBase() {
-        modelModal.open = true;
-        modelModal.isBase = true;
-        modelModal.id = "";
-        modelModal.name = "";
-        modelModal.llm = llmDraft(base.value);
-        modelModal.apiKey = "";
-        modelModal.clearKey = false;
-        modelModal.note = "";
-        modelModal.noteType = "";
-        modelModal.billingOpen = false;
-      }
-
-      const editingTitle = computed(() => {
-        if (modelModal.isBase) return "编辑默认模型配置";
-        return modelModal.id ? "编辑模型预设" : "新建模型预设";
-      });
+      const editingTitle = computed(() => (modelModal.id ? "编辑模型" : "新建模型"));
 
       function openNewModel() {
         modelModal.open = true;
-        modelModal.isBase = false;
         modelModal.id = "";
         modelModal.name = "";
         modelModal.llm = { ...BLANK_LLM };
@@ -369,7 +387,6 @@
 
       function openModel(item) {
         modelModal.open = true;
-        modelModal.isBase = false;
         modelModal.id = item.id;
         modelModal.name = item.name || item.id;
         modelModal.llm = llmDraft(item);
@@ -381,7 +398,6 @@
       }
 
       const editingMask = computed(() => {
-        if (modelModal.isBase) return base.value.api_key || {};
         if (!modelModal.id) return {};
         const hit = models.value.find((item) => item.id === modelModal.id);
         return hit?.api_key || {};
@@ -394,49 +410,20 @@
         return llm;
       }
 
-      async function saveBase() {
-        // 默认模型就是 llm 段，走 /api/save 那套逐字段写入
-        const values = {};
-        for (const [key, value] of Object.entries(draftLlm())) values[`llm.${key}`] = value;
-        const { status, data } = await S.request("/api/save", {
-          method: "POST",
-          body: JSON.stringify({ values, servers: null, force: false }),
-        });
-        if (status === 401) return false;
-        if (!data.ok) {
-          const first = (data.issues || [])[0];
-          modelModal.note = first ? `${first.path ? `${first.path}：` : ""}${first.message}` : data.message || "保存失败";
-          modelModal.noteType = "err";
-          return false;
-        }
-        const pendingIssues = (data.issues || []).length;
-        if (data.changed && pendingIssues) {
-          S.toast("默认模型配置已更新", "warning", `还有 ${pendingIssues} 项配置待修正`);
-        } else {
-          S.toast(data.changed ? "默认模型配置已更新" : "没有需要写入的改动", data.changed ? "success" : "info");
-        }
-        return true;
-      }
-
       async function saveModel() {
         if (modelModal.busy) return;
         modelModal.busy = true;
         modelModal.note = "";
         try {
-          let ok = false;
-          if (modelModal.isBase) {
-            ok = await saveBase();
-          } else {
-            const entry = {
-              id: modelModal.id,
-              name: modelModal.name.trim() || modelModal.id,
-              llm: draftLlm(),
-            };
-            ok = await saveProfiles(
-              { models: modelsPayload(entry) },
-              modelModal.id ? "模型预设已更新" : "模型预设已添加",
-            );
-          }
+          const entry = {
+            id: modelModal.id,
+            name: modelModal.name.trim() || modelModal.id,
+            llm: draftLlm(),
+          };
+          const ok = await saveProfiles(
+            { models: modelsPayload(entry) },
+            modelModal.id ? "模型已更新" : "模型已添加",
+          );
           if (ok) {
             modelModal.open = false;
             await load();
@@ -454,7 +441,7 @@
         try {
           const { status, data } = await S.request("/api/profiles/test", {
             method: "POST",
-            body: JSON.stringify({ id: modelModal.isBase ? "" : modelModal.id, llm: draftLlm() }),
+            body: JSON.stringify({ id: modelModal.id, llm: draftLlm() }),
           });
           if (status === 401) return;
           modelModal.note = probeDetail(data);
@@ -467,25 +454,12 @@
         }
       }
 
-      async function testBase() {
-        testResults[""] = "测试中…";
-        try {
-          const { data } = await S.request("/api/profiles/test", {
-            method: "POST",
-            body: JSON.stringify({ id: "", llm: {} }),
-          });
-          testResults[""] = probeDetail(data);
-        } catch (err) {
-          testResults[""] = String(err);
-        }
-      }
-
       async function testSaved(item) {
         testResults[item.id] = "测试中…";
         try {
           const { data } = await S.request("/api/profiles/test", {
             method: "POST",
-            body: JSON.stringify({ id: item.id, llm: {} }),
+            body: JSON.stringify({ id: item.id }),
           });
           testResults[item.id] = probeDetail(data);
         } catch (err) {
@@ -496,19 +470,29 @@
       async function removeModel(item) {
         if ((item.used_by || []).length) {
           const names = item.used_by.map((entry) => `${entry.name} · ${roleLabel(entry.role)}`).join("、");
-          S.toast("这套模型还在被使用", "warning", `先从这些组合里换掉它：${names}`);
+          S.toast("这套模型还在被使用", "warning", `先从这些预设里换掉它：${names}`);
           return;
         }
         await saveProfiles({ models: modelsPayload().filter((entry) => entry.id !== item.id) }, `已删除 ${modelName(item.id)}`);
       }
 
-      // ---------------------------------------------------------------- 角色组合
+      // ---------------------------------------------------------------- 角色配置预设
+
+      function presetRolesOf(item) {
+        const out = {};
+        for (const role of roleLabels.value) out[role.id] = item?.roles?.[role.id] || "";
+        if (!("chat" in out)) out.chat = "";
+        if (!("join_prefilter" in out)) out.join_prefilter = "";
+        return out;
+      }
 
       function openNewPreset() {
         presetModal.open = true;
         presetModal.id = "";
         presetModal.name = "";
-        presetModal.roles = Object.fromEntries(roleLabels.value.map((role) => [role.id, ""]));
+        presetModal.builtin = false;
+        presetModal.roles = presetRolesOf(null);
+        presetModal.downgrade = normalizeDowngrade(null);
         presetModal.note = "";
         presetModal.noteType = "";
       }
@@ -517,7 +501,9 @@
         presetModal.open = true;
         presetModal.id = item.id;
         presetModal.name = item.name || item.id;
-        presetModal.roles = Object.fromEntries(roleLabels.value.map((role) => [role.id, item.roles?.[role.id] || ""]));
+        presetModal.builtin = Boolean(item.builtin || item.id === "default");
+        presetModal.roles = presetRolesOf(item);
+        presetModal.downgrade = normalizeDowngrade(item.downgrade);
         presetModal.note = "";
         presetModal.noteType = "";
       }
@@ -526,13 +512,27 @@
         presetModal.open = true;
         presetModal.id = "";
         presetModal.name = `${item.name || item.id} 副本`;
-        presetModal.roles = Object.fromEntries(roleLabels.value.map((role) => [role.id, item.roles?.[role.id] || ""]));
+        presetModal.builtin = false;
+        presetModal.roles = presetRolesOf(item);
+        presetModal.downgrade = normalizeDowngrade(item.downgrade);
         presetModal.note = "";
         presetModal.noteType = "";
       }
 
+      function setDowngradeEnabled(value) {
+        presetModal.downgrade.enabled = Boolean(value);
+        if (presetModal.downgrade.enabled && Number(presetModal.downgrade.max_turns || 0) < 1) {
+          presetModal.downgrade.max_turns = 1;
+        }
+      }
+
       async function savePreset() {
         if (presetModal.busy) return;
+        if (presetIsBuiltin.value && !String(presetModal.roles.chat || "").trim()) {
+          presetModal.note = "默认角色预设必须指定对话模型";
+          presetModal.noteType = "err";
+          return;
+        }
         presetModal.busy = true;
         presetModal.note = "";
         try {
@@ -540,10 +540,11 @@
             id: presetModal.id,
             name: presetModal.name.trim(),
             roles: { ...presetModal.roles },
+            downgrade: normalizeDowngrade(presetModal.downgrade),
           };
           const ok = await saveProfiles(
             { role_presets: presetsPayload(entry) },
-            presetModal.id ? "角色组合已更新" : "角色组合已添加",
+            presetModal.id ? "角色预设已更新" : "角色预设已添加",
           );
           if (ok) presetModal.open = false;
         } finally {
@@ -551,31 +552,34 @@
         }
       }
 
-      async function activatePreset(item) {
-        if (item.id === activeId.value) return;
-        await saveProfiles({ active: item.id }, `默认组合已改为 ${presetName(item.id)}`);
-      }
-
       async function removePreset(item) {
+        if (!item || item.builtin || item.id === "default") return;
         const nextPresets = presetsPayload().filter((entry) => entry.id !== item.id);
-        // 用到这套组合的群一并解绑：留着一条没有组合的绑定只会让保存校验失败
+        // 用到这套预设的群与单聊一并解绑：留着悬空引用只会让保存校验失败
         const nextBindings = bindings.value
           .filter((binding) => binding.preset !== item.id)
           .map((binding) => ({ group: binding.group, preset: binding.preset }));
-        const patch = { role_presets: nextPresets, bindings: nextBindings };
-        if (activeId.value === item.id) patch.active = "";
-        await saveProfiles(patch, `已删除组合 ${presetName(item.id)}`);
+        const nextDirects = (view.value?.direct_bindings || [])
+          .filter((binding) => binding.preset !== item.id)
+          .map((binding) => ({ user: binding.user, preset: binding.preset }));
+        const patch = {
+          role_presets: nextPresets,
+          bindings: nextBindings,
+          direct_bindings: nextDirects,
+        };
+        if (view.value?.group_default_preset === item.id) patch.group_default_preset = "";
+        if (view.value?.direct_default_preset === item.id) patch.direct_default_preset = "";
+        await saveProfiles(patch, `已删除角色预设 ${presetName(item.id)}`);
       }
 
       return {
         view, loading, error, saving, testResults,
-        models, presets, bindings, activeId, activeName, roleLabels, fields, base,
-        testBase,
-        modelName, presetName, roleLabel, presetGroups, modelOptions, providerLabel, fieldVisible,
+        models, presets, bindings, roleLabels, fields,
+        modelName, presetName, roleLabel, roleModel, downgradeText, providerLabel, fieldVisible,
+        modelChoices, chatOptions, joinOptions, downgradeOptions, presetIsBuiltin,
         modelModal, presetModal, editingMask, editingTitle,
-        openBase,
         openNewModel, openModel, saveModel, testDraft, testSaved, removeModel,
-        openNewPreset, openPreset, copyPreset, savePreset, activatePreset, removePreset,
+        openNewPreset, openPreset, copyPreset, savePreset, removePreset, setDowngradeEnabled,
         load, groupLabel: S.groupLabel,
       };
     },
@@ -583,43 +587,12 @@
       <div class="stack view-scroll">
         <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
 
-        <n-card size="small" class="profile-anchor">
-          <template #header>
-            <div class="row">
-              <span>默认模型配置</span>
-              <n-tag size="tiny" :bordered="false" type="info">兜底默认</n-tag>
-            </div>
-          </template>
-          <template #header-extra>
-            <n-button quaternary size="tiny" :loading="loading" @click="load">刷新</n-button>
-          </template>
-          <div class="profile-grid">
-            <div><span class="muted">模型</span><div class="mono">{{ base.model || '—' }}</div></div>
-            <div><span class="muted">协议</span><div>{{ providerLabel(base.provider) }}</div></div>
-            <div><span class="muted">端点</span><div class="mono truncate" :title="base.base_url">{{ base.base_url || '官方端点' }}</div></div>
-            <div>
-              <span class="muted">密钥</span>
-              <div>
-                <n-tag v-if="base.api_key && base.api_key.set" size="tiny" :bordered="false">已设置 · {{ base.api_key.hint }}</n-tag>
-                <n-tag v-else size="tiny" type="info" :bordered="false">未设置</n-tag>
-              </div>
-            </div>
-          </div>
-          <div v-if="testResults['']" class="probe-line mono">{{ testResults[''] }}</div>
-          <template #action>
-            <div class="row">
-              <n-button size="small" quaternary :loading="testResults[''] === '测试中…'" @click="testBase">测试连接</n-button>
-              <n-button size="small" @click="openBase">编辑</n-button>
-            </div>
-          </template>
-        </n-card>
-
         <div class="stack" style="gap: 10px">
-          <st-section-title title="模型预设">
+          <st-section-title title="模型列表">
             <n-button size="small" type="primary" @click="openNewModel">新建</n-button>
           </st-section-title>
 
-          <div v-if="!models.length" class="empty-line">还没有模型预设。</div>
+          <div v-if="!models.length" class="empty-line">还没有模型。</div>
           <div v-else class="profile-cards">
             <n-card v-for="item in models" :key="item.id" size="small">
               <template #header>
@@ -639,7 +612,7 @@
                   <span class="muted">密钥</span>
                   <div>
                     <n-tag v-if="item.api_key && item.api_key.set" size="tiny" :bordered="false">已设置 · {{ item.api_key.hint }}</n-tag>
-                    <n-tag v-else size="tiny" type="info" :bordered="false">复用默认 key</n-tag>
+                    <n-tag v-else size="tiny" type="warning" :bordered="false">未设置</n-tag>
                   </div>
                 </div>
               </div>
@@ -650,9 +623,9 @@
                   <n-button size="small" @click="openModel(item)">编辑</n-button>
                   <n-popconfirm @positive-click="removeModel(item)">
                     <template #trigger>
-                      <n-button size="small" quaternary type="error">删除</n-button>
+                      <n-button size="small" quaternary type="error" :disabled="(item.used_by || []).length > 0">删除</n-button>
                     </template>
-                    删除这套模型预设？还在被组合引用时不会删。
+                    删除这套模型？被角色预设引用时不可删除。
                   </n-popconfirm>
                 </div>
               </template>
@@ -665,15 +638,18 @@
             <n-button size="small" type="primary" @click="openNewPreset">新建</n-button>
           </st-section-title>
 
-          <div v-if="!presets.length" class="empty-line">还没有角色组合。</div>
+          <div v-if="!presets.length" class="empty-line">还没有角色预设。</div>
           <div v-else class="profile-cards">
             <n-card v-for="item in presets" :key="item.id" size="small">
               <template #header>
-                <div class="row">
+                <div class="row row-wrap">
                   <span style="font-weight: 620">{{ item.name || item.id }}</span>
-                  <n-tag v-if="item.id === activeId" size="tiny" type="success" :bordered="false">默认</n-tag>
-                  <n-tag v-if="presetGroups(item.id)" size="tiny" :bordered="false">
-                    {{ presetGroups(item.id) }} 群
+                  <n-tag v-if="item.builtin || item.id === 'default'" size="tiny" :bordered="false">默认 · 不可删除</n-tag>
+                  <n-tag v-if="(item.groups || []).length" size="tiny" :bordered="false">
+                    {{ (item.groups || []).length }} 群
+                  </n-tag>
+                  <n-tag v-if="(item.directs || []).length" size="tiny" :bordered="false">
+                    {{ (item.directs || []).length }} 单聊
                   </n-tag>
                 </div>
               </template>
@@ -681,21 +657,28 @@
                 <span class="muted mono" style="font-size: 11px">{{ item.id }}</span>
               </template>
               <div class="role-map-list">
-                <div v-for="role in roleLabels" :key="role.id" class="role-map-row">
-                  <span class="muted">{{ role.label }}</span>
-                  <span class="mono">{{ modelName(item.roles[role.id]) }}</span>
+                <div class="role-map-row">
+                  <span class="muted">对话模型</span>
+                  <span class="mono">{{ roleModel(item, 'chat') }}</span>
+                </div>
+                <div class="role-map-row">
+                  <span class="muted">接话筛选模型 <span style="font-size: 11px">仅群聊</span></span>
+                  <span class="mono">{{ roleModel(item, 'join_prefilter') }}</span>
+                </div>
+                <div class="role-map-row">
+                  <span class="muted">超量降级</span>
+                  <span class="mono">{{ downgradeText(item) }}</span>
                 </div>
               </div>
               <template #action>
                 <div class="row row-wrap">
-                  <n-button size="small" quaternary :disabled="item.id === activeId" @click="activatePreset(item)">设为默认</n-button>
                   <n-button size="small" @click="openPreset(item)">编辑</n-button>
                   <n-button size="small" quaternary @click="copyPreset(item)">复制</n-button>
-                  <n-popconfirm @positive-click="removePreset(item)">
+                  <n-popconfirm v-if="!(item.builtin || item.id === 'default')" @positive-click="removePreset(item)">
                     <template #trigger>
                       <n-button size="small" quaternary type="error">删除</n-button>
                     </template>
-                    删除这套组合？绑了它的群会一并解绑；它是默认组合时改回默认模型。
+                    删除这套角色预设？绑定它的群与单聊会回落到默认角色预设。
                   </n-popconfirm>
                 </div>
               </template>
@@ -710,7 +693,7 @@
           style="width: min(780px, 94vw)"
         >
           <n-form label-placement="top">
-            <n-form-item v-if="!modelModal.isBase" label="名称">
+            <n-form-item label="名称">
               <n-input v-model:value="modelModal.name" placeholder="例如：主力模型 / 便宜模型" maxlength="40" />
             </n-form-item>
             <div class="field-grid">
@@ -746,12 +729,11 @@
                   v-model:value="modelModal.apiKey"
                   type="password"
                   show-password-on="click"
-                  :placeholder="editingMask.set ? '留空表示不修改' : (modelModal.isBase ? '必填' : '未设置（复用顶层 key）')"
+                  :placeholder="editingMask.set ? '留空表示不修改' : '必填'"
                   :disabled="modelModal.clearKey"
                   style="flex: 1"
                 />
                 <n-button
-                  v-if="!modelModal.isBase"
                   size="small"
                   tertiary
                   @click="modelModal.clearKey = !modelModal.clearKey; modelModal.apiKey = ''"
@@ -759,9 +741,9 @@
                   {{ modelModal.clearKey ? '取消清除' : '清除' }}
                 </n-button>
               </div>
-              <n-tag v-if="modelModal.clearKey" size="tiny" type="warning" :bordered="false">保存后清空，改用顶层 key</n-tag>
+              <n-tag v-if="modelModal.clearKey" size="tiny" type="warning" :bordered="false">保存后清空</n-tag>
               <n-tag v-else-if="editingMask.set" size="tiny" :bordered="false">已设置 · {{ editingMask.hint }}</n-tag>
-              <n-tag v-else-if="modelModal.isBase" size="tiny" type="warning" :bordered="false">默认模型必须有自己的密钥</n-tag>
+              <n-tag v-else size="tiny" type="warning" :bordered="false">必填</n-tag>
             </div>
           </n-form>
 
@@ -781,20 +763,49 @@
         <n-modal
           v-model:show="presetModal.open"
           preset="card"
-          :title="presetModal.id ? '编辑角色组合' : '新建角色组合'"
+          :title="presetModal.id ? '编辑角色预设' : '新建角色预设'"
           style="width: min(640px, 94vw)"
         >
           <n-form label-placement="top">
             <n-form-item label="名称">
-              <n-input v-model:value="presetModal.name" placeholder="例如：Gemini 对话 + DeepSeek 后台" maxlength="40" />
+              <n-input v-model:value="presetModal.name" placeholder="例如：主对话" maxlength="40" />
             </n-form-item>
-            <n-form-item v-for="role in roleLabels" :key="role.id" :label="role.label">
+            <n-form-item label="对话模型">
               <n-select
-                :value="presetModal.roles[role.id] || ''"
-                :options="modelOptions"
-                @update:value="(value) => (presetModal.roles[role.id] = value)"
+                :value="presetModal.roles.chat || ''"
+                :options="chatOptions"
+                @update:value="(value) => (presetModal.roles.chat = value)"
               />
             </n-form-item>
+            <n-form-item label="接话筛选模型" feedback="仅群聊">
+              <n-select
+                :value="presetModal.roles.join_prefilter || ''"
+                :options="joinOptions"
+                @update:value="(value) => (presetModal.roles.join_prefilter = value)"
+              />
+            </n-form-item>
+            <n-form-item label="超量降级">
+              <n-switch :value="Boolean(presetModal.downgrade.enabled)" @update:value="setDowngradeEnabled" />
+            </n-form-item>
+            <template v-if="presetModal.downgrade.enabled">
+              <n-form-item label="超量对话数量">
+                <n-input-number
+                  :value="presetModal.downgrade.max_turns"
+                  :min="1"
+                  :precision="0"
+                  :show-button="false"
+                  style="width: 100%"
+                  @update:value="(value) => { if (value !== null) presetModal.downgrade.max_turns = value; }"
+                />
+              </n-form-item>
+              <n-form-item label="超量降级模型">
+                <n-select
+                  :value="presetModal.downgrade.model || ''"
+                  :options="downgradeOptions"
+                  @update:value="(value) => (presetModal.downgrade.model = value)"
+                />
+              </n-form-item>
+            </template>
           </n-form>
 
           <div v-if="presetModal.note" class="probe-line" :class="presetModal.noteType" style="margin-top: 12px">{{ presetModal.note }}</div>

@@ -44,10 +44,14 @@ from stellar.config import (
     Blocklist,
     GroupConfigStore,
     LLMConfig,
+    ProfilesSection,
     Settings,
     check_config,
+    fold_profiles,
 )
 from stellar.config.models import (
+    DEFAULT_PRESET_ID,
+    DEFAULT_PRESET_NAME,
     ServerConfig,
     WebUIConfig,
 )
@@ -57,6 +61,9 @@ from stellar.core.chatlog import ChatLog
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger
 from stellar.webui.chat_image import fetch_image
+from stellar.webui.directs_api import (
+    _DirectsStateMixin,
+)
 from stellar.webui.groups_api import (
     _ambient_from_raw as _ambient_from_raw,
 )
@@ -145,9 +152,10 @@ _PATH_RE = re.compile(
     r"secrets\.[\w]+|webui\.[\w]+|[\w]+\.[\w]+"
     r"|mcp\.servers\[\d+\]\.[\w]+"
     r"|profiles\.items\[\d+\]\.(?:id|name|llm\.[\w]+)"
-    r"|profiles\.role_presets\[\d+\]\.(?:id|name|roles\.[\w]+)"
-    r"|profiles\.active"
+    r"|profiles\.role_presets\[(?:\d+|default)\]\.(?:id|name|roles\.[\w]+|downgrade\.[\w]+)"
+    r"|profiles\.(?:active|group_default_preset|direct_default_preset)"
     r"|profiles\.bindings\[\d+\]\.(?:group|preset)"
+    r"|profiles\.direct_bindings\[\d+\]\.(?:user|preset)"
     r")$"
 )
 _LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -162,6 +170,12 @@ _POST_ROUTES = (
     "/api/groups/delete",
     "/api/groups/blocked",
     "/api/groups/chat/clear",
+    "/api/directs/meta",
+    "/api/directs/config",
+    "/api/directs/chat/clear",
+    "/api/directs/session/reset",
+    "/api/directs/delete",
+    "/api/quota/reset",
     "/api/records/clear",
     "/api/kb/reset",
     "/api/style/reset",
@@ -182,12 +196,13 @@ _POST_ROUTES = (
 # 模型配置整段重写时的段落标题（段已存在时保留原注释，不会重复追加）
 _PROFILES_HEADER = """\
 # ----------------------------------------------------------------------------
-# 模型配置（由控制台维护）：模型预设 + 角色配置预设 + 群绑定
+# 模型配置（由控制台维护）：模型预设 + 角色预设 + 群/私聊绑定
 #   items[]          模型预设：provider / model / key / 温度 / 思考档位
-#   role_presets[]   角色配置预设：一套「模型组合」，每个角色指向一个模型预设
-#   active           进程生效的组合；留空 = 上面的 llm 段
-#   bindings[].preset  群绑哪一套角色组合；调用失败由链尾的默认模型接手
-#   在控制台「模型配置 / 群聊管理」页保存会重写本段，段外内容不受影响
+#   role_presets[]   角色预设：模型组合 + 每日轮数降级；default 为内置默认预设
+#   group_default_preset / direct_default_preset  各类会话的默认角色预设
+#   bindings[].preset        群绑定哪套角色预设
+#   direct_bindings[].preset 私聊用户绑定哪套角色预设
+#   在控制台「模型配置 / 群聊管理 / 单聊管理」页保存会重写本段，段外内容不受影响
 # ----------------------------------------------------------------------------"""
 
 # 模型配置弹窗提交的模型字段（其余手写字段按 id 合并保留）
@@ -199,10 +214,21 @@ secrets:
   qq_appid: ""
   qq_client_secret: ""
 
-llm:
-  provider: openai
-  api_key: ""
-  model: ""
+profiles:
+  items:
+    - id: main
+      name: 默认模型
+      llm:
+        provider: openai
+        api_key: ""
+        model: ""
+  role_presets:
+    - id: default
+      name: 默认角色预设
+      roles:
+        chat: main
+  bindings: []
+  direct_bindings: []
 
 mcp:
   servers:
@@ -535,7 +561,7 @@ class StickerSource:
 
 
 @dataclass
-class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsStateMixin):
+class _State(_GroupsStateMixin, _DirectsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsStateMixin):
     """控制台共享的可变状态（写盘用锁串行，避免两次保存互相覆盖）。"""
 
     config_path: Path
@@ -561,6 +587,16 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
     group_directory: Any | None = None
     # 分群接话覆盖：与运行期共用的同一份 store，写盘后立即影响判定。
     group_config: GroupConfigStore | None = None
+    # 私聊目录与覆盖：与运行期共用同一份实例，控制台保存后立即影响判定。
+    direct_registry: Any | None = None
+    direct_config: Any | None = None
+    # 每日轮次配额：与路由层共用，控制台展示并可重置。
+    quota: Any | None = None
+    # 装配后的 AgentPool：优先由它给出配额与生效模型快照。
+    agents: Any | None = None
+    # 私聊会话记忆与按钮票据：控制台可查看/重置。
+    memory: Any | None = None
+    tickets: Any | None = None
     # 分群观察期状态（由 AmbientWatcher.observe_status 注入）
     observe_status: Callable[[str], dict[str, Any]] | None = None
     # 分群屏蔽名单：与网关、主链路共用同一个实例
@@ -622,6 +658,117 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
         with self.lock:
             self._parsed_cache = (key, parsed, err) if key is not None else None
         return parsed, err
+
+    def _quota_status_for(self, channel: str, scope_id: str) -> dict[str, Any]:
+        """某会话当天的配额与生效模型快照；装配后优先委托给 AgentPool。"""
+        agents = self.agents
+        delegate = getattr(agents, "quota_status", None)
+        if callable(delegate):
+            try:
+                result = delegate(channel, scope_id)
+                if isinstance(result, dict):
+                    return result
+            except Exception as exc:
+                _log.debug(f"quota status delegate failed err={type(exc).__name__}: {exc}")
+
+        raw, _ = self._read_parsed()
+        folded = fold_profiles(raw.get("profiles"), raw.get("llm"))
+        try:
+            section = ProfilesSection.model_validate(folded)
+        except Exception:
+            section = ProfilesSection()
+        preset = section.effective_preset(channel, scope_id)
+        default = section.default_preset()
+        downgrade = preset.downgrade if preset is not None else None
+        enabled = bool(downgrade.enabled) if downgrade is not None else False
+        model = downgrade.model if downgrade is not None else ""
+        max_turns = downgrade.max_turns if downgrade is not None else 0
+
+        used = 0
+        day = ""
+        downgraded = False
+        quota = self.quota
+        status_fn = getattr(quota, "status", None)
+        if callable(status_fn):
+            try:
+                status = status_fn(
+                    channel,
+                    scope_id,
+                    enabled=enabled,
+                    model=model,
+                    max_turns=max_turns,
+                )
+                used = int(getattr(status, "used", 0) or 0)
+                day = str(getattr(status, "day", "") or "")
+                downgraded = bool(getattr(status, "downgraded", False))
+            except Exception as exc:
+                _log.debug(f"quota status failed err={type(exc).__name__}: {exc}")
+        else:
+            count_fn = getattr(quota, "count", None)
+            if callable(count_fn):
+                try:
+                    used = int(count_fn(channel, scope_id) or 0)
+                except Exception:
+                    used = 0
+            downgraded = bool(enabled and model and max_turns > 0 and used >= max_turns)
+
+        if downgraded and model:
+            active_model = model
+        elif preset is not None:
+            active_model = preset.roles.chat
+        elif default is not None:
+            active_model = default.roles.chat
+        else:
+            active_model = ""
+        if not active_model and model:
+            active_model = model
+
+        def _profile_name(profile_id: str) -> str:
+            if not profile_id:
+                return ""
+            item = section.find(profile_id)
+            return (item.name or item.id) if item is not None else profile_id
+
+        return {
+            "used": used,
+            "max_turns": int(max_turns),
+            "enabled": enabled,
+            "downgraded": bool(downgraded),
+            "day": day,
+            "model": model,
+            "model_name": _profile_name(model),
+            "preset_id": preset.id if preset is not None else DEFAULT_PRESET_ID,
+            "preset_name": (preset.name or preset.id) if preset is not None else DEFAULT_PRESET_NAME,
+            "active_model": active_model,
+            "active_model_name": _profile_name(active_model),
+        }
+
+    def reset_quota(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """重置某个群/私聊用户当天的已用轮数。"""
+        channel = str(payload.get("channel") or "").strip()
+        scope_id = str(payload.get("id") or payload.get("scope_id") or "").strip()
+        if channel not in ("group", "direct"):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "channel 只能是 group 或 direct"}
+        if not scope_id:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少会话标识"}
+        quota = self.quota
+        reset_fn = getattr(quota, "reset", None)
+        if quota is None or not callable(reset_fn):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "message": "配额记录未就绪（救援模式）"}
+        try:
+            previous = int(reset_fn(channel, scope_id) or 0)
+        except Exception as exc:
+            _log.warning(f"quota reset failed channel={channel} err={type(exc).__name__}: {exc}")
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"重置配额失败：{type(exc).__name__}"}
+        _log.info(f"quota reset channel={channel} previous={previous}")
+        return HTTPStatus.OK, {
+            "ok": True,
+            "channel": channel,
+            "id": scope_id,
+            "previous": previous,
+            "quota": self._quota_status_for(channel, scope_id),
+        }
+
     def snapshot(self) -> dict[str, Any]:
         """一次给全界面需要的东西：字段表、当前值、掩码、启动问题。"""
         text, meta = self.read_text()
@@ -1425,6 +1572,28 @@ class _Handler(BaseHTTPRequestHandler):
             self._sticker_binary(route[len("/api/stickers/file/") :])
         elif route == "/api/profiles":
             self._json(HTTPStatus.OK, self.state.profiles_view())
+        elif route == "/api/directs":
+            account = (query.get("account") or [""])[0]
+            self._json(HTTPStatus.OK, self.state.directs_view(account))
+        elif route == "/api/directs/detail":
+            user = (query.get("user") or query.get("user_id") or [""])[0]
+            account = (query.get("account") or [""])[0]
+            status, body = self.state.direct_detail(user, account)
+            self._json(status, body)
+        elif route == "/api/directs/chat":
+            user = (query.get("user") or query.get("user_id") or [""])[0]
+            account = (query.get("account") or [""])[0]
+            status, body = self.state.direct_chat(
+                user,
+                account,
+                limit=_int_param(query, "limit", 80, 1, 200),
+                before=_int_param(query, "before", 0, 0, 2**31) or None,
+                after=_int_param(query, "after", 0, 0, 2**31) or None,
+            )
+            self._json(status, body)
+        elif route == "/api/directs/session":
+            user = (query.get("user") or query.get("user_id") or [""])[0]
+            self._json(HTTPStatus.OK, self.state.direct_session(user))
         elif route == "/api/groups":
             account = (query.get("account") or [""])[0]
             self._json(HTTPStatus.OK, self.state.groups_view(account))
@@ -1545,6 +1714,30 @@ class _Handler(BaseHTTPRequestHandler):
             status, body = self.state.clear_group_chat(payload)
             self._json(status, body)
             return
+        if route == "/api/directs/meta":
+            status, body = self.state.save_direct_meta(payload)
+            self._json(status, body)
+            return
+        if route == "/api/directs/config":
+            status, body = self.state.save_direct_config(payload)
+            self._json(status, body)
+            return
+        if route == "/api/directs/chat/clear":
+            status, body = self.state.clear_direct_chat(payload)
+            self._json(status, body)
+            return
+        if route == "/api/directs/session/reset":
+            status, body = self.state.reset_direct_session(payload)
+            self._json(status, body)
+            return
+        if route == "/api/directs/delete":
+            status, body = self.state.delete_direct(payload)
+            self._json(status, body)
+            return
+        if route == "/api/quota/reset":
+            status, body = self.state.reset_quota(payload)
+            self._json(status, body)
+            return
         if route == "/api/profiles/save":
             status, body = self.state.save_profiles(payload)
             self._json(status, body)
@@ -1663,6 +1856,25 @@ class ConsoleHandle:
         """注入分群配置 store：与运行期共用同一实例，写盘即生效。"""
         self.server.state.group_config = store  # type: ignore[attr-defined]
 
+    def attach_direct_state(
+        self,
+        *,
+        direct_registry: Any | None = None,
+        direct_config: Any | None = None,
+        quota: Any | None = None,
+        agents: Any | None = None,
+        memory: Any | None = None,
+        tickets: Any | None = None,
+    ) -> None:
+        """注入私聊管理、配额、会话与票据的运行时实例（装配完成后才有）。"""
+        state = self.server.state  # type: ignore[attr-defined]
+        state.direct_registry = direct_registry
+        state.direct_config = direct_config
+        state.quota = quota
+        state.agents = agents
+        state.memory = memory
+        state.tickets = tickets
+
     def attach_chatlog(self, log: ChatLog | None) -> None:
         """注入聊天记录：网关与回复通道写的是同一份内存，控制台只读。"""
         self.server.state.chatlog = log  # type: ignore[attr-defined]
@@ -1710,6 +1922,12 @@ def start_console(
     config_path: str = DEFAULT_CONFIG_PATH,
     journal: ReplyJournal | None = None,
     billing: BillingStore | None = None,
+    direct_registry: Any | None = None,
+    direct_config: Any | None = None,
+    quota: Any | None = None,
+    agents: Any | None = None,
+    memory: Any | None = None,
+    tickets: Any | None = None,
 ) -> ConsoleHandle | None:
     """启动配置控制台（后台线程）。失败只 warn，绝不影响机器人本体。
 
@@ -1730,6 +1948,12 @@ def start_console(
         backup_dir=_backup_dir(cfg.backup_dir),
         journal=journal,
         billing=billing,
+        direct_registry=direct_registry,
+        direct_config=direct_config,
+        quota=quota,
+        agents=agents,
+        memory=memory,
+        tickets=tickets,
     )
     try:
         handle = _build(state, cfg.host.strip(), cfg.port, cfg.token.strip())

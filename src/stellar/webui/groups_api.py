@@ -15,6 +15,8 @@ from stellar.config import (
     fold_profiles,
 )
 from stellar.config.models import (
+    DEFAULT_PRESET_ID,
+    DEFAULT_PRESET_NAME,
     AmbientConfig,
     BehaviorConfig,
     overridable_fields,
@@ -65,6 +67,17 @@ def _behavior_from_raw(raw: dict[str, Any]) -> BehaviorConfig:
         except ValidationError:
             sections[name] = model()
     return BehaviorConfig(**sections)
+
+
+def _preset_display_name(profile: dict[str, Any], preset_id: str, default_key: str) -> str:
+    """预设显示名：空绑定回落到类型默认预设的名字（绝不显示成「默认模型」）。"""
+    names = {item["id"]: item["name"] for item in profile.get("presets", [])}
+    if preset_id:
+        return names.get(preset_id, preset_id)
+    fallback = str(profile.get(default_key) or "") or DEFAULT_PRESET_ID
+    if fallback in names:
+        return names[fallback]
+    return DEFAULT_PRESET_NAME if fallback == DEFAULT_PRESET_ID else fallback
 
 
 def _overridable_dump(behavior: BehaviorConfig) -> dict[str, dict[str, Any]]:
@@ -182,18 +195,35 @@ class _GroupsStateMixin:
         """群聊页共用的「模型配置」视图：组合表与当前绑定。"""
         raw, _err = self._read_parsed()
         block = raw.get("profiles")
-        folded = fold_profiles(block if isinstance(block, dict) else {})
-        presets = [
-            {"id": str(entry.get("id") or ""), "name": str(entry.get("name") or entry.get("id") or "")}
-            for entry in folded["role_presets"]
-            if isinstance(entry, dict) and str(entry.get("id") or "").strip()
-        ]
+        folded = fold_profiles(block if isinstance(block, dict) else {}, raw.get("llm"))
+        presets = []
+        for entry in folded["role_presets"]:
+            if not isinstance(entry, dict):
+                continue
+            preset_id = str(entry.get("id") or "").strip()
+            if not preset_id:
+                continue
+            name = str(entry.get("name") or "").strip() or (
+                DEFAULT_PRESET_NAME if preset_id == DEFAULT_PRESET_ID else preset_id
+            )
+            presets.append({"id": preset_id, "name": name})
         bindings = {
             str(entry.get("group") or "").strip(): str(entry.get("preset") or "").strip()
             for entry in folded["bindings"]
             if isinstance(entry, dict) and str(entry.get("group") or "").strip()
         }
-        return {"presets": presets, "bindings": bindings, "active": str(folded.get("active") or "")}
+        group_default = str(folded.get("group_default_preset") or "").strip()
+        return {"presets": presets, "bindings": bindings, "group_default_preset": group_default}
+
+    def _group_quota(self, group_id: str) -> dict[str, Any]:
+        fn = getattr(self, "_quota_status_for", None)
+        if not callable(fn):
+            return {}
+        try:
+            data = fn("group", group_id)
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
 
     def groups_view(self, account: str = "") -> dict[str, Any]:
         """群聊管理页：群列表 + 模型组合 + 接话字段表（可按账号切换展示的群）。"""
@@ -226,7 +256,6 @@ class _GroupsStateMixin:
             # 只在聊天记录里出现过的群也要列出来，否则那个聊天窗口没有入口
             ids |= set(self.chatlog.groups())
 
-        preset_names = {item["id"]: item["name"] for item in profile["presets"]}
         groups: list[dict[str, Any]] = []
         for group_id in ids:
             owner = self._group_account(group_id)
@@ -249,10 +278,11 @@ class _GroupsStateMixin:
                     "notes": int(kb_item.get("note_count") or 0),
                     "long_term": int(kb_item.get("long_term_count") or 0),
                     "preset": preset,
-                    "preset_name": preset_names.get(preset, preset) or "默认模型",
+                    "preset_name": _preset_display_name(profile, preset, "group_default_preset"),
                     "override_count": override_count,
                     "blocked_count": len(block_store.users(group_id)) if block_store is not None else 0,
                     "observing": self._group_observe_status(group_id),
+                    "quota": self._group_quota(group_id),
                     "account": owner,
                 }
             )
@@ -271,7 +301,8 @@ class _GroupsStateMixin:
             "accounts": accounts,
             "account": selected_account,
             "presets": profile["presets"],
-            "active": profile["active"],
+            "active": profile["group_default_preset"],
+            "group_default_preset": profile["group_default_preset"],
             "bindings": [{"group": group, "preset": preset} for group, preset in profile["bindings"].items()],
             "ambient": {
                 "global": ambient.model_dump(),
@@ -388,7 +419,6 @@ class _GroupsStateMixin:
 
         profile = self._group_profile()
         preset = profile["bindings"].get(target, "")
-        preset_names = {item["id"]: item["name"] for item in profile["presets"]}
 
         info: dict[str, Any] = {}
         info_error = "群信息解析不可用（控制台未连上机器人）"
@@ -469,9 +499,11 @@ class _GroupsStateMixin:
             "info_error": info_error,
             "in_group": in_group,
             "preset": preset,
-            "preset_name": preset_names.get(preset, preset) or "默认模型",
+            "preset_name": _preset_display_name(profile, preset, "group_default_preset"),
             "presets": profile["presets"],
-            "active": profile["active"],
+            "active": profile["group_default_preset"],
+            "group_default_preset": profile["group_default_preset"],
+            "quota": self._group_quota(target),
             "version": version,
             "overrides": overrides,
             "section_overrides": section_overrides,

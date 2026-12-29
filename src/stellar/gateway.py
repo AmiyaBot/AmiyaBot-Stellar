@@ -20,6 +20,8 @@ from amiyabot.adapters.tencent.qqGroup.builder import QQGroupChainBuilderOptions
 from amiyabot.builtin.message import Message
 
 from stellar.config import AmbientConfig, BehaviorConfig, Blocklist, BotAccount, Settings
+from stellar.config.directusers import DirectRegistry
+from stellar.config.groupconfig import DirectConfigStore
 from stellar.conversation.ambient import AmbientWatcher
 from stellar.conversation.at import downgrade_at_other_bot, has_unmatched_at_mark, mentions_other_bot
 from stellar.conversation.chat_channel import ChatLogChannel
@@ -40,6 +42,7 @@ from stellar.conversation.tickets import (
 )
 from stellar.conversation.trigger import (
     TRIGGER_AMBIENT,
+    TRIGGER_DIRECT,
     TRIGGER_IGNORE,
     TRIGGER_MENTION,
     Trigger,
@@ -85,6 +88,8 @@ class QQBotGateway:
         account: BotAccount | None = None,
         channel: object | None = None,
         group_map: AccountGroupMap | None = None,
+        direct_registry: DirectRegistry | None = None,
+        direct_config: DirectConfigStore | None = None,
     ) -> None:
         self._settings = settings
         # 一个 gateway 只服务一个账号：连接凭据、键盘 appid、引用账本与群归属都按它隔离
@@ -108,6 +113,11 @@ class QQBotGateway:
         # 分群配置：触发判定前按群解析一次快照，并覆盖名称/前缀/熔断/按钮权限
         self._ambient_cfg_of = ambient_cfg_of
         self._group_cfg_of = group_cfg_of
+        # 私聊用户目录与覆盖：准入判断、目录 touch、按用户配置解析共用同一份实例
+        self.direct_registry = direct_registry
+        self._direct_registry = direct_registry
+        self.direct_config = direct_config
+        self._direct_config = direct_config
         # 分群屏蔽名单：drop 在网关直接丢弃，ignore 只进上下文、不进回复
         self._blocklist = blocklist
         # 聊天记录：控制台「群聊管理 → 聊天记录」读的就是这份内存
@@ -133,6 +143,8 @@ class QQBotGateway:
         account: BotAccount | None = None,
         channel: object | None = None,
         group_map: AccountGroupMap | None = None,
+        direct_registry: DirectRegistry | None = None,
+        direct_config: DirectConfigStore | None = None,
     ) -> QQBotGateway:
         """装配 ``qq_global`` 适配器并注册消息处理器（多账号时每个账号各建一个）。"""
         gateway = cls(
@@ -150,6 +162,8 @@ class QQBotGateway:
             account=account,
             channel=channel,
             group_map=group_map,
+            direct_registry=direct_registry,
+            direct_config=direct_config,
         )
         gateway._create_bot()
         return gateway
@@ -176,6 +190,43 @@ class QQBotGateway:
             _log.debug(f"group behavior cfg failed err={type(exc).__name__}: {exc}")
             return None
 
+    def _direct_snap_for(self, user_id: str) -> BehaviorConfig | None:
+        store = self.direct_config if self.direct_config is not None else self._direct_config
+        if store is None or not user_id:
+            return None
+        try:
+            return store.resolve(user_id)
+        except Exception as exc:  # 覆盖文件异常时不阻断消息处理
+            _log.debug(f"direct behavior cfg failed err={type(exc).__name__}: {exc}")
+            return None
+
+    def _allow_direct(self, user_id: str, *, account_id: str = "", nickname: str = "") -> bool:
+        """私聊门禁：先记目录，再按全局开关与用户名单决定放不放行。"""
+        user = str(user_id or "").strip()
+        if not user:
+            return False
+        registry = self._direct_registry
+        if registry is not None:
+            try:
+                registry.touch(user, account_id=account_id, nickname=nickname)
+            except Exception as exc:  # 目录写盘失败不阻断消息处理
+                _log.warning(f"direct registry touch failed err={type(exc).__name__}: {exc}")
+        cfg = self._settings.behavior.direct
+        gate_log = get_logger(stage="direct_gate")
+        if not cfg.enabled:
+            gate_log.info(f"direct chat disabled user={user}")
+            return False
+        if registry is not None:
+            try:
+                allowed = registry.is_allowed(user, enabled=cfg.enabled, access_mode=cfg.access_mode)
+            except Exception as exc:  # 名单读取失败按允许处理，别把所有人都静音
+                _log.warning(f"direct access check failed err={type(exc).__name__}: {exc}")
+                allowed = True
+            if not allowed:
+                gate_log.info(f"direct access denied user={user} mode={cfg.access_mode}")
+                return False
+        return True
+
     def _bot_at_name(self, group_id: str) -> str:
         """该群生效的机器人显示名（与 ChatLogChannel 写发言名用的是同一份配置）。"""
         cfg = None
@@ -195,7 +246,17 @@ class QQBotGateway:
         名字，聊天窗口里就会出现「@别人显示、@机器人不显示」。
         """
         log = self._chatlog
-        if log is None or ctx.channel != "group" or not ctx.channel_id:
+        if log is None:
+            return
+        if ctx.channel == "group":
+            if not ctx.channel_id:
+                return
+            channel, target = "group", ctx.channel_id
+        elif ctx.channel == "direct":
+            if not ctx.user_id or not self._settings.behavior.direct.record_chat:
+                return
+            channel, target = "direct", ctx.user_id
+        else:
             return
         try:
             # 占位标记（只 @ 不说话 / 纯语音 / 纯表情）是写给模型看的，不是用户打的字：
@@ -205,7 +266,7 @@ class QQBotGateway:
             # 拆成条目后前端画卡片 + 弹窗
             forward = parse_forward(body)
             log.append(
-                ctx.channel_id,
+                target,
                 ROLE_USER,
                 text="" if forward else body,
                 forward=forward,
@@ -215,7 +276,7 @@ class QQBotGateway:
                 voice=ctx.has_voice,
                 admin=ctx.is_admin,
                 at=ctx.at_target,
-                at_bot=self._bot_at_name(ctx.channel_id) if at_bot else "",
+                at_bot=self._bot_at_name(ctx.channel_id) if at_bot and channel == "group" else "",
                 account_id=self._account.id,
                 account_name=self._account.name,
                 # 引用块与 @ 是正文之外的独立字段，不带上聊天窗口就只剩一句裸话
@@ -227,6 +288,7 @@ class QQBotGateway:
                 }
                 if ctx.has_quoted
                 else None,
+                channel=channel,
             )
         except Exception as exc:  # 记录是旁路
             _log.debug(f"chat record failed err={type(exc).__name__}: {exc}")
@@ -295,6 +357,13 @@ class QQBotGateway:
             return str(getattr(data, "channel_openid", "") or getattr(data, "channel_id", "") or "")
 
         def _msg_cfgs(data: Message):
+            if bool(getattr(data, "is_direct", False)):
+                user_id = str(getattr(data, "user_id", "") or "").strip()
+                if user_id:
+                    direct_snap = self._direct_snap_for(user_id)
+                    if direct_snap is not None:
+                        return direct_snap.bot, self._settings.behavior.ambient
+                return bot_cfg, ambient_cfg
             group = _group_of_msg(data)
             snap = self._snap_for(group) if group else None
             if snap is not None:
@@ -355,18 +424,25 @@ class QQBotGateway:
             # 却可能根本没被平台标上，只能靠「同一人连续点名且无人插话」认出来。
             # 自己的消息不参与：否则每次回复都会把计数重置掉，熔断等于没有。
             if not bool(getattr(data, "is_self", False)):
+                is_direct = bool(getattr(data, "is_direct", False))
+                user_id = str(getattr(data, "user_id", "") or "")
+                channel_key = (
+                    f"direct:{user_id.strip()}"
+                    if is_direct
+                    else str(getattr(data, "channel_id", "") or "")
+                )
                 blocked = self._loop_guard.check(
-                    str(getattr(data, "channel_id", "") or ""),
-                    str(getattr(data, "user_id", "") or ""),
+                    channel_key,
+                    user_id,
                     str(getattr(data, "message_id", "") or ""),
-                    addressed=trigger == TRIGGER_MENTION,
+                    addressed=trigger in (TRIGGER_MENTION, TRIGGER_DIRECT),
                     now=time.monotonic(),
                     limit=msg_bot_cfg.loop_guard_limit,
                 )
                 if blocked:
                     _log.warning(
-                        f"loop guard tripped, staying silent channel={getattr(data, 'channel_id', '') or '-'} "
-                        f"user={getattr(data, 'user_id', '')} msg={getattr(data, 'message_id', '')}"
+                        f"loop guard tripped, staying silent channel={channel_key or '-'} "
+                        f"user={user_id} msg={getattr(data, 'message_id', '')}"
                     )
                     return TRIGGER_IGNORE
 
@@ -398,7 +474,15 @@ class QQBotGateway:
                 return None
             context.account_id = account.id
             context.account_name = account.name
-            self._bind_group(context.channel_id)
+            if context.channel == "direct" and context.user_id:
+                if not self._allow_direct(
+                    context.user_id,
+                    account_id=context.account_id,
+                    nickname=context.nickname,
+                ):
+                    return None
+            if context.channel == "group":
+                self._bind_group(context.channel_id)
 
             # 屏蔽用户：drop 连上下文都不留；ignore 只记上下文，不学、不评、不回。
             # 放在采样之前，否则被屏蔽的人照样能塑造群风格与群记忆。
@@ -449,13 +533,13 @@ class QQBotGateway:
                     _log.warning(f"sticker observe failed err={type(exc).__name__}: {exc}")
             if trigger == TRIGGER_AMBIENT:
                 # 旁听：只入缓冲 + 重置该群的评估计时器，不产生任何 LLM 调用
-                if watcher is not None:
+                if watcher is not None and context.channel == "group":
                     watcher.observe(context.channel_id, context)
                 return None
             # 被点名的消息也要进缓冲：否则下一次别人问「那刚才那个呢」，
             # 记录里只剩机器人的回答，没有引发回答的那个问题，上下文是断的。
             # 用 remember 而不是 observe——它不重置 debounce，也不进参与率分母。
-            if watcher is not None:
+            if watcher is not None and context.channel == "group":
                 watcher.remember(context.channel_id, context)
             await pipeline.handle(context)
             return None
@@ -493,7 +577,13 @@ class QQBotGateway:
                     )
 
             session_key = interaction_session_key(click)
-            snap = self._snap_for(click.channel_id) if click.channel == "group" and click.channel_id else None
+            snap: BehaviorConfig | None = None
+            if click.channel == "group" and click.channel_id:
+                snap = self._snap_for(click.channel_id)
+            elif click.channel == "direct" and click.user_id:
+                if not self._allow_direct(click.user_id, account_id=account.id):
+                    return None
+                snap = self._direct_snap_for(click.user_id)
             eff_reply = snap.reply if snap is not None else reply_cfg
             # 第二道闸：平台按 permission 拦人，这里再按票据拦「别人点的」和「过期的」。
             # 判定是纯同步的，放在 ack 之前不会拖慢 3 秒窗口。
@@ -549,7 +639,8 @@ class QQBotGateway:
             context.session_key = session_key
             context.account_id = account.id
             context.account_name = account.name
-            self._bind_group(context.channel_id)
+            if context.channel == "group":
+                self._bind_group(context.channel_id)
             _log.info(
                 f"interaction click session={context.session_key} scene={click.channel} "
                 f"chars={len(click.text)} ticket={verdict} interaction_id={click.event_id} "

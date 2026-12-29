@@ -18,6 +18,7 @@
     config: '<path d="M4 7h9"/><path d="M17 7h3"/><circle cx="15" cy="7" r="2"/><path d="M4 17h3"/><path d="M11 17h9"/><circle cx="9" cy="17" r="2"/>',
     profiles: '<path d="M12 3.2 20.4 8 12 12.8 3.6 8z"/><path d="M3.6 12.6 12 17.4l8.4-4.8"/><path d="M3.6 16.8 12 21.6l8.4-4.8"/>',
     groups: '<circle cx="9" cy="8" r="3"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/><circle cx="17" cy="9.5" r="2.2"/><path d="M16 14.4c2.2.2 3.9 1.7 4.5 4.1"/>',
+    directs: '<path d="M4 5.5h16v10H9.5L5 19v-3.5H4z"/><circle cx="9" cy="10.5" r="1" fill="currentColor" stroke="none"/>',
     billing: '<rect x="3" y="5" width="18" height="14" rx="2.2"/><path d="M3 9.5h18M15.5 15h2.5"/>',
     records: '<path d="M4 6.5h16"/><path d="M4 12h16"/><path d="M4 17.5h10"/>',
     logs: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.2"/><path d="m7.5 10 2 2-2 2"/><path d="M12.5 14h4"/>',
@@ -54,6 +55,7 @@
       label: "管理",
       items: [
         { key: "groups", label: "群聊管理", icon: "groups" },
+        { key: "directs", label: "单聊管理", icon: "directs" },
         { key: "records", label: "回复记录", icon: "records" },
         { key: "profiles", label: "模型配置", icon: "profiles" },
         { key: "stickers", label: "表情包", icon: "stickers" },
@@ -62,7 +64,7 @@
     },
   ];
 
-  const TITLES = { dashboard: "控制台", config: "系统配置", profiles: "模型配置", groups: "群聊管理", records: "回复记录", billing: "费用", logs: "运行日志", stickers: "表情包" };
+  const TITLES = { dashboard: "控制台", config: "系统配置", profiles: "模型配置", groups: "群聊管理", directs: "单聊管理", records: "回复记录", billing: "费用", logs: "运行日志", stickers: "表情包" };
 
   function currentFromHash() {
     const raw = (location.hash || "").replace(/^#\/?/, "").trim();

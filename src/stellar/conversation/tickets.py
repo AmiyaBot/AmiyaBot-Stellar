@@ -65,20 +65,25 @@ class ButtonTicketStore:
         clock: Callable[[], float] = time.monotonic,
         max_entries: int = DEFAULT_MAX_TICKETS,
         cfg_of: Callable[[str], ReplyConfig] | None = None,
+        direct_cfg_of: Callable[[str], ReplyConfig] | None = None,
     ) -> None:
         self._cfg = cfg
         self._cfg_of = cfg_of
+        self._direct_cfg_of = direct_cfg_of
         self._clock = clock
         self._max_entries = max(1, int(max_entries))
         self._tickets: OrderedDict[str, ButtonTicket] = OrderedDict()
 
     def _cfg_for(self, session_key: str) -> ReplyConfig:
-        if self._cfg_of is None:
-            return self._cfg
         parts = session_key.split(":", 2)
-        if len(parts) >= 2 and parts[0] in ("group", "ambient") and parts[1]:
+        if len(parts) >= 2 and parts[0] in ("group", "ambient") and parts[1] and self._cfg_of is not None:
             try:
                 return self._cfg_of(parts[1])
+            except Exception:
+                return self._cfg
+        if parts and parts[0] == "direct" and len(parts) >= 2 and parts[1] and self._direct_cfg_of is not None:
+            try:
+                return self._direct_cfg_of(parts[1])
             except Exception:
                 return self._cfg
         return self._cfg

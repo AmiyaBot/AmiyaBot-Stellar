@@ -272,6 +272,13 @@ def test_schema_covers_every_behavior_field() -> None:
     """
     described = {f"{section['id']}.{field['key']}" for section in describe() for field in section["fields"]}
     described |= {field["path"] for field in describe_group_fields()}
+    direct_keys = {
+        f"{section['id']}.{field['key']}"
+        for section in describe()
+        if section["id"] == "direct"
+        for field in section["fields"]
+    }
+    assert direct_keys == {"direct.enabled", "direct.access_mode", "direct.record_chat"}
     missing: list[str] = []
 
     for name, info in BehaviorConfig.model_fields.items():
@@ -336,7 +343,7 @@ def test_snapshot_reports_missing_fields(work_dir: Path) -> None:
     body = SAMPLE.replace('  api_key: "sk-abcdefgh12345678"\n', "")
     snapshot = _state(_write(work_dir, body)).snapshot()
     paths = [issue["path"] for issue in snapshot["issues"]]
-    assert "llm.api_key" in paths
+    assert "profiles.items[0].llm.api_key" in paths
     assert snapshot["status"]["config_ok"] is False
 
 
@@ -465,7 +472,7 @@ def test_save_creates_first_mcp_server(work_dir: Path, mcp: str) -> None:
 @pytest.mark.parametrize(
     ("changes", "error_path"),
     [
-        ({"llm.model": ""}, "llm.model"),
+        ({"llm.model": ""}, "profiles.items[0].llm.model"),
         ({"llm.max_tokens": -1}, "llm.max_tokens"),
         ({"llm.thinking": "invalid"}, "llm.thinking"),
         ({"webui.host": "0.0.0.0"}, "webui.token"),
@@ -1630,7 +1637,7 @@ profiles:
     snapshot = _state(_write(work_dir, body)).snapshot()
 
     assert snapshot["profileChoices"] == [
-        {"value": "", "label": "顶层模型"},
+        {"value": "", "label": "不指定（跟随默认角色预设对话模型）"},
         {"value": "p1", "label": "Google官方（p1）"},
         {"value": "p2", "label": "p2"},
     ]
@@ -1645,9 +1652,12 @@ profiles:
 
 
 def test_profile_choices_survive_missing_section(work_dir: Path) -> None:
-    """没有 profiles 段时只留「顶层模型」，下拉不能变成空列表。"""
+    """没有 profiles 段时保留「跟随默认」并折叠旧顶层 llm，下拉不能变成空列表。"""
     snapshot = _state(_write(work_dir)).snapshot()
-    assert snapshot["profileChoices"] == [{"value": "", "label": "顶层模型"}]
+    assert snapshot["profileChoices"] == [
+        {"value": "", "label": "不指定（跟随默认角色预设对话模型）"},
+        {"value": "legacy_default", "label": "默认模型（legacy_default）"},
+    ]
 
 
 def test_relearn_all_requires_confirm_and_reports_count(work_dir: Path) -> None:

@@ -30,8 +30,10 @@ CORE_MODULES: list[str] = [
     "stellar",
     "stellar.core.contracts",
     "stellar.core.errors",
+    "stellar.core.quota",
     "stellar.core.logging",
     "stellar.config",
+    "stellar.config.directusers",
     "stellar.conversation.memory",
     "stellar.conversation.reply",
     "stellar.conversation.payload",
@@ -65,6 +67,7 @@ CORE_MODULES: list[str] = [
     "stellar.stickers.store",
     # 配置控制台是标准库 HTTP + 原生前端：必须在没有 amiyabot 的环境里也能导入
     "stellar.webui",
+    "stellar.webui.directs_api",
     "stellar.webui.groups_api",
     "stellar.webui.profiles_api",
     "stellar.webui.schema",

@@ -26,12 +26,12 @@ EXAMPLE_CONFIG_PATH = "config.yaml.example"
 DEFAULT_MCP_NAME = "amiya"
 
 # 必填凭据的 YAML 路径 → 中文说明（用于「缺失项清单」的可读呈现）。
-# 路径即归属：配模型只看 llm 段、配 QQ 只看 secrets 段，不必跨段对照。
+# 路径即归属：配模型只看 profiles 段、配 QQ 只看 secrets 段，不必跨段对照。
 REQUIRED_FIELD_HINTS: dict[str, str] = {
     "secrets.qq_appid": "QQ 机器人 AppID",
     "secrets.qq_client_secret": "QQ 机器人 AppSecret（qq_global client_secret）",
-    "llm.api_key": "大模型 API Key",
-    "llm.model": "支持 function calling 的模型名",
+    "profiles.items": "至少配置一套模型（含 llm.model 与 llm.api_key）",
+    "profiles.role_presets[default].roles.chat": "默认角色预设的对话模型（指向 profiles.items 里的模型 id）",
 }
 
 OPTIONAL_FIELD_HINTS: dict[str, str] = {
@@ -58,6 +58,10 @@ ROLE_LABELS: dict[str, str] = {
     ROLE_CHAT: "对话",
     ROLE_JOIN_PREFILTER: "接话预筛",
 }
+
+# 默认角色预设是配置的结构性锚点：未绑定群/私聊与各角色的兜底都落在它身上。
+DEFAULT_PRESET_ID = "default"
+DEFAULT_PRESET_NAME = "默认角色预设"
 
 # 思考强度：官方 OpenAI 格式只接受 low / high / max。
 # minimal / medium / xhigh / ultra 是文档列出的兼容别名，服务端会映射到这三档——
@@ -539,6 +543,26 @@ class RoleBindings(BaseModel):
         return RoleBindings(**{role: self.get(role) or fallback.get(role) for role in LLM_ROLES})
 
 
+class DowngradeConfig(BaseModel):
+    """每日对话轮数超限后的降级模型配置。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = Field(False, description="是否开启轮数超限降级。")
+    model: str = Field("", description="降级使用的模型预设 id；留空沿用默认预设的降级模型。")
+    max_turns: int = Field(0, ge=0, description="每日对话轮数阈值，超过后改用降级模型。")
+    window: Literal["daily"] = Field("daily", description="统计窗口，当前只支持按天。")
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _blank_text(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()
+
+    def is_active(self) -> bool:
+        """开关打开、目标模型已填且阈值大于 0 时才真正生效。"""
+        return bool(self.enabled and self.model.strip() and self.max_turns > 0)
+
+
 class RolePreset(BaseModel):
     """一套「角色配置预设」：模型组合，例如 Gemini 对话 + DeepSeek 打标。
 
@@ -550,6 +574,12 @@ class RolePreset(BaseModel):
     id: str = ""
     name: str = ""
     roles: RoleBindings = Field(default_factory=RoleBindings)
+    downgrade: DowngradeConfig = Field(default_factory=DowngradeConfig)
+
+    @property
+    def is_default(self) -> bool:
+        """是否为全局默认角色预设。"""
+        return self.id == DEFAULT_PRESET_ID
 
     @field_validator("id", mode="before")
     @classmethod
@@ -563,11 +593,7 @@ class RolePreset(BaseModel):
 
 
 class GroupBinding(BaseModel):
-    """一个群绑一套角色配置预设；调用失败由链尾的默认模型接手。
-
-    不做「多套组合依次兜底」：那需要用户预判模型先后，而真正的失败回落
-    交给默认模型这一档就够了。旧配置里的多档链在读进来时只保留第一档。
-    """
+    """一个群绑一套角色配置预设；调用失败由链尾的默认模型接手。"""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -582,25 +608,43 @@ class GroupBinding(BaseModel):
         return "" if value is None else str(value).strip()
 
 
-class ProfilesSection(BaseModel):
-    """``profiles`` 段：模型预设表 + 角色组合表 + 群级绑定。
+class DirectBinding(BaseModel):
+    """一个私聊用户绑一套角色配置预设。"""
 
-    三层各管一件事：``items`` 只有参数，``role_presets`` 说谁用哪套参数，
-    ``bindings`` 说哪个群用哪套组合。任何一项坏掉都不会让「未绑定群」失去模型：
-    解析层永远有顶层 ``llm`` 兜底。
+    model_config = ConfigDict(extra="ignore")
+
+    user: str = ""
+    preset: str = ""
+
+    @field_validator("user", "preset", mode="before")
+    @classmethod
+    def _blank_text(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()
+
+
+class ProfilesSection(BaseModel):
+    """``profiles`` 段：模型预设表 + 角色预设表 + 群/私聊绑定。
+
+    默认角色预设（id 固定为 ``default``）是所有路由的最后一道网：
+    ``bindings`` / ``direct_bindings`` 覆盖单个群或用户，``group_default_preset``
+    / ``direct_default_preset`` 覆盖整类会话，都没配时落到默认角色预设。
     """
 
     model_config = ConfigDict(extra="ignore")
 
     items: list[LLMProfile] = Field(default_factory=list)
     role_presets: list[RolePreset] = Field(default_factory=list)
-    # 进程级生效的组合：未绑定群、后台调用都用它；留空 = 顶层 llm
-    active: str = ""
+    # 所有群/私聊的默认角色预设 id；留空 = DEFAULT_PRESET_ID
+    group_default_preset: str = ""
+    direct_default_preset: str = ""
     bindings: list[GroupBinding] = Field(default_factory=list)
+    direct_bindings: list[DirectBinding] = Field(default_factory=list)
+    # 旧字段：只为兼容既有读取点保留，迁移在 fold_profiles() 里完成
+    active: str = ""
 
-    @field_validator("active", mode="before")
+    @field_validator("active", "group_default_preset", "direct_default_preset", mode="before")
     @classmethod
-    def _blank_active(cls, value: Any) -> str:
+    def _blank_preset(cls, value: Any) -> str:
         return "" if value is None else str(value).strip()
 
     # ---------------------------------------------------------------- 查询
@@ -619,23 +663,56 @@ class ProfilesSection(BaseModel):
             return None
         return next((item for item in self.role_presets if item.id == target), None)
 
+    def default_preset(self) -> RolePreset | None:
+        """全局默认角色预设（id == ``default``）。"""
+        return self.find_preset(DEFAULT_PRESET_ID)
+
     def preset_name(self, preset_id: str) -> str:
-        """角色预设显示名；空 id 是「默认模型」，找不到时原样回显。"""
+        """角色预设显示名；空 id 是默认角色预设，找不到时原样回显。"""
         if not preset_id:
-            return "默认模型"
+            return DEFAULT_PRESET_NAME
         preset = self.find_preset(preset_id)
         return (preset.name or preset.id) if preset else preset_id
 
     def active_preset(self) -> RolePreset | None:
-        """生效中的那套组合；没配或指向不存在的 id 都返回 ``None``。"""
-        return self.find_preset(self.active)
+        """生效中的默认组合；优先默认角色预设。"""
+        return self.default_preset() or self.find_preset(self.active)
 
     # ---------------------------------------------------------------- 解析
 
+    def default_chat_profile(self) -> str:
+        """默认角色预设的 ``chat`` 模型 id；没有默认预设时为空串。"""
+        preset = self.default_preset()
+        return preset.roles.chat if preset is not None else ""
+
     def base_roles(self) -> RoleBindings:
-        """进程级角色派发：生效组合说了算，没有组合就是顶层 ``llm``。"""
-        preset = self.active_preset()
+        """默认角色预设的角色派发。"""
+        preset = self.default_preset()
         return preset.roles if preset is not None else RoleBindings()
+
+    def effective_roles_for(
+        self, preset: RolePreset | None, *, include_join_prefilter: bool = True
+    ) -> RoleBindings:
+        """把角色预设合并到默认预设之上；非群聊时清掉接话预筛。"""
+        base = self.default_preset().roles if self.default_preset() is not None else RoleBindings()
+        merged = preset.roles.merged_over(base) if preset is not None else RoleBindings(
+            **{role: base.get(role) for role in LLM_ROLES}
+        )
+        if not include_join_prefilter:
+            return merged.model_copy(update={"join_prefilter": ""})
+        return merged
+
+    def effective_downgrade_for(self, preset: RolePreset | None) -> DowngradeConfig:
+        """角色预设的降级配置；启用但未填模型时沿用默认预设的降级模型。"""
+        default = self.default_preset()
+        if preset is None:
+            return default.downgrade if default is not None else DowngradeConfig()
+        downgrade = preset.downgrade
+        if downgrade.enabled and not downgrade.model.strip():
+            fallback = default.downgrade.model if default is not None else ""
+            if fallback:
+                return downgrade.model_copy(update={"model": fallback})
+        return downgrade
 
     def preset_of_group(self, group_id: str) -> RolePreset | None:
         """群绑的那套组合；没绑定或指向不存在的 id 返回 ``None``。"""
@@ -645,35 +722,94 @@ class ProfilesSection(BaseModel):
         binding = next((item for item in self.bindings if item.group == target), None)
         return self.find_preset(binding.preset) if binding is not None else None
 
-    def roles_for_group(self, group_id: str) -> RoleBindings:
-        """群真正生效的角色派发：群绑的组合覆盖全局，空角色沿用全局。"""
-        preset = self.preset_of_group(group_id)
+    def preset_of_direct(self, user_id: str) -> RolePreset | None:
+        """私聊用户绑的那套组合；没绑定或指向不存在的 id 返回 ``None``。"""
+        target = (user_id or "").strip()
+        if not target:
+            return None
+        binding = next((item for item in self.direct_bindings if item.user == target), None)
+        return self.find_preset(binding.preset) if binding is not None else None
+
+    def resolved_preset(self, channel: str, scope_id: str = "") -> RolePreset | None:
+        """按会话类型解析角色预设：精确绑定 → 类型默认 → 默认角色预设。"""
+        if channel == "group":
+            return (
+                self.preset_of_group(scope_id)
+                or self.find_preset(self.group_default_preset)
+                or self.default_preset()
+            )
+        if channel == "direct":
+            return (
+                self.preset_of_direct(scope_id)
+                or self.find_preset(self.direct_default_preset)
+                or self.default_preset()
+            )
+        return self.default_preset()
+
+    def effective_preset(self, channel: str, scope_id: str = "") -> RolePreset | None:
+        """某会话最终生效的角色预设（角色已合并默认预设、降级已解析）。"""
+        resolved = self.resolved_preset(channel, scope_id)
+        base = self.default_preset()
+        source = resolved or base
+        if source is None:
+            return None
+        roles = self.effective_roles_for(resolved, include_join_prefilter=channel == "group")
+        downgrade = self.effective_downgrade_for(resolved)
+        return RolePreset(id=source.id, name=source.name, roles=roles, downgrade=downgrade)
+
+    def chat_profile_for(self, channel: str, scope_id: str = "") -> str:
+        """某会话实际使用的 ``chat`` 模型 id。"""
+        preset = self.effective_preset(channel, scope_id)
+        return preset.roles.chat if preset is not None else ""
+
+    def join_prefilter_for(self, group_id: str) -> str:
+        """群的接话预筛模型；留空时回落该群的 chat。"""
+        preset = self.effective_preset("group", group_id)
         if preset is None:
-            return self.base_roles()
-        return preset.roles.merged_over(self.base_roles())
+            return ""
+        return preset.roles.join_prefilter or preset.roles.chat
+
+    def roles_for_group(self, group_id: str) -> RoleBindings:
+        """群真正生效的角色派发：群绑定覆盖类型默认与默认预设。"""
+        preset = self.effective_preset("group", group_id)
+        return preset.roles if preset is not None else RoleBindings()
 
     def chat_chain_for_group(self, group_id: str) -> list[str]:
         """群的对话候选链：绑的那套组合的 chat，之后由 ``AgentPool`` 补默认模型。"""
-        preset = self.preset_of_group(group_id)
-        base = self.base_roles().get(ROLE_CHAT)
-        model_id = (preset.roles.get(ROLE_CHAT) if preset is not None else "") or base
+        model_id = self.chat_profile_for("group", group_id)
         return [model_id] if model_id else []
 
     def chat_profile(self, group_id: str = "") -> str:
         """群的对话模型预设 id；空串表示用默认模型。"""
-        chain = self.chat_chain_for_group(group_id)
-        return chain[0] if chain else self.base_roles().get(ROLE_CHAT)
+        return self.chat_profile_for("group", group_id)
 
     def groups_of_preset(self, preset_id: str) -> list[str]:
         """绑了这套组合的群号（保持配置顺序）。"""
         return [binding.group for binding in self.bindings if binding.preset == preset_id]
 
+    def directs_of_preset(self, preset_id: str) -> list[str]:
+        """绑了这套组合的私聊用户 id（保持配置顺序）。"""
+        return [binding.user for binding in self.direct_bindings if binding.preset == preset_id]
+
     def presets_in_use(self) -> set[str]:
-        """生效组合与群绑定组合引用到的模型预设 id（装配时只为这些建客户端）。"""
-        used = set(self.base_roles().values())
+        """被默认预设、类型默认或绑定引用到的模型 id（装配时只为这些建客户端）。"""
+        preset_ids: set[str] = set()
+        default = self.default_preset()
+        if default is not None:
+            preset_ids.add(default.id)
+        for candidate in (self.group_default_preset, self.direct_default_preset):
+            if candidate and self.find_preset(candidate) is not None:
+                preset_ids.add(candidate)
+        for binding in (*self.bindings, *self.direct_bindings):
+            if binding.preset and self.find_preset(binding.preset) is not None:
+                preset_ids.add(binding.preset)
+        used: set[str] = set()
         for preset in self.role_presets:
-            if preset.id == self.active or self.groups_of_preset(preset.id):
-                used |= preset.roles.values()
+            if preset.id not in preset_ids:
+                continue
+            used |= preset.roles.values()
+            if preset.downgrade.model.strip():
+                used.add(preset.downgrade.model.strip())
         return used
 
 
@@ -683,6 +819,10 @@ LEGACY_PRESET_ID = "legacy"
 
 def _dicts(value: Any) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _strip(value: Any) -> str:
+    return "" if value is None else str(value).strip()
 
 
 def _role_map(value: Any) -> dict[str, str]:
@@ -717,49 +857,188 @@ def _chat_preset(model_id: str, presets: list[dict[str, Any]], names: dict[str, 
     return preset_id
 
 
-def fold_profiles(block: Any) -> dict[str, Any]:
-    """把旧写法折成 ``items`` / ``role_presets`` / ``active`` / ``bindings[].preset``。
+def _llm_present(raw_llm: Any) -> bool:
+    return isinstance(raw_llm, dict) and bool(_strip(raw_llm.get("model")) or _strip(raw_llm.get("api_key")))
 
-    只在读取时做一次：旧配置（``default`` / ``roles`` / 群绑模型预设链）直接启动就能跑，
-    控制台保存一次即完成迁移。折叠是确定的：同一个模型预设永远映射到同一套组合。
-    旧的多档链只保留第一档——现在每个群只绑一套组合，失败由默认模型接手。
+
+def _unique_item_id(items: list[dict[str, Any]]) -> str:
+    existing = {_strip(item.get("id")) for item in items}
+    for candidate in ("legacy_default", "default_model"):
+        if candidate not in existing:
+            return candidate
+    index = 2
+    while f"legacy_default_{index}" in existing:
+        index += 1
+    return f"legacy_default_{index}"
+
+
+def _equivalent_model(item: dict[str, Any], raw_llm: dict[str, Any], legacy_api_key: str) -> bool:
+    llm = item.get("llm")
+    if not isinstance(llm, dict):
+        return False
+    legacy_model = _strip(raw_llm.get("model"))
+    if not legacy_model or _strip(llm.get("model")) != legacy_model:
+        return False
+    if _strip(llm.get("api_key")) != legacy_api_key:
+        return False
+    for key in ("provider", "base_url"):
+        if _strip(llm.get(key)) != _strip(raw_llm.get(key)):
+            return False
+    return True
+
+
+def fold_profiles(raw_profiles: Any, raw_llm: Any = None) -> dict[str, Any]:
+    """把旧写法与顶层 ``llm`` 折成扁平的 ``items`` / ``role_presets`` / 绑定。
+
+    只在读取时做一次：旧配置（``default`` / ``roles`` / 群绑模型预设链 / 顶层 ``llm``）
+    直接启动就能跑，控制台保存一次即完成迁移。折叠是确定的：同一个模型预设永远映射
+    到同一套组合；默认角色预设（id == ``default``）始终存在且排在第一位。
     """
-    if not isinstance(block, dict):
-        return {}
+    block = raw_profiles if isinstance(raw_profiles, dict) else {}
+    raw_llm = raw_llm if isinstance(raw_llm, dict) else {}
 
-    items = _dicts(block.get("items"))
-    names = {str(item.get("id") or "").strip(): str(item.get("name") or "").strip() for item in items}
-    presets = [
-        {
-            "id": str(item.get("id") or "").strip(),
-            "name": str(item.get("name") or "").strip(),
-            "roles": _role_map(item.get("roles")),
+    items: list[dict[str, Any]] = []
+    for raw_item in _dicts(block.get("items")):
+        item = dict(raw_item)
+        if isinstance(raw_item.get("llm"), dict):
+            item["llm"] = dict(raw_item["llm"])
+        items.append(item)
+
+    legacy_api_key = _strip(raw_llm.get("api_key"))
+    if legacy_api_key:
+        for item in items:
+            llm = item.get("llm")
+            if not isinstance(llm, dict):
+                llm = {}
+                item["llm"] = llm
+            if not _strip(llm.get("api_key")):
+                llm["api_key"] = legacy_api_key
+
+    # 已经写有扁平模型列表时，顶层 llm 只是遗留段：不能再把它折叠成一个
+    # 「默认模型」项，否则保存新版 profiles 后会多出一套重复模型。
+    legacy_model_id = ""
+    if _llm_present(raw_llm):
+        for item in items:
+            if _equivalent_model(item, raw_llm, legacy_api_key):
+                legacy_model_id = _strip(item.get("id"))
+                break
+        if not legacy_model_id and not items:
+            legacy_model_id = _unique_item_id(items)
+            items.append({"id": legacy_model_id, "name": "默认模型", "llm": dict(raw_llm)})
+
+    names = {_strip(item.get("id")): _strip(item.get("name")) for item in items}
+    presets: list[dict[str, Any]] = []
+    for raw_preset in _dicts(block.get("role_presets")):
+        preset: dict[str, Any] = {
+            "id": _strip(raw_preset.get("id")),
+            "name": _strip(raw_preset.get("name")),
+            "roles": _role_map(raw_preset.get("roles")),
         }
-        for item in _dicts(block.get("role_presets"))
-    ]
-    active = str(block.get("active") or "").strip()
+        if isinstance(raw_preset.get("downgrade"), dict) and raw_preset["downgrade"]:
+            preset["downgrade"] = dict(raw_preset["downgrade"])
+        presets.append(preset)
+
+    active = _strip(block.get("active"))
+    group_default_preset = _strip(block.get("group_default_preset"))
+    direct_default_preset = _strip(block.get("direct_default_preset"))
 
     # 旧的角色分配（含 default 指定的对话模型）→ 一套「原有配置」组合
     legacy_roles = _role_map(block.get("roles"))
-    legacy_chat = str(block.get("default") or "").strip()
+    legacy_chat = _strip(block.get("default"))
     if legacy_chat and not legacy_roles[ROLE_CHAT]:
         legacy_roles[ROLE_CHAT] = legacy_chat
     if not presets and any(legacy_roles.values()):
         presets.append({"id": LEGACY_PRESET_ID, "name": "原有配置", "roles": legacy_roles})
         active = active or LEGACY_PRESET_ID
 
-    # 旧的群绑定写的是模型预设链 → 第一档换成只含 chat 的组合
+    # 旧的群/私聊绑定写的是模型预设链 → 第一档换成只含 chat 的组合
     bindings: list[dict[str, Any]] = []
-    for item in _dicts(block.get("bindings")):
-        chain = _chain(item.get("presets")) or _chain(item.get("preset"))
+    for raw_binding in _dicts(block.get("bindings")):
+        chain = _chain(raw_binding.get("presets")) or _chain(raw_binding.get("preset"))
         if chain:
             preset_id = chain[0]
         else:
-            legacy = _chain(item.get("profiles")) or _chain(item.get("profile")) or _chain(item.get("preset"))
+            legacy = (
+                _chain(raw_binding.get("profiles"))
+                or _chain(raw_binding.get("profile"))
+                or _chain(raw_binding.get("models"))
+                or _chain(raw_binding.get("model"))
+                or _chain(raw_binding.get("preset"))
+            )
             preset_id = _chat_preset(legacy[0], presets, names) if legacy else ""
-        bindings.append({"group": str(item.get("group") or "").strip(), "preset": preset_id})
+        bindings.append({"group": _strip(raw_binding.get("group")), "preset": preset_id})
 
-    return {"items": items, "role_presets": presets, "active": active, "bindings": bindings}
+    direct_bindings: list[dict[str, Any]] = []
+    for raw_binding in _dicts(block.get("direct_bindings")):
+        chain = _chain(raw_binding.get("presets")) or _chain(raw_binding.get("preset"))
+        if chain:
+            preset_id = chain[0]
+        else:
+            legacy = (
+                _chain(raw_binding.get("profiles"))
+                or _chain(raw_binding.get("profile"))
+                or _chain(raw_binding.get("models"))
+                or _chain(raw_binding.get("model"))
+            )
+            preset_id = _chat_preset(legacy[0], presets, names) if legacy else ""
+        direct_bindings.append({"user": _strip(raw_binding.get("user")), "preset": preset_id})
+
+    has_default = any(preset["id"] == DEFAULT_PRESET_ID for preset in presets)
+    if not has_default:
+        active_preset = next((p for p in presets if active and p["id"] == active), None)
+        legacy_entry = next((p for p in presets if p["id"] == LEGACY_PRESET_ID), None)
+        if active == LEGACY_PRESET_ID and legacy_entry is not None:
+            legacy_entry["id"] = DEFAULT_PRESET_ID
+            if not legacy_entry.get("name"):
+                legacy_entry["name"] = DEFAULT_PRESET_NAME
+            for binding in (*bindings, *direct_bindings):
+                if binding["preset"] == LEGACY_PRESET_ID:
+                    binding["preset"] = DEFAULT_PRESET_ID
+            if group_default_preset == LEGACY_PRESET_ID:
+                group_default_preset = ""
+            if direct_default_preset == LEGACY_PRESET_ID:
+                direct_default_preset = ""
+        else:
+            roles = {role: "" for role in LLM_ROLES}
+            downgrade: dict[str, Any] | None = None
+            if active_preset is not None:
+                roles = {role: _strip(active_preset["roles"].get(role)) for role in LLM_ROLES}
+                if isinstance(active_preset.get("downgrade"), dict):
+                    downgrade = dict(active_preset["downgrade"])
+                if not group_default_preset:
+                    group_default_preset = active
+            else:
+                seed_chat = legacy_model_id or next(
+                    (_strip(item.get("id")) for item in items if _strip(item.get("id"))), ""
+                )
+                roles[ROLE_CHAT] = seed_chat
+            default_preset: dict[str, Any] = {
+                "id": DEFAULT_PRESET_ID,
+                "name": DEFAULT_PRESET_NAME,
+                "roles": roles,
+            }
+            if downgrade:
+                default_preset["downgrade"] = downgrade
+            presets.insert(0, default_preset)
+            if active == LEGACY_PRESET_ID:
+                presets = [p for p in presets if p["id"] != LEGACY_PRESET_ID]
+                for binding in (*bindings, *direct_bindings):
+                    if binding["preset"] == LEGACY_PRESET_ID:
+                        binding["preset"] = DEFAULT_PRESET_ID
+                if group_default_preset == LEGACY_PRESET_ID:
+                    group_default_preset = ""
+                if direct_default_preset == LEGACY_PRESET_ID:
+                    direct_default_preset = ""
+
+    presets.sort(key=lambda preset: 0 if preset["id"] == DEFAULT_PRESET_ID else 1)
+    return {
+        "items": items,
+        "role_presets": presets,
+        "group_default_preset": group_default_preset,
+        "direct_default_preset": direct_default_preset,
+        "bindings": bindings,
+        "direct_bindings": direct_bindings,
+    }
 
 
 class AgentConfig(BaseModel):
@@ -771,8 +1050,10 @@ class AgentConfig(BaseModel):
 # 可按群覆盖边界：只有标记为 ``global_only`` 的段或字段仅限全局配置，
 # 其余在模型里声明的字段自动支持按群覆盖与表单识别。
 GLOBAL_ONLY_SECTIONS: frozenset[str] = frozenset(
-    {"secrets", "llm", "mcp", "logging", "webui", "system", "profiles"}
+    {"secrets", "llm", "mcp", "logging", "webui", "system", "profiles", "direct"}
 )
+# 群专属功能不允许按私聊覆盖（其余可覆盖段沿用同一套字段边界）。
+DIRECT_ONLY_EXCLUDED_SECTIONS: frozenset[str] = frozenset({"ambient", "style", "groupkb", "stickers"})
 KNOWN_JOIN_SIGNALS: tuple[str, ...] = ("why_question",)
 _TTS_PROVIDER_SPECIFIC_FIELDS: frozenset[str] = frozenset({"voice_id", "voice_source", "language", "speed"})
 _TTS_PROVIDER_SUPPORTED: dict[str, frozenset[str]] = {
@@ -840,7 +1121,11 @@ class ReplyConfig(BaseModel):
     # 平台侧同样会过期（过期点击不再推 INTERACTION_CREATE）；0 表示不判过期。
     button_ttl_s: float = Field(300.0, description="超时点击不跑 Agent，只回一句「过期了」。0 = 不判过期。")
     # 第一条永远是带锚点的被动回复；群未开通 / 探测失败 / 额度耗尽时自动退回被动，不会丢消息。
-    proactive_followups: bool = Field(True, description="第 2 条起不带「回复你」锚点，观感更干净；失败会自动退回被动。")
+    proactive_followups: bool = Field(
+        True,
+        description="第 2 条起不带「回复你」锚点，观感更干净；失败会自动退回被动。",
+        json_schema_extra={"group_only": True},
+    )
 
 
 class BotConfig(BaseModel):
@@ -1521,10 +1806,22 @@ class SystemConfig(BaseModel):
     )
 
 
+class DirectConfig(BaseModel):
+    """单聊（私聊）回复开关与准入。"""
+
+    enabled: bool = Field(default=True, description="是否启用单聊（私聊）回复")
+    access_mode: Literal["all", "allowlist"] = Field(
+        default="all",
+        description="单聊准入模式：all 允许非屏蔽用户，allowlist 仅允许白名单用户",
+    )
+    record_chat: bool = Field(default=True, description="是否将单聊消息写入控制台聊天记录")
+
+
 class BehaviorConfig(BaseModel):
     """``config.yaml`` 的全部行为参数（缺字段自动取默认值）。"""
 
     system: SystemConfig = Field(default_factory=SystemConfig)
+    direct: DirectConfig = Field(default_factory=DirectConfig)
     bot: BotConfig = Field(default_factory=BotConfig)
     ambient: AmbientConfig = Field(default_factory=AmbientConfig)
     style: StyleConfig = Field(default_factory=StyleConfig)
@@ -1576,51 +1873,63 @@ class Settings:
     def resolve_llm(self, profile_id: str = "") -> LLMConfig:
         """把模型预设解析成**可直接建客户端**的模型参数。
 
-        ``profile_id`` 留空表示顶层 ``llm``——它是所有路由的最后一道网，
-        不跟着「生效组合」变。模型预设没填 ``api_key`` 时复用顶层 key。
+        ``profile_id`` 留空取默认角色预设的 ``chat``；找不到任何预设时回落
+        顶层 ``llm``（唯一兜底来源）。模型预设的 key 自己随条目维护，不再继承。
         """
-        item = self.profile_of(profile_id)
+        target = (profile_id or "").strip() or self.profiles.default_chat_profile()
+        item = self.profile_of(target) if target else None
         if item is None:
             return self.behavior.llm
-        if (item.llm.api_key or "").strip():
-            return item.llm
-        return item.llm.model_copy(update={"api_key": self.behavior.llm.api_key})
+        return item.llm
 
     def default_llm(self) -> LLMConfig:
-        """默认模型（``llm`` 段）：所有路由的最后一道网，只能在这一处配置。"""
-        return self.behavior.llm
+        """默认角色预设 ``chat`` 对应的模型参数。"""
+        return self.resolve_llm(self.profiles.default_chat_profile())
 
     def llm_for_group(self, group_id: str) -> tuple[str, LLMConfig]:
-        """返回 ``(模型预设 id, 模型参数)``；未绑定返回生效组合的 chat。"""
+        """返回 ``(模型预设 id, 模型参数)``；未绑定返回群默认/默认预设的 chat。"""
         profile_id = self.profiles.chat_profile(group_id)
         return profile_id, self.resolve_llm(profile_id)
 
     def profile_for_role(self, role: str) -> str:
         """角色对应的模型预设 id；未绑定返回空串。
 
-        角色值来自**默认组合**（``profiles.active``）；组合没写这个角色就直接用
-        默认模型——后台任务不该因为换了一套对话组合就被顺带换走。
-        表情包打标不是角色：它固定在 ``stickers.learn_profile``。
+        角色值来自**默认角色预设**；组合没写这个角色就直接用默认模型——
+        后台任务不该因为换了一套对话组合就被顺带换走。表情包打标固定在
+        ``stickers.learn_profile``。
         """
         return self.profiles.base_roles().get(role)
 
-    def llm_for_role(self, role: str) -> LLMConfig:
-        """角色对应模型参数；未绑定或指向不存在的 id 都退回默认模型。"""
-        profile_id = self.profile_for_role(role)
-        return self.resolve_llm(profile_id) if profile_id else self.behavior.llm
+    def llm_for_role(
+        self, role: str, *, channel: str = "group", scope_id: str = ""
+    ) -> tuple[str, LLMConfig]:
+        """按会话类型、作用域与角色返回 ``(模型预设 id, 模型参数)``。"""
+        preset = self.profiles.effective_preset(channel, scope_id)
+        if preset is not None:
+            profile_id = preset.roles.get(role)
+        else:
+            profile_id = self.profiles.effective_roles_for(
+                self.profiles.default_preset(), include_join_prefilter=channel == "group"
+            ).get(role)
+        return profile_id, self.resolve_llm(profile_id)
 
     def active_preset_name(self) -> str:
-        """默认组合的显示名；没配时说明用的是默认模型。"""
-        return self.profiles.preset_name(self.profiles.active)
+        """当前默认组合的显示名；没配时为默认角色预设名。"""
+        if self.profiles.group_default_preset:
+            return self.profiles.preset_name(self.profiles.group_default_preset)
+        default = self.profiles.default_preset()
+        if default is not None:
+            return self.profiles.preset_name(default.id)
+        return self.profiles.preset_name("")
 
     def presets_in_use(self) -> set[str]:
-        """被角色或群绑定引用到的预设 id（装配时只为这些建客户端）。"""
+        """被默认角色预设或绑定引用到的模型 id（装配时只为这些建客户端）。"""
         return self.profiles.presets_in_use()
 
     def profile_name(self, profile_id: str) -> str:
-        """模型预设显示名；空 id 是「默认模型」，找不到 id 时原样回显。"""
+        """模型预设显示名；空 id 是默认角色预设，找不到 id 时原样回显。"""
         if not profile_id:
-            return "默认模型"
+            return DEFAULT_PRESET_NAME
         item = self.profile_of(profile_id)
         if item is None:
             return profile_id
@@ -1653,13 +1962,16 @@ def is_global_only_field(model: type[BaseModel], key: str) -> bool:
     return isinstance(extra, dict) and bool(extra.get("global_only"))
 
 
-def overridable_sections() -> tuple[str, ...]:
-    """从 ``BehaviorConfig`` 自动枚举可按群覆盖的配置段。"""
-    return tuple(
+def overridable_sections(scope: str = "group") -> tuple[str, ...]:
+    """从 ``BehaviorConfig`` 自动枚举可按群/私聊覆盖的配置段。"""
+    sections = tuple(
         name
         for name in BehaviorConfig.model_fields
         if name not in GLOBAL_ONLY_SECTIONS and section_model(name) is not None
     )
+    if scope == "direct":
+        return tuple(name for name in sections if name not in DIRECT_ONLY_EXCLUDED_SECTIONS)
+    return sections
 
 
 def tts_provider_overridable_fields(provider: str) -> frozenset[str]:
@@ -1674,14 +1986,35 @@ def tts_provider_overridable_fields(provider: str) -> frozenset[str]:
     )
 
 
-def overridable_fields(section: str, *, tts_provider: str | None = None) -> tuple[str, ...]:
-    """从配置模型自动枚举某段可按群覆盖的字段（与校验、控制台共用边界）。"""
+def _is_group_only_field(model: type[BaseModel], key: str) -> bool:
+    info = model.model_fields.get(key)
+    if info is None:
+        return True
+    extra = info.json_schema_extra
+    return isinstance(extra, dict) and bool(extra.get("group_only"))
+
+
+def overridable_fields(
+    section: str, *, scope: str = "group", tts_provider: str | None = None
+) -> tuple[str, ...]:
+    """从配置模型自动枚举某段可覆盖字段（与校验、控制台共用边界）。"""
     if section in GLOBAL_ONLY_SECTIONS:
+        return ()
+    if scope == "direct" and section in DIRECT_ONLY_EXCLUDED_SECTIONS:
         return ()
     model = section_model(section)
     if model is None:
         return ()
+    allowed: frozenset[str] | None = None
     if section == "tts" and tts_provider is not None:
         allowed = tts_provider_overridable_fields(tts_provider)
-        return tuple(key for key in model.model_fields if key in allowed)
-    return tuple(key for key in model.model_fields if not is_global_only_field(model, key))
+    fields: list[str] = []
+    for key in model.model_fields:
+        if is_global_only_field(model, key):
+            continue
+        if scope == "direct" and _is_group_only_field(model, key):
+            continue
+        if allowed is not None and key not in allowed:
+            continue
+        fields.append(key)
+    return tuple(fields)

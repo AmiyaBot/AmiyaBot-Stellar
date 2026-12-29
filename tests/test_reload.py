@@ -192,7 +192,7 @@ def test_llm_change_applies_and_requests_rebuild() -> None:
     plan = apply_hot(current, _settings({"llm": {"model": "deepseek-pro"}}))
 
     assert current.behavior.llm.model == "deepseek-pro"
-    assert plan.rebuild == ("llm",)
+    assert plan.rebuild == ("profiles",)
 
 
 def test_profiles_change_requests_rebuild() -> None:
@@ -204,18 +204,22 @@ def test_profiles_change_requests_rebuild() -> None:
                     {
                         "id": "p1",
                         "name": "贵模型",
-                        "llm": {"provider": "deepseek", "model": "deepseek-pro"},
+                        "llm": {"provider": "deepseek", "api_key": "sk-pro", "model": "deepseek-pro"},
                     }
                 ],
-                "role_presets": [{"id": "main", "name": "主力", "roles": {"chat": "p1"}}],
-                "active": "main",
+                "role_presets": [
+                    {"id": "default", "name": "默认角色预设", "roles": {"chat": "p1"}},
+                    {"id": "main", "name": "主力", "roles": {"chat": "p1"}},
+                ],
+                "group_default_preset": "main",
+                "bindings": [{"group": "g1", "preset": "main"}],
             }
         }
     )
     plan = apply_hot(current, fresh)
 
     assert current.active_preset_name() == "主力"
-    assert current.profiles.chat_profile() == "p1"
+    assert current.profiles.chat_profile("g1") == "p1"
     assert plan.rebuild == ("profiles",)
 
 
@@ -518,15 +522,20 @@ def test_sticker_learning_uses_top_level_or_selected_profile(monkeypatch) -> Non
     built = []
     monkeypatch.setattr(app, "_build_llm", lambda cfg: built.append(cfg) or object())
     profiles = {
-        "items": [{"id": "vision", "llm": {"provider": "openai", "model": "vision-model"}}],
+        "items": [
+            {"id": "main", "llm": {"provider": "openai", "api_key": "sk-main", "model": "main-model"}},
+            {"id": "vision", "llm": {"provider": "openai", "api_key": "sk-vision", "model": "vision-model"}},
+        ],
+        "role_presets": [{"id": "default", "roles": {"chat": "main"}}],
     }
     settings = _settings({"profiles": profiles})
     app._build_sticker_llm(settings)
-    assert built[-1].model == settings.behavior.llm.model
+    assert built[-1].model == "main-model"
+    assert built[-1].api_key == "sk-main"
     settings.behavior.stickers.learn_profile = "vision"
     app._build_sticker_llm(settings)
     assert built[-1].model == "vision-model"
-    assert built[-1].api_key == settings.behavior.llm.api_key
+    assert built[-1].api_key == "sk-vision"
     settings.behavior.stickers.learn_profile = "missing"
     assert app._build_sticker_llm(settings) is None
     assert len(built) == 2
@@ -554,6 +563,94 @@ async def test_sticker_learning_enable_rebuilds_client(monkeypatch) -> None:
     assert clients[-1] is None
     assert marker in context.retired
     assert marker not in context.llms
+
+
+async def test_profiles_rebuild_refreshes_all_dependent_components(tmp_path, monkeypatch) -> None:
+    from stellar import app
+
+    current = _settings({"video": {"enabled": True, "profile": ""}})
+    context = _context(current)
+    built: list[Any] = []
+    monkeypatch.setattr(app, "_build_llm", lambda cfg: built.append(cfg) or FakeLLMClient())
+
+    style_llms: list[Any] = []
+    groupkb_llms: list[Any] = []
+    judge_default: list[Any] = []
+    judge_group: list[Any] = []
+    sticker_llm: list[Any] = []
+    context.style = SimpleNamespace(set_llm=style_llms.append)
+    context.groupkb = SimpleNamespace(set_llm=groupkb_llms.append)
+    context.judge = SimpleNamespace(
+        set_llm=judge_default.append,
+        set_llm_for_group=judge_group.append,
+    )
+    context.stickers = SimpleNamespace(set_config=lambda cfg: None, set_llm=sticker_llm.append)
+    context.sticker_llm = None
+    context.video_llm = None
+    context.retired = []
+
+    fresh = _settings(
+        {
+            "profiles": {
+                "items": [
+                    {
+                        "id": "p1",
+                        "name": "贵模型",
+                        "llm": {"provider": "deepseek", "api_key": "sk-pro", "model": "deepseek-pro"},
+                    }
+                ],
+                "role_presets": [{"id": "default", "roles": {"chat": "p1"}}],
+                "bindings": [{"group": "g1", "preset": "default"}],
+            },
+            "video": {"enabled": True, "profile": "p1"},
+        }
+    )
+
+    result = await app.hot_reload(context, fresh)
+
+    assert "llm" in result.rebuilt
+    assert "stickers" in result.rebuilt
+    assert "video" in result.rebuilt
+    # 路由池换到新预设与新客户端
+    assert context.agents.resolve("group", "g1").profile == "p1"
+    assert context.agents.resolve("group", "g1").agent is context.agent
+    assert context.agent.llm_cfg.model == "deepseek-pro"
+    assert style_llms[-1] is context.llm
+    assert groupkb_llms[-1] is context.llm
+    assert judge_default[-1] is context.llm
+    assert judge_group[-1] == context.agents.join_prefilter_llm
+    assert sticker_llm and context.sticker_llm is not None
+    assert built, "profiles 重建应调用模型客户端工厂"
+
+    for client in context.llms:
+        await client.aclose()
+
+
+def test_direct_config_hot_reloads(tmp_path) -> None:
+    from stellar.config.groupconfig import DirectConfigStore
+
+    current = _settings()
+    store = DirectConfigStore(tmp_path / "direct-config", current.behavior)
+    store.patch_user("u1", set_sections={"reply": {"max_chars": 777}})
+    fresh = _settings(
+        {
+            "direct": {"enabled": False, "access_mode": "allowlist", "record_chat": False},
+            "reply": {"max_chars": 900},
+            "agent": {"max_tool_rounds": 4},
+        }
+    )
+
+    plan = apply_hot(current, fresh)
+
+    assert current.behavior.direct.enabled is False
+    assert current.behavior.direct.access_mode == "allowlist"
+    assert current.behavior.direct.record_chat is False
+    assert "direct.enabled" in plan.hot
+    assert "direct.access_mode" in plan.hot
+    assert "direct.record_chat" in plan.hot
+    effective = store.resolve("u1")
+    assert effective.reply.max_chars == 777, "私聊显式覆盖保持不动"
+    assert effective.agent.max_tool_rounds == 4, "未覆盖字段跟随全局热更"
 
 
 async def test_media_prefetch_hot_reloads_and_revalidates_group_config(tmp_path) -> None:

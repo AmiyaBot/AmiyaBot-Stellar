@@ -29,6 +29,8 @@ from stellar.config import (
     load_settings,
     provider_profile,
 )
+from stellar.config.directusers import DirectRegistry, direct_users_path
+from stellar.config.groupconfig import DirectConfigStore, direct_config_root
 from stellar.conversation.ambient import AmbientBuffer, AmbientStore, AmbientWatcher, ParticipationGate
 from stellar.conversation.chat_channel import AccountReplyChannel, ChatLogChannel
 from stellar.conversation.control import GroupControl
@@ -53,6 +55,7 @@ from stellar.core.contracts import (
 from stellar.core.errors import ConfigError
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger, setup_logging
+from stellar.core.quota import ChatQuotaTracker, quota_path
 from stellar.gateway import QQBotGateway
 from stellar.integrations.anthropic import AnthropicClient
 from stellar.integrations.billing import BillingToolSession
@@ -100,6 +103,13 @@ class AppContext:
     control: GroupControl
     # 分群接话覆盖：控制台读写同一个实例，写盘即生效
     group_config: GroupConfigStore
+    # 按钮票据：控制台重置私聊会话时一并清掉
+    tickets: ButtonTicketStore
+    # 私聊用户覆盖与目录：Pipeline / Gateway / 工具会话共用同一个实例
+    direct_config: DirectConfigStore
+    direct_registry: DirectRegistry
+    # 每日轮次计数：路由层判断降级、控制台展示
+    quota: ChatQuotaTracker
     # 分群屏蔽名单：网关、主链路与控制台共用同一个实例
     blocklist: Blocklist
     watcher: AmbientWatcher
@@ -118,6 +128,7 @@ class AppContext:
     sticker_llm: ModelClient | None = None
     video_llm: ModelClient | None = None
     billing: BillingStore | None = None
+    judge: LLMJudge | None = None
 
     async def aclose(self) -> None:
         """按「先停外部接入，再关内部资源」的顺序优雅释放。"""
@@ -212,10 +223,13 @@ def _build_sticker_llm(settings: Settings, billing: BillingStore | None = None) 
         return None
     # 打标是全局唯一的业务配置：固定读 stickers.learn_profile，不跟组合或群走。
     profile_id = (cfg.learn_profile or "").strip()
-    if profile_id and settings.profile_of(profile_id) is None:
-        get_logger(stage="sticker").warning("sticker learn profile missing, learning paused")
-        return None
-    base = settings.resolve_llm(profile_id)
+    if profile_id:
+        if settings.profile_of(profile_id) is None:
+            get_logger(stage="sticker").warning("sticker learn profile missing, learning paused")
+            return None
+        base = settings.resolve_llm(profile_id)
+    else:
+        base = settings.default_llm()
     draft = base.model_copy(update={
         "temperature": 0.0,
         "max_tokens": 300,
@@ -324,6 +338,11 @@ async def assemble(
     group_config = GroupConfigStore(group_config_root(behavior.ambient.dir), behavior)
     if group_config.groups():
         log.info(f"group config overrides={len(group_config.groups())} dir={group_config.root}")
+    direct_config = DirectConfigStore(direct_config_root(behavior.ambient.dir), behavior)
+    if direct_config.groups():
+        log.info(f"direct config overrides={len(direct_config.groups())} dir={direct_config.root}")
+    direct_registry = DirectRegistry(direct_users_path(behavior.ambient.dir))
+    quota = ChatQuotaTracker(quota_path(behavior.ambient.dir))
 
     # 联网搜索/抓取：DeepSeek 的 /v1/tools/{search,fetch} 作为内置工具会话挂在 MCP 之后。
     # 全局有 api_key 时即常驻会话，是否对某一群暴露由该群的 web.enabled 决定（支持全局关、单群开）。
@@ -334,6 +353,7 @@ async def assemble(
             behavior.web.api_key or "",
             billing=billing,
             cfg_of=group_config.web_for,
+            direct_cfg_of=direct_config.web_for,
         )
         if not web_session.configured:
             web_session = None
@@ -364,9 +384,10 @@ async def assemble(
     extras.append(GroupTuningToolSession(group_config))
 
     # 对话模型来自「生效组合」的 chat；默认模型（llm 段）不跟着变，它是所有链的最后一档。
+    default_pid = settings.profiles.default_chat_profile()
     default_llm_cfg = settings.default_llm()
-    llm = _build_llm(default_llm_cfg, billing=billing)
     pool_holder: list[AgentPool | None] = [None]
+    llm_holder: list[ModelClient | None] = [None]
     video_llm = _build_video_llm(settings, billing=billing) if billing is not None else _build_video_llm(settings)
     video_llm_holder: list[ModelClient | None] = [video_llm]
 
@@ -376,14 +397,19 @@ async def assemble(
             return dedicated
         pool = pool_holder[0]
         if pool is None:
-            return llm
+            fallback = llm_holder[0]
+            if fallback is None:
+                raise ConfigError("视频模型尚未装配完成")
+            return fallback
         ctx: ToolCallContext = tool_context_now()
-        return pool.resolve(ctx.channel, ctx.channel_id).agent.llm
+        scope_id = ctx.user_id if ctx.channel == "direct" else ctx.channel_id
+        return pool.resolve(ctx.channel, scope_id).agent.llm
 
     video_session = VideoToolSession(
         behavior.video,
         _resolve_video_llm,
         cfg_of=group_config.video_for,
+        direct_cfg_of=direct_config.video_for,
     )
     extras.append(video_session)
     if behavior.video.enabled:
@@ -437,36 +463,23 @@ async def assemble(
     images = HttpImageFetcher(behavior.images)
     prefetcher = HttpImagePrefetcher(behavior.media)
     server_timeouts = _server_timeouts(settings, web=web_session is not None, video=True)
-    agent = Agent(
-        llm=llm,
-        provider=provider,
-        prompt=prompt,
-        cfg=behavior.agent,
-        llm_cfg=default_llm_cfg,
-        server_timeouts=server_timeouts,
-        prefetcher=prefetcher,
-    )
 
-    # 模型预设：为「被生效组合或群绑定组合引用到」的那几套建客户端——没被引用的
-    # 只存在于配置里，不占连接池。默认组已经由上面的 ``llm``/``agent`` 承担。
-    bindings = {
-        item.group: tuple(settings.profiles.chat_chain_for_group(item.group))
-        for item in settings.profiles.bindings
-        if item.group
-    }
-    role_profiles = {role: settings.profile_for_role(role) for role in LLM_ROLES}
-    wanted = set(settings.profiles.presets_in_use())
+    # 模型预设：为「被默认预设、类型默认或绑定引用到」的几套建客户端与 Agent。
+    # 默认角色预设的 chat 与默认 Agent 共享同一个客户端，不再重复建一份。
+    wanted = set(settings.profiles.presets_in_use()) | ({default_pid} if default_pid else set())
+    profile_llms: dict[str, ModelClient] = {}
     profile_agents: dict[str, Agent] = {}
-    llm_clients: list[ModelClient] = [llm]
+    profile_names: dict[str, str] = {"": settings.profile_name("")}
+    llm_clients: list[ModelClient] = []
     if video_llm is not None:
         llm_clients.append(video_llm)
-    profile_names: dict[str, str] = {"": settings.profile_name("")}
     for item in settings.profiles.items:
         if item.id not in wanted:
             continue
         cfg = settings.resolve_llm(item.id)
         client = _build_llm(cfg, billing=billing) if billing is not None else _build_llm(cfg)
         llm_clients.append(client)
+        profile_llms[item.id] = client
         profile_agents[item.id] = Agent(
             llm=client,
             provider=provider,
@@ -481,6 +494,33 @@ async def assemble(
             f"llm profile={item.id} name={profile_names[item.id]} provider={cfg.provider} "
             f"model={cfg.model} base={client.base_url_label} key={'own' if item.llm.api_key else 'inherit'}"
         )
+    default_llm = profile_llms.get(default_pid)
+    default_agent = profile_agents.get(default_pid) if default_pid else None
+    if default_llm is None:
+        default_llm = (
+            _build_llm(default_llm_cfg, billing=billing)
+            if billing is not None
+            else _build_llm(default_llm_cfg)
+        )
+        llm_clients.append(default_llm)
+    if default_pid:
+        profile_llms[default_pid] = default_llm
+    if default_agent is None:
+        default_agent = Agent(
+            llm=default_llm,
+            provider=provider,
+            prompt=prompt,
+            cfg=behavior.agent,
+            llm_cfg=default_llm_cfg,
+            server_timeouts=server_timeouts,
+            prefetcher=prefetcher,
+        )
+    if default_pid:
+        profile_agents[default_pid] = default_agent
+        profile_names.setdefault(default_pid, settings.profile_name(default_pid))
+    llm_holder[0] = default_llm
+    agent = default_agent
+
     stickers = None
     sticker_llm = _build_sticker_llm(settings, billing=billing) if billing is not None else _build_sticker_llm(settings)
     if sticker_llm is not None:
@@ -500,15 +540,20 @@ async def assemble(
         f"send={behavior.stickers.send_enabled} dir={behavior.stickers.dir}"
     )
     agent_pool = AgentPool(
-        default=agent,
+        default=default_agent,
         agents=profile_agents,
-        bindings=bindings,
         names=profile_names,
-        roles=role_profiles,
-        # 未绑定群用生效组合的对话模型；链尾仍是上面的顶层 llm
-        active=settings.profile_for_role(ROLE_CHAT),
+        profiles=settings.profiles,
+        quota=quota,
+        llm_clients=profile_llms,
     )
     pool_holder[0] = agent_pool
+    bindings = {
+        item.group: tuple(settings.profiles.chat_chain_for_group(item.group))
+        for item in settings.profiles.bindings
+        if item.group
+    }
+    role_profiles = {role: settings.profile_for_role(role) for role in LLM_ROLES}
     if any(role_profiles.values()):
         log.info(
             "role models="
@@ -528,7 +573,7 @@ async def assemble(
         )
     # 群风格适应（只学「怎么说」与每群接话分值）。采样与旁听共用接收通路：
     # ambient.enabled=false 时只有被点名的消息能进样本。
-    style = StyleLearner(behavior.style, llm=llm, cfg_of=group_config.style_for)
+    style = StyleLearner(behavior.style, llm=default_llm, cfg_of=group_config.style_for)
     log.info(
         f"style adapt={'on' if behavior.style.enabled else 'off'} "
         f"observe={behavior.style.min_messages} full={behavior.style.full_after_messages} "
@@ -545,7 +590,7 @@ async def assemble(
 
     groupkb = GroupKnowledge(
         behavior.groupkb,
-        llm=llm,
+        llm=default_llm,
         cfg_of=group_config.groupkb_for,
         llm_routes_of=_group_llm_routes,
     )
@@ -560,6 +605,7 @@ async def assemble(
         behavior.memory,
         store=SessionStore(behavior.memory.dir) if behavior.memory.persist else None,
         cfg_of=group_config.memory_for,
+        direct_cfg_of=lambda uid: direct_config.resolve(uid).memory,
     )
     log.info(
         f"session persist={'on' if behavior.memory.persist else 'off'} "
@@ -578,7 +624,11 @@ async def assemble(
     )
     # 按钮票据：Pipeline 签发（回复里带了按钮），网关校验（按钮被点）。
     # 必须是同一个实例——两份表各记各的，过期判定就形同虚设。
-    tickets = ButtonTicketStore(behavior.reply, cfg_of=group_config.reply_for)
+    tickets = ButtonTicketStore(
+        behavior.reply,
+        cfg_of=group_config.reply_for,
+        direct_cfg_of=lambda uid: direct_config.resolve(uid).reply,
+    )
 
     def _bot_name(group_id: str) -> str:
         """该群生效的机器人显示名：聊天记录里显示成发言人的名字。"""
@@ -609,6 +659,7 @@ async def assemble(
             name_of=_bot_name,
             account_id=account.id,
             account_name=account.name,
+            direct_record_enabled=lambda: settings.behavior.direct.record_chat,
         )
     primary_account_id = accounts[0].id
     # AppContext.channel 保留为默认账号的原始通道（兼容旧调用：群目录等）
@@ -642,7 +693,13 @@ async def assemble(
     control = GroupControl()
     # 灰区判官：``judge_enabled`` 可以按群覆盖，所以实例要常备——按全局开关决定建不建，
     # 会让「全局关、某个群单独开」静默失效。不用它的时候成本只是一个引用。
-    judge = LLMJudge(llm, behavior.ambient, names=behavior.ambient.names, cfg_of=group_config.ambient_for)
+    judge = LLMJudge(
+        default_llm,
+        behavior.ambient,
+        names=behavior.ambient.names,
+        cfg_of=group_config.ambient_for,
+        llm_for_group=agent_pool.join_prefilter_llm,
+    )
     pipeline = Pipeline(
         agent=agent,
         memory=memory,
@@ -656,6 +713,8 @@ async def assemble(
         ambient_cfg=behavior.ambient,
         ambient_cfg_of=group_config.ambient_for,
         group_cfg_of=group_config.resolve,
+        group_config=group_config,
+        direct_config=direct_config,
         blocklist=blocklist,
         tickets=tickets,
         limiter=limiter,
@@ -664,9 +723,11 @@ async def assemble(
         groupkb=groupkb,
         control=control,
         tts=tts,
+        tts_cfg=behavior.tts,
         voice_prob=tts_cfg.proactive_voice_prob,
         journal=journal,
         agents=agent_pool,
+        quota=quota,
         stickers=stickers,
     )
     watcher = AmbientWatcher(
@@ -728,6 +789,8 @@ async def assemble(
                 account=account,
                 channel=raw_channels[account.id],
                 group_map=account_map,
+                direct_registry=direct_registry,
+                direct_config=direct_config,
             )
         )
     gateway = gateways[0]
@@ -736,7 +799,7 @@ async def assemble(
         settings=settings,
         provider=provider,
         probe=report,
-        llm=llm,
+        llm=default_llm,
         llms=llm_clients,
         prompt=prompt,
         agent=agent,
@@ -749,6 +812,10 @@ async def assemble(
         participation=participation,
         control=control,
         group_config=group_config,
+        tickets=tickets,
+        direct_config=direct_config,
+        direct_registry=direct_registry,
+        quota=quota,
         blocklist=blocklist,
         watcher=watcher,
         style=style,
@@ -763,6 +830,7 @@ async def assemble(
         sticker_llm=sticker_llm,
         video_llm=video_llm,
         billing=billing,
+        judge=judge,
     )
 
 
@@ -802,6 +870,13 @@ async def hot_reload(context: AppContext, fresh: Settings) -> ReloadResult:
     behavior = context.settings.behavior
     rebuilt: list[str] = []
 
+    # 覆盖仓库默认对象随 settings.behavior 原地热更已自动生效；有显式 updater 的
+    # 实现（测试替身或后续扩展）顺带同步一次，避免默认对象被替换后引用悬空。
+    for store in (getattr(context, "group_config", None), getattr(context, "direct_config", None)):
+        updater = getattr(store, "update_default", None)
+        if callable(updater):
+            updater(behavior)
+
     if "limiter" in plan.rebuild:
         context.pipeline.limiter.reconfigure(
             behavior.concurrency.max_concurrent,
@@ -809,7 +884,8 @@ async def hot_reload(context: AppContext, fresh: Settings) -> ReloadResult:
         )
         rebuilt.append("limiter")
     if "llm" in plan.rebuild or "profiles" in plan.rebuild:
-        await _rebuild_models(context, force_default="llm" in plan.rebuild)
+        force_default = "llm" in plan.rebuild or any(path.startswith("llm.") for path in plan.hot)
+        await _rebuild_models(context, force_default=force_default)
         rebuilt.append("llm")
     if getattr(context, "stickers", None) is not None:
         if any(path.startswith("stickers.") for path in plan.hot):
@@ -832,25 +908,31 @@ async def hot_reload(context: AppContext, fresh: Settings) -> ReloadResult:
 
     # 装配时按值拷贝的两项，改了配置要同步过去
     context.pipeline.queue_wait_s = behavior.concurrency.queue_wait_s
-    # 学习类后台归纳也用默认模型：换了客户端要跟着换，否则还在用旧 key
-    if "llm" in rebuilt:
-        context.style.set_llm(context.llm)
-        context.groupkb.set_llm(context.llm)
-    # 判官实例是装配时建的：主模型变了要重装；开关改为按群判定，实例常备不回收
+    # 判官实例是装配时建的：主模型变了要换客户端；开关改为按群判定，实例常备不回收
     store = getattr(context, "group_config", None)
     if "llm" in rebuilt or "ambient.judge_enabled" in plan.hot:
-        context.watcher.set_judge(
-            LLMJudge(
+        watcher = getattr(context, "watcher", None)
+        judge = getattr(context, "judge", None)
+        if judge is None:
+            agents = getattr(context, "agents", None)
+            judge = LLMJudge(
                 context.llm,
                 behavior.ambient,
                 names=behavior.ambient.names,
                 cfg_of=store.ambient_for if store is not None else None,
+                llm_for_group=getattr(agents, "join_prefilter_llm", None),
             )
-        )
-    if store is not None and (plan.hot or plan.rebuild):
-        revalidated = store.revalidate()
-        if revalidated:
-            get_logger(stage="config").info(f"group config revalidated adjusted={len(revalidated)}")
+            if hasattr(context, "judge"):
+                context.judge = judge
+        if watcher is not None:
+            set_judge = getattr(watcher, "set_judge", None)
+            if callable(set_judge):
+                set_judge(judge)
+    for store in (getattr(context, "group_config", None), getattr(context, "direct_config", None)):
+        if store is not None and (plan.hot or plan.rebuild):
+            revalidated = store.revalidate()
+            if revalidated:
+                get_logger(stage="config").info(f"config overrides revalidated adjusted={len(revalidated)}")
 
     get_logger(stage="config").info(
         f"config reloaded hot={len(plan.hot)} restart={len(plan.restart)} "
@@ -864,6 +946,25 @@ def _new_client(context: AppContext, cfg: LLMConfig) -> ModelClient:
     client = _build_llm(cfg, billing=billing) if billing is not None else _build_llm(cfg)
     context.llms.append(client)
     return client
+
+
+def _refresh_aux_llms(context: AppContext) -> None:
+    """把所有后台/辅助模型消费者切到当前默认客户端（热重载重建模型后必调）。"""
+    default_llm = context.llm
+    for name in ("style", "groupkb"):
+        setter = getattr(getattr(context, name, None), "set_llm", None)
+        if callable(setter):
+            setter(default_llm)
+    agents = getattr(context, "agents", None)
+    resolver = getattr(agents, "join_prefilter_llm", None)
+    judge = getattr(context, "judge", None)
+    if judge is not None:
+        set_llm = getattr(judge, "set_llm", None)
+        if callable(set_llm):
+            set_llm(default_llm)
+        set_group = getattr(judge, "set_llm_for_group", None)
+        if callable(set_group):
+            set_group(resolver)
 
 
 def _swap_client(context: AppContext, agent: Agent, cfg: LLMConfig) -> None:
@@ -885,7 +986,7 @@ async def _drain_retired(context: AppContext) -> None:
 
 
 async def _rebuild_models(context: AppContext, *, force_default: bool) -> None:
-    """按当前配置重建模型客户端与按群路由；没变化的套保持原客户端，不重开连接。
+    """按当前配置重建模型客户端与角色路由；没变化的套保持原客户端，不重开连接。
 
     ``force_default`` 来自 diff：顶层 ``llm`` 段是引用，热更之后 ``agent.llm_cfg``
     已经等于新值，拿它比较永远为假——只有「这一轮确实改了 llm 段」能作为依据。
@@ -893,6 +994,7 @@ async def _rebuild_models(context: AppContext, *, force_default: bool) -> None:
     settings = context.settings
     behavior = settings.behavior
     default_cfg = settings.default_llm()
+    default_pid = settings.profiles.default_chat_profile()
     timeouts = _server_timeouts(
         settings,
         web=any(isinstance(item, WebToolSession) for item in context.provider.extras),
@@ -901,50 +1003,67 @@ async def _rebuild_models(context: AppContext, *, force_default: bool) -> None:
 
     if force_default or context.agent.llm_cfg != default_cfg:
         _swap_client(context, context.agent, default_cfg)
-        context.llm = context.agent.llm
+    default_agent = context.agent
+    default_llm = default_agent.llm
+    context.llm = default_llm
 
     pool = context.agents
-    bindings = {
-        item.group: tuple(settings.profiles.chat_chain_for_group(item.group))
-        for item in settings.profiles.bindings
-        if item.group
-    }
-    role_profiles = {role: settings.profile_for_role(role) for role in LLM_ROLES}
-    wanted = set(settings.profiles.presets_in_use())
-    names = {"": settings.profile_name("")}
+    wanted = set(settings.profiles.presets_in_use()) | ({default_pid} if default_pid else set())
 
     # 解绑或删掉的套不再占连接：从路由表里摘掉，客户端随进程退出释放
     for profile_id in list(pool.agents):
         if profile_id not in wanted:
             pool.agents.pop(profile_id, None)
 
+    profile_agents: dict[str, Agent] = {}
+    profile_llms: dict[str, LLMClient] = {}
+    names: dict[str, str] = {"": settings.profile_name("")}
     for item in settings.profiles.items:
         if item.id not in wanted:
             continue
         cfg = settings.resolve_llm(item.id)
-        agent = pool.agents.get(item.id)
-        if agent is None:
-            pool.agents[item.id] = Agent(
-                llm=_new_client(context, cfg),
-                provider=context.provider,
-                prompt=context.prompt,
-                cfg=behavior.agent,
-                llm_cfg=cfg,
-                server_timeouts=timeouts,
-                prefetcher=context.prefetcher,
-            )
-        elif agent.llm_cfg != cfg:
-            _swap_client(context, agent, cfg)
+        if item.id == default_pid:
+            agent = default_agent
+            if agent.llm_cfg != cfg:
+                _swap_client(context, agent, cfg)
+        else:
+            agent = pool.agents.get(item.id)
+            if agent is None:
+                agent = Agent(
+                    llm=_new_client(context, cfg),
+                    provider=context.provider,
+                    prompt=context.prompt,
+                    cfg=behavior.agent,
+                    llm_cfg=cfg,
+                    server_timeouts=timeouts,
+                    prefetcher=getattr(context, "prefetcher", None),
+                )
+            elif agent.llm_cfg != cfg:
+                _swap_client(context, agent, cfg)
+        profile_agents[item.id] = agent
+        profile_llms[item.id] = agent.llm
         names[item.id] = item.name or item.id
+        pool.agents[item.id] = agent
 
-    for agent in (context.agent, *pool.agents.values()):
+    if default_pid:
+        profile_agents[default_pid] = default_agent
+        profile_llms[default_pid] = default_agent.llm
+        names.setdefault(default_pid, settings.profile_name(default_pid))
+        pool.agents[default_pid] = default_agent
+
+    default_llm = default_agent.llm
+    context.llm = default_llm
+    for agent in (default_agent, *pool.agents.values()):
         agent.server_timeouts = dict(timeouts)
 
-    pool.default = context.agent
-    pool.bindings = bindings
-    pool.names = names
-    pool.active = settings.profile_for_role(ROLE_CHAT)
-    pool.roles = {role: profile for role, profile in role_profiles.items() if profile}
+    pool.update_profiles(
+        settings.profiles,
+        agents=profile_agents,
+        names=names,
+        llm_clients=profile_llms,
+        default=default_agent,
+    )
+    _refresh_aux_llms(context)
     await _drain_retired(context)
 
 
@@ -979,6 +1098,11 @@ async def _rebuild_tts(context: AppContext) -> None:
     previous = context.pipeline.tts
     context.pipeline.tts = tts
     context.pipeline.voice_prob = max(0.0, min(1.0, float(cfg.proactive_voice_prob)))
+    apply_config = getattr(context.pipeline, "apply_config", None)
+    if callable(apply_config):
+        apply_config(context.settings.behavior)
+    else:
+        context.pipeline.tts_cfg = cfg
     context.prompt.set_voice_ok(bool(cfg.enabled and tts is not None))
     await _close_if_possible(previous)
 
@@ -989,12 +1113,14 @@ async def _rebuild_web(context: AppContext) -> None:
     configured = bool((cfg.api_key or "").strip())
     billing = getattr(context, "billing", None)
     store = getattr(context, "group_config", None)
+    direct_store = getattr(context, "direct_config", None)
     session = (
         WebToolSession(
             cfg,
             cfg.api_key or "",
             billing=billing,
             cfg_of=store.web_for if store is not None else None,
+            direct_cfg_of=direct_store.web_for if direct_store is not None else None,
         )
         if configured
         else None
@@ -1017,6 +1143,7 @@ async def _rebuild_video(context: AppContext) -> None:
     """替换视频理解模型与会话；MCP 与联网会话不动。"""
     cfg = context.settings.behavior.video
     store = getattr(context, "group_config", None)
+    direct_store = getattr(context, "direct_config", None)
     billing = getattr(context, "billing", None)
     client = (
         _build_video_llm(context.settings, billing=billing)
@@ -1037,12 +1164,14 @@ async def _rebuild_video(context: AppContext) -> None:
         if dedicated is not None:
             return dedicated
         ctx = tool_context_now()
-        return context.agents.resolve(ctx.channel, ctx.channel_id).agent.llm
+        scope_id = ctx.user_id if ctx.channel == "direct" else ctx.channel_id
+        return context.agents.resolve(ctx.channel, scope_id).agent.llm
 
     session = VideoToolSession(
         cfg,
         _resolve_video_llm,
         cfg_of=store.video_for if store is not None else None,
+        direct_cfg_of=direct_store.video_for if direct_store is not None else None,
     )
     kept = [item for item in context.provider.extras if not isinstance(item, VideoToolSession)]
     for item in context.provider.replace_extras([*kept, session]):
@@ -1170,6 +1299,14 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
             console.attach_group_accounts(context.account_map)
             # 分群接话配置：与运行期共用同一个 store，写盘后立即影响判定
             console.attach_group_config(context.group_config)
+            console.attach_direct_state(
+                direct_registry=context.direct_registry,
+                direct_config=context.direct_config,
+                quota=context.quota,
+                agents=context.agents,
+                memory=context.memory,
+                tickets=context.tickets,
+            )
             console.attach_observe_status(context.watcher.observe_status)
             console.attach_blocklist(context.blocklist)
             # 聊天记录：网关与回复通道写的就是这份内存

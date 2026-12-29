@@ -11,7 +11,8 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 
 `config.yaml` 含密钥，因此**不入库**（`.gitignore` 已排除）；仓库里提交的是空模板。
 `tests/test_config.py::test_shipped_example_template_only_needs_filling` 锁着这条：
-模板解析后必须只差 4 个必填项（QQ 两项 + 模型两项）与 `mcp.servers[0].url`，**别往模板里塞真实值**。
+模板解析后必须只差 4 个必填项（QQ 两项 + `profiles.items[0].llm` 的 `api_key` / `model`）与
+`mcp.servers[0].url`，**别往模板里塞真实值**。
 
 缺任何必填项时启动直接打印清单并以**退出码 2** 结束，不抛裸栈：
 
@@ -32,8 +33,8 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 | 顺序 | 段 | 什么时候会打开它 |
 |---|---|---|
 | 1 | `secrets` | 只填一次：QQ 的 AppID / AppSecret |
-| 2 | `llm` | **默认模型**：所有路由的最后一道网；换模型、换厂商、换 key、调思考档位 |
-| 2.1 | `profiles` | **模型预设 + 角色组合 + 群绑定**：在控制台「模型配置 / 群聊管理」两页维护（可选；不配就全部走 `llm`） |
+| 2 | `profiles` | **模型配置**：平级模型列表 + 不可删默认角色预设 + 超量降级 + 群聊/单聊绑定；在控制台「模型配置 / 群聊管理 / 单聊管理」三页维护 |
+| 2.1 | `direct` | **单聊控制**：私聊回复开关、准入模式与聊天记录 |
 | 3 | `mcp` | 只填一次：知识库地址与鉴权 |
 | 4–5 | `web` / `tts` | 开可选外部服务时 |
 | 6–9 | `bot` / `reply` / `images` / `media` | 调触发与输出形态 |
@@ -42,12 +43,12 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 | 13–17 | `agent` / `memory` / `concurrency` / `logging` / `webui` | 排障与容量 |
 | 18 | `stickers` | 调群聊表情的收集、学习和发送 |
 
-凭据跟着所属段落走：模型 key 在 `llm.api_key`、MCP 鉴权在 `mcp.auth_token`、搜索 key 在 `web.api_key`、语音 key 在 `tts.api_key`。
+凭据跟着所属段落走：模型 key 在 `profiles.items[].llm.api_key`、MCP 鉴权在 `mcp.auth_token`、搜索 key 在 `web.api_key`、语音 key 在 `tts.api_key`。
 `secrets` 只剩 QQ 三项（它们没有别的段可归）。
 
 ## secrets
 
-只放 QQ 开放平台的凭据。模型 / MCP / 搜索的密钥跟着所属段落走（`llm.api_key`、`mcp.auth_token`、
+只放 QQ 开放平台的凭据。模型 / MCP / 搜索的密钥跟着所属段落走（`profiles.items[].llm.api_key`、`mcp.auth_token`、
 `web.api_key`）——配一件事只翻一处。
 
 | 字段 | 必填 | 说明 |
@@ -85,32 +86,88 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 **代理为什么默认关**：MCP 目标常是内网地址（如 `192.168.1.10`），走环境代理会被劫持返回 502。
 日志里的 `proxy=off|env|explicit` 维度就是为此设计的——连不上时先看它。
 
-## llm（默认模型）
+## profiles（模型配置）
 
-**这一段就是「默认模型配置」**：账号、模型名、端点、思考档位、重试、代理都在这里。
-它在控制台「模型配置」页顶部的「默认模型配置」卡里编辑（点「编辑」），其他页面不显示这一段。
-只有这一处能决定默认模型，模型预设不能替代它。控制台只放常用字段，
-`retry_base_s` / `join_*` / `stop_sequences` / `extra_body` 等高级项仍可直接写 YAML。
+`profiles` 是唯一的模型配置段：平级模型列表、角色预设、超量降级以及群聊 / 单聊绑定都在这里。
+控制台「模型配置」页维护模型列表与角色预设，「群聊管理 / 单聊管理」页选择各会话的默认角色预设与精确绑定。
+
+```yaml
+profiles:
+  items:
+    - id: main                 # 模型预设 id：角色预设与绑定都靠它；不能有空白，最长 32 字符
+      name: 主力模型            # 显示名；留空时界面用 id
+      llm:
+        provider: openai
+        api_key: "sk-..."      # 每套模型各自维护自己的 key
+        model: "deepseek-chat"
+        temperature: 0.3
+    - id: cheap
+      name: 便宜模型
+      llm:
+        provider: openai
+        base_url: "https://api.deepseek.com/v1"
+        api_key: "sk-..."
+        model: "deepseek-flash"
+  role_presets:
+    - id: default              # 默认角色预设：必须存在、id 固定、不可删除
+      name: 默认角色预设
+      roles:
+        chat: main             # 用户看得见的对话
+        join_prefilter: ""     # 接话前预判（仅群聊；留空跟随 chat）
+      downgrade:
+        enabled: false
+        model: ""
+        max_turns: 0
+        window: daily
+    - id: cheap-chat
+      name: 便宜对话
+      roles:
+        chat: cheap
+        join_prefilter: main
+      downgrade:
+        enabled: true
+        model: main
+        max_turns: 50
+        window: daily
+  group_default_preset: ""     # 群聊默认角色预设；留空 = default
+  direct_default_preset: ""    # 单聊默认角色预设；留空 = default
+  bindings:
+    - group: "B1A2C3D4..."
+      preset: cheap-chat
+  direct_bindings:
+    - user: "USER_OPENID..."
+      preset: cheap-chat
+```
+
+### items（模型预设）
+
+每个条目是一套完整模型参数（`items[].llm` 是完整的 `LLMConfig`），只管「对话模型」：
+`web` / `tts` 用自己的独立配置，不跟随绑定；表情包打标固定读 `stickers.learn_profile`，
+视频理解固定读 `video.profile`，都不随预设切换。
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `provider` | `openai` | `openai` / `anthropic` / `responses` / `gemini`；决定接口协议与默认端点（旧厂商名 `deepseek` / `doubao` / `astraflow_gemini` 会自动折叠） |
-| `api_key` | **必填** | 大模型 API Key |
-| `base_url` | 空 | 端点；留空用 `provider` 对应协议的默认地址（OpenAI/Anthropic/Responses 带 `/v1`、Gemini 带 `/v1beta`） |
-| `model` | **必填** | 模型名，必须支持 function calling |
-| `vision_model` | 空 | 读图或解析视频（含音频/视频媒体）时改用这个模型；**留空即复用 `model`** |
-| `temperature` | `0.3` | 降低发散；开启思考后服务端会忽略它 |
-| `max_tokens` | `0` | 0 = 不传，跟随服务端默认。**思考内容也计入**，设 1024 会让回复被切断 |
-| `timeout_s` | `60` | 单次调用超时 |
-| `max_retries` | `2` | 429 / 5xx / 连接失败 / 超时的额外尝试；4xx **永不重试** |
-| `retry_base_s` | `0.5` | 指数退避基数（带 0.5~1.5 抖动） |
-| `thinking` | 空 | `enabled` / `disabled`。由对应协议客户端按规范映射（OpenAI 如需私有 `thinking` 字段请写进 `extra_body`） |
-| `reasoning_effort` | 空 | `low` / `high` / `max` |
-| `join_thinking` / `join_reasoning_effort` | 空 | 主动接话单独覆盖；留空继承上面两项 |
-| `stop_sequences` | 四个角色标记 | 命中即截断。默认 `\n\nAssistant:` / `\n\nUser:` / `\nAssistant:` / `\nUser:`——模型偶尔在短回复后续写下一轮对话。空列表 = 不传；最多取前 4 个 |
-| `extra_body` | `{}` | 其它网关私有字段原样透传 |
-| `proxy` | 空 | 出网代理，**只作用于 LLM**。必须带协议头；留空 = 直连，也不读 `HTTP_PROXY` / `HTTPS_PROXY` |
-| `proxy_enabled` | `false` | 代理开关：**默认关**，填了地址也要打开才生效；换厂商只翻这个开关，不用删地址 |
+| `id` | 必填 | 模型预设 id：角色预设与绑定都靠它；不能有空白，最长 32 字符，同一段内唯一 |
+| `name` | 空 | 显示名；留空时界面与日志用 `id` |
+| `llm.provider` | `openai` | `openai` / `anthropic` / `responses` / `gemini`；决定接口协议与默认端点（旧厂商名 `deepseek` / `doubao` / `astraflow_gemini` 会自动折叠） |
+| `llm.api_key` | **必填** | 该模型的 API Key；每套模型各自维护，不再继承顶层 key |
+| `llm.base_url` | 空 | 端点；留空用 `provider` 对应协议的默认地址（OpenAI/Anthropic/Responses 带 `/v1`、Gemini 带 `/v1beta`）。`base_url` 不继承，留空就按该组自己的 `provider` 取默认端点 |
+| `llm.model` | **必填** | 模型名，必须支持 function calling |
+| `llm.vision_model` | 空 | 读图或解析视频（含音频/视频媒体）时改用这个模型；**留空即复用 `model`** |
+| `llm.temperature` | `0.3` | 降低发散；开启思考后服务端会忽略它 |
+| `llm.max_tokens` | `0` | 0 = 不传，跟随服务端默认。**思考内容也计入**，设 1024 会让回复被切断 |
+| `llm.timeout_s` | `60` | 单次调用超时，必须小于 `agent.total_timeout_s` |
+| `llm.max_retries` | `2` | 429 / 5xx / 连接失败 / 超时的额外尝试；4xx **永不重试** |
+| `llm.retry_base_s` | `0.5` | 指数退避基数（带 0.5~1.5 抖动） |
+| `llm.thinking` | 空 | `enabled` / `disabled`。由对应协议客户端按规范映射（OpenAI 如需私有 `thinking` 字段请写进 `extra_body`） |
+| `llm.reasoning_effort` | 空 | `low` / `high` / `max` |
+| `llm.join_thinking` / `llm.join_reasoning_effort` | 空 | 主动接话单独覆盖；留空继承上面两项 |
+| `llm.stop_sequences` | 四个角色标记 | 命中即截断。默认 `\n\nAssistant:` / `\n\nUser:` / `\nAssistant:` / `\nUser:`——模型偶尔在短回复后续写下一轮对话。空列表 = 不传；最多取前 4 个 |
+| `llm.extra_body` | `{}` | 其它网关私有字段原样透传；不能覆盖 `model` / `messages` / `tools` / `tool_choice` / `stream` |
+| `llm.proxy` | 空 | 出网代理，**只作用于 LLM**。必须带协议头；留空 = 直连，也不读 `HTTP_PROXY` / `HTTPS_PROXY` |
+| `llm.proxy_enabled` | `false` | 代理开关：**默认关**，填了地址也要打开才生效；换厂商只翻这个开关，不用删地址 |
+| `llm.cache` / `llm.cache_ttl_s` | `false` / `3600` | 仅 `gemini`：显式缓存，复用稳定提示词前缀（与工具互斥）；详情见 [`CACHING.md`](CACHING.md) |
+| `llm.billing_*` | 留空 | 计费单价覆盖，见 §费用计价与系统能力 |
 
 `deepseek-flash` / 豆包主力模型原生支持图像（JPEG/PNG/GIF/WebP，data URL 或公网 URL，单图 ≤32MB），
 所以 `vision_model` 是可选覆盖项，一般不用配。
@@ -118,7 +175,7 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 **容器里指向宿主机代理要写 `host.docker.internal:7890`**：容器内的 `127.0.0.1` 是容器自己。
 代理只给 LLM 一条链路：`mcp` / `web` / `images` 各有自己的 `use_env_proxy` / `proxy`，
 默认全关（内网地址被代理劫持会 502），QQ 网关也不受影响。
-配了 `llm.proxy` 并打开 `proxy_enabled` 才用它自建连接池并 `trust_env=False`，
+配了 `items[].llm.proxy` 并打开 `proxy_enabled` 才用它自建连接池并 `trust_env=False`，
 进程环境变量不会再叠加进来；开关关掉时地址照旧保留，只是不生效。
 
 ### 思考档位
@@ -133,7 +190,7 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
   服务端静默忽略，等于配了个假开关。想关思考用 `thinking: disabled`；
 - 关闭思考时 `effort_for()` 会把强度一并置空。
 
-**按场景分档**：`Agent.run(mode=...)` 通过 `llm.effort_for(mode)` 取档，`mode="join"` 走 `join_*`。
+**按场景分档**：`Agent.run(mode=...)` 通过 `items[].llm.effort_for(mode)` 取档，`mode="join"` 走 `join_*`。
 接话预算是 `ambient.budget_s`（默认 25s）：跟问答共用 `high` 会思考到超时后被静默丢弃。
 要么把 `join_*` 降档，要么放大这个预算。
 
@@ -151,9 +208,9 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 
 ### 多协议（OpenAI / Anthropic / Responses / Gemini）
 
-`llm.provider` 选择接口协议，配合 `base_url` 对接任意兼容厂商：
+`items[].llm.provider` 选择接口协议，配合 `base_url` 对接任意兼容厂商：
 
-| provider | 协议 | 默认端点（`llm.base_url` 留空时） | 思考映射 |
+| provider | 协议 | 默认端点（`items[].llm.base_url` 留空时） | 思考映射 |
 |---|---|---|---|
 | `openai` | Chat Completions (`/chat/completions`) | `https://api.openai.com/v1` | `reasoning_effort`（`disabled` 时不发） |
 | `anthropic` | Anthropic Messages (`/v1/messages`) | `https://api.anthropic.com/v1` | `thinking.budget_tokens`（1024 / 8192 / 24576） |
@@ -184,84 +241,91 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
   - 不发送 `stop`（Responses API 不支持）；开启推理时省略 `temperature`。
   - 多轮工具调用的 `reasoning` 项通过 `ToolCall.extra_content` 原样回传。
 
-`llm.base_url` 填了就覆盖上表默认地址（自建网关 / 私有化部署）。
+`items[].llm.base_url` 填了就覆盖上表默认地址（自建网关 / 私有化部署）。
 
-**必须手改的只有三项**（换厂商时）：`llm.provider`（选择协议）、`llm.base_url`（非默认端点时填写）以及 `llm.api_key` / `llm.model`。
+**必须手改的只有三项**（换厂商时）：`items[].llm.provider`（选择协议）、`items[].llm.base_url`（非默认端点时填写）以及 `items[].llm.api_key` / `items[].llm.model`。
 主力模型原生支持读图时 `vision_model` 留空即可。
 
 **切换三步**：
 
-1. `llm.provider` 选定协议，`llm.base_url` 填目标网关端点（官方端点可留空）；
-2. `llm.api_key` 换该厂商的 key，`llm.model` 换模型名（各家不通用）；
+1. `items[].llm.provider` 选定协议，`items[].llm.base_url` 填目标网关端点（官方端点可留空）；
+2. `items[].llm.api_key` 换该厂商的 key，`items[].llm.model` 换模型名（各家不通用）；
 3. `web` / `tts` 走的是独立接口，与主模型无关：继续用就在 `web.api_key` / `tts.api_key` 各填对应 key（**开启时必填，没有回落**），否则关掉这两段。
 
 生效确认看启动日志的 `llm provider=... base=... proxy=...` 与 `config loaded model=... effort=...`。
 
-## profiles（模型预设 + 角色组合）
+### role_presets（角色预设与超量降级）
 
-三层各管一件事：`items` 只放**模型参数**，`role_presets` 把角色指到某个模型，
-`bindings` 决定**哪个群用哪套组合**。没配任何组合时全部走默认模型（`llm` 段）；绑定只对群聊生效，
-私聊与频道走「默认组合」。
+`role_presets` 把角色指到某个模型预设；角色值是 `items[].id`，指向不存在的 id 启动直接报错。
 
-```yaml
-profiles:
-  items:                       # 模型预设：只有参数，不含「谁用它」
-    - id: "p1"                 # 组合与绑定都靠它；不能有空白，最长 32 字符
-      name: "便宜模型"          # 显示名；留空时界面用 id
-      llm:
-        provider: openai
-        base_url: "https://api.deepseek.com/v1"
-        # 留空 = 复用默认模型的 api_key：同厂商换模型时只改 model
-        api_key: ""
-        model: "deepseek-chat"
-        temperature: 0.7
-    - id: "p3"
-      name: "Gemini"
-      llm:
-        provider: gemini
-        base_url: "https://api.modelverse.cn/v1beta"
-        model: "gemini-3.8-flash"
-  role_presets:                # 角色组合：一套模型搭配
-    - id: "main"
-      name: "Gemini 主力"
-      roles:
-        chat: "p3"             # 群友看得见的回复
-        join_prefilter: "p1"   # 接话前判断"要不要开口"，用户看不见
-  active: "main"               # 进程生效的组合：未绑定群与后台调用用它
-  bindings:                    # 群 → 一套角色组合
-    # 控制台下拉只列「群风格」已经记录过的群；手写时可填任意真实群 id。
-    - group: "B1A2C3D4..."
-      preset: "main"
-```
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `id` | 必填 | 角色预设 id；同一段内唯一；`default` 固定为默认角色预设，不可删除、不可改 id |
+| `name` | 空 | 显示名；`default` 留空时显示「默认角色预设」 |
+| `roles.chat` | 必填（默认预设） | 对话模型（模型预设 id）；默认角色预设必须指定 |
+| `roles.join_prefilter` | 空 | 接话前的「要不要开口」预判模型；**只对群聊生效，单聊会清空并跳过预筛**；留空回落该会话的 `chat` |
+| `downgrade.enabled` | `false` | 是否开启每日对话轮数超限降级 |
+| `downgrade.model` | 空 | 降级使用的模型预设 id；开启时必填（留空会沿用默认角色预设的降级模型，最终仍须指向有效 id） |
+| `downgrade.max_turns` | `0` | 当天对话轮数阈值；开启时必须大于 0，达到后改用降级模型 |
+| `downgrade.window` | `daily` | 统计窗口，当前只支持按天（UTC+8 自然日） |
 
 规则与边界：
 
-- 组合里的角色值是**模型预设 id**，不是模型名；指向不存在的 id 启动直接报错。
-  为什么按角色拆、新增一个角色要改哪里，见 [`MODELS.md`](MODELS.md)。
-- 角色留空 = 沿用上一层：群绑的组合没写的角色，用「默认组合」里的那一项；
-  默认组合也没写，就用默认模型。所以一套组合只写 `chat` 也能拿去绑群。
-- `bindings[].presets` 按顺序尝试，**链尾自动补默认模型**（不用写，写了也不重复）。
-  只兜模型侧故障（`llm_error` / `llm_timeout`）；工具不可用、整轮超时换模型也救不了。
-- 兜底档只影响「对话失败后换一档」，不参与角色派发——后台调用没有重试链。
-- `active` 只影响进程级：未绑定群、接话预筛、表情打标的默认来源。留空 = 默认模型。
-- `items[].llm` 是完整的 `LLMConfig`。灰区判官跟随「默认组合」的 `chat`；群记忆默认
-  （`groupkb.use_group_model: true`）归纳与长期整合优先走该群绑定的 `chat` 链，未绑定群走默认组合的
-  `chat`，失败逐档回落到默认模型；关掉后固定用默认模型。
-  表情包打标**不在组合里**：它固定读 `stickers.learn_profile`（全局唯一，不跟群换）。
-  搜索与语音使用各自的专用配置。
-- `api_key` 留空继承默认模型；`base_url` **不继承**，留空就按该组自己的 `provider` 取默认端点。
-  「DeepSeek 的地址 + OpenAI 的模型」这种组合请显式填 `base_url`。
-- `model` 必填；`api_key` 与默认模型至少有一个非空。
-- `id` 唯一（模型预设与组合各自唯一），`bindings[].group` 唯一；链里同一套不能重复。
-  指向不存在的 id 启动直接报错。
-- 顶层 `llm` 仍是必填（`api_key` / `model`）：它是所有路由的最后一档，配了组合也不能清空。
-- 只给「被默认组合或群绑定组合引用到」的模型预设建客户端；没被引用的不占连接池。
-- 控制台「模型配置 / 群聊管理」页保存会整段重写本段，段外注释不受影响。
-- 旧写法（`default` / `roles` / `bindings[].profiles`）读进来会折成组合再解析，
-  行为不变；在控制台保存一次即写回新结构。
-- 启动日志会逐条打 `llm chat=<组合里的模型> preset=<组合名> ... default=<默认模型>` 与
-  `group ai bindings=<群>-><档1>/<档2>`，确认某个群到底按什么顺序兜底就看这两行。
-  每次切档还会打 `fallback from profile=... reason=llm_timeout next=...`。
+- 默认角色预设（`id: default`）是所有路由的最后一道网：始终存在、排在第一位、不可删除；
+  名称、角色与降级配置可改。默认角色预设的 `roles.chat` 必须指向 `items` 里存在且填了
+  `model` 与 `api_key` 的模型。
+- 角色留空 = 沿用默认角色预设里对应角色的模型。所以一套预设只写 `chat` 也能拿去绑定。
+- 路由解析顺序：群聊为 `bindings` 精确绑定 → `group_default_preset` → `default`；
+  单聊为 `direct_bindings` 精确绑定 → `direct_default_preset` → `default`；其余渠道走 `default`。
+- 绑定只替换该会话的 `chat` 与降级配置；后台角色（`join_prefilter` 仅群聊）取生效预设合并默认预设后的结果。
+- 降级只在 `enabled: true`、`downgrade.model` 非空且 `max_turns > 0` 时生效；启用但未填
+  `model` 时沿用默认角色预设的 `downgrade.model`。会话当天轮数达到阈值后，候选链切换为
+  「该预设的降级模型 → 默认预设的降级模型 → 默认预设的 `chat`」；未超限时为
+  「生效 `chat` → 默认预设 `chat` → 已启用时的降级模型」。模型侧失败（鉴权、超时、5xx）
+  依次尝试下一档；工具不可用、整轮超时换模型也救不了。
+- 轮数按 `(渠道, 会话标识)` 在当天（UTC+8）累计，存在 `data/chat-quota.json`：只有真正完成
+  一次模型调用或产出正文的问答 / 接话才计数，命令、屏蔽、提前中止与失败重试不消耗额度。
+  控制台群聊 / 单聊管理页显示今日已用与是否已降级，并可「重置今日计数」。
+- `items[].llm` 是完整的 `LLMConfig`。灰区判官跟随默认角色预设的 `chat`；群记忆默认
+  （`groupkb.use_group_model: true`）归纳与长期整合优先走该群绑定的 `chat` 路由，未绑定群走
+  默认角色预设的 `chat`，失败逐档回落；关掉后固定用默认角色预设的 `chat`。
+  表情包打标固定读 `stickers.learn_profile`（全局唯一，不跟群换）；搜索与语音使用各自的专用配置。
+- 装配时只为被默认角色预设、类型默认或绑定（含它们的降级模型）引用到的模型预设建客户端；
+  没被引用的不占连接池。
+- `bindings[].group` 与 `direct_bindings[].user` 各自唯一；`preset` 必填且必须存在。
+- 控制台「模型配置」页保存会整段重写 `profiles`，段外注释不受影响；页面上没有的高级字段
+  （`stop_sequences` / `extra_body` / `join_*` 等）保存时按 id 合并保留。
+- 旧写法读入时自动折叠：顶层 `llm` 段在 `items` 为空时折成一套模型预设（名为「默认模型」，
+  id 为 `legacy_default`）；顶层 `llm.api_key` 在折叠时会补到 `api_key` 留空的模型条目上；
+  `profiles.default` / `roles` 合成「原有配置」预设，旧 `bindings[].profiles` 链只取第一档并折成
+  只含 `chat` 的预设；缺少 `default` 时会自动补齐并排到第一位。在控制台保存一次即写回新结构。
+- 启动日志会打印默认角色预设、群 / 单聊绑定与当前生效模型，确认路由看这些行。
+
+## direct（单聊控制）
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 私聊回复总开关；关闭后所有私聊消息都不回复（仍会记入用户目录） |
+| `access_mode` | `all` | 准入模式：`all` 允许所有人（`block` 用户除外）；`allowlist` 仅允许 `allow` 用户 |
+| `record_chat` | `true` | 是否把单聊消息写入控制台聊天记录（归档 `data/chat-log.jsonl` 同步生效） |
+
+单聊门禁按用户执行：每个私聊用户有一个访问档位 `default` / `allow` / `block`（存于
+`data/direct-users.json`，在控制台「单聊管理」页设置）。`block` 在两种模式下都拒绝；
+`allowlist` 模式下只有 `allow` 放行；`all` 模式下 `default` 与 `allow` 都放行。
+`direct.enabled: false` 时一律不回复。用户目录同时记录备注、昵称、首次 / 最近出现时间与所属账号。
+
+### 按用户覆盖（`data/direct-config/`）
+
+单聊支持按用户覆盖配置，文件为 `data/direct-config/<sha256(user_id)[:16]>.json`，
+结构与分群覆盖一致（`version` 乐观锁、`sections` 显式覆盖字段、版本冲突返回 409）。
+生效顺序是内置默认 → 全局 `config.yaml` → 该用户覆盖；删掉字段或点「恢复继承」即回到全局值，
+显式 `false` / `0` / `""` / `[]` 会正确覆盖，列表整体替换不合并。
+
+私聊可覆盖 10 个配置段：`bot` / `web` / `video` / `agent` / `memory` / `concurrency` /
+`reply` / `images` / `media` / `tts`。`secrets` / `llm` / `mcp` / `logging` / `webui` /
+`system` / `profiles` / `direct` 仅全局；`ambient` / `style` / `groupkb` / `stickers` 是群专属
+功能，不允许按私聊覆盖；`reply.proactive_followups` 是群专属字段，私聊同样不可覆盖。
+私聊没有 `join_prefilter`：该角色在单聊中清空并跳过预筛。
 
 ## web
 
@@ -271,7 +335,7 @@ profiles:
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `false` | 关掉 = 不注册工具、不注入提示词、零成本。打开前确认 key 可用 |
-| `api_key` | 空 | 搜索专用 DeepSeek key；**`enabled: true` 时必填**，不复用 `llm.api_key`（搜索是 DeepSeek 专属接口，与主模型无关）；在系统配置 → 联网搜索 → DeepSeek 搜索 API Key 填写 |
+| `api_key` | 空 | 搜索专用 DeepSeek key；**`enabled: true` 时必填**，不复用模型 key（搜索是 DeepSeek 专属接口，与主模型无关）；在系统配置 → 联网搜索 → DeepSeek 搜索 API Key 填写 |
 | `base_url` | `https://api.deepseek.com` | 只换域名；路径固定 `/v1/tools/{search,fetch}` |
 | `count` | `5` | 单次返回条数（1–50）。**不影响计费**，只影响上下文体积 |
 | `need_content` | `false` | 是否连正文一起返回：更贵更慢，只在摘要不够时开 |
@@ -329,7 +393,7 @@ B 站视频理解内置工具（`video_digest`），详细机制与选档规则�
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `agent.max_tool_rounds` | `6` | 工具轮数上限，用尽后强制用已有信息汇总 |
-| `agent.total_timeout_s` | `120` | 整轮超时，应大于 `llm.timeout_s` |
+| `agent.total_timeout_s` | `120` | 整轮超时，应大于 `profiles.items[].llm.timeout_s` |
 | `agent.tool_result_max_chars` | `4000` | 单次工具结果回填上限（70% 头 + 30% 尾） |
 | `memory.max_turns` | `10` | 每会话保留轮数 |
 | `memory.idle_ttl_s` | `1800` | 空闲清理 |
@@ -362,7 +426,7 @@ B 站视频理解内置工具（`video_digest`），详细机制与选档规则�
 生效顺序是内置默认 → 全局 `config.yaml` → 该群覆盖，私聊与频道直接使用全局配置。删掉字段
 （或在控制台点「恢复继承」）即回到继承，显式 `false` / `0` / `""` / `[]` 会正确覆盖全局；列表整体替换不合并。
 
-除 `llm` 与 `mcp` 整段外，各配置段中被标为 `global_only` 的字段（例如进程级存储目录、缓存大小、`api_key`、`tts.provider` 等）
+除 `llm` / `mcp` / `profiles` / `direct` 整段外，各配置段中被标为 `global_only` 的字段（例如进程级存储目录、缓存大小、`api_key`、`tts.provider` 等）
 禁止按群覆盖。未在 `ambient` 表单独列出的字段均在模型定义处通过 `json_schema_extra={"global_only": True}` 统一声明，
 新字段默认自动加入可覆盖列表与控制台表单：
 
@@ -486,7 +550,7 @@ B 站视频理解内置工具（`video_digest`），详细机制与选档规则�
 | `consolidate_timeout_s` | `60` | 单次整合超时（秒） |
 | `long_term_inject_top_k` | `2` | 与当前问题相关的长期记忆最多注入几条（0 = 不注入） |
 | `long_term_block_max_chars` | `350` | `[长期记忆]` 段字数上限（120–1500） |
-| `use_group_model` | `true` | 归纳/整合优先走该群绑定的模型组合，失败回落默认模型 |
+| `use_group_model` | `true` | 归纳/整合优先走该群绑定的模型路由，失败回落默认角色预设 |
 | `inject_recent` | `2` | 问句像在回忆时额外带的最近记忆条数（0 = 不带） |
 | `inject_top_k` | `3` | 与当前问题相关的记忆最多注入几条 |
 | `inject_recent_hours` | `72` | 「最近」的判定窗口；更旧的只在关键词命中时出现 |
@@ -532,7 +596,7 @@ B 站视频理解内置工具（`video_digest`），详细机制与选档规则�
 | `collect_dup_color` | `8` | 48 个颜色分量的平均绝对差上限，范围 0–255 |
 | `collect_dup_aspect` | `0.05` | 宽高比相对差上限，范围 0–1 |
 | `learn_enabled` | `true` | 自动学习开关。关闭时保留待学习记录 |
-| `learn_profile` | `""` | 打标用的 `profiles.items[].id`（多模态模型）。空字符串或 `null` 用默认模型。全局唯一：不受角色组合与群绑定影响。未知 ID 会使学习暂停 |
+| `learn_profile` | `""` | 打标用的 `profiles.items[].id`（多模态模型）。空字符串或 `null` 用默认角色预设的对话模型。全局唯一：不受角色预设与群/单聊绑定影响。未知 ID 会使学习暂停 |
 | `learn_timeout_s` | `40` | 单张学习超时秒数，必须大于 0 |
 | `learn_queue_limit` | `200` | 学习队列上限，至少为 1 |
 | `learn_max_per_hour` | `30` | 最近一小时学习调用上限，0 表示不发起调用。控制台手动「重新学习 / 全部重学」的批次**不受**此上限约束（队列排空后恢复） |
@@ -646,7 +710,8 @@ src/stellar/webui/assets/
   index.html          外壳：骨架屏 + 脚本清单
   css/console.css     布局与品牌变量（浅/深两套）；组件外观交给 Naive
   js/core.js          接口封装、响应式状态（data / draft / servers）、字段控件
-  js/views/*.js       各视图，各自注册到 Stellar.views
+  js/views/*.js       各视图（`profiles.js` 模型配置、`groups.js` 群聊管理、`directs.js` 单聊管理、
+                      `record_detail.js` 回复详情等），各自注册到 Stellar.views
   js/app.js           侧栏、顶栏、口令门、hash 路由、主题
   vendor/naive-ui.js  构建产物（Vue + Naive UI），旁边是同名 .gz
 ```
@@ -659,15 +724,25 @@ npm --prefix frontend run build
 ```
 
 - 路由是 hash（`#/config`），刷新保持当前视图。主题默认跟随系统，也可手动切换，选择存在 `localStorage`。
+- 「模型配置」维护 `profiles`：平级模型列表（`items`）与角色预设（`role_presets`）。
+  角色预设可设 `chat` / `join_prefilter` 与超量降级；`id: default` 的默认角色预设标记为
+  「默认 · 不可删除」，只能编辑内容，删除按钮不显示。被角色预设引用的模型不可删除。
 - 「群聊管理」是群级配置的唯一入口：左侧顶部的「账号」下拉在多个机器人账号之间切换当前展示的
   群列表（只有一个账号时禁用），再往下是群列表，右侧是群档案（`/v2/groups/{openid}/info`
-  与 `/bot_state`）加五个页签——聊天记录、群风格、群知识库、群配置（含模型组合）、屏蔽用户。
-  群名与档案读不到时只降级那一块，配置照常可改；「所有群 · 默认」那一项写的是全局 `ambient`。
+  与 `/bot_state`）加五个页签——聊天记录、群风格、群知识库、群配置（含角色预设绑定与今日配额 /
+  重置今日计数）、屏蔽用户。
+  群名与档案读不到时只降级那一块，配置照常可改；「所有群 · 默认」那一项写的是全局 `ambient`
+  与 `group_default_preset`。
   群归属按收到消息的账号记录在 `data/group-accounts.json`，切账号只过滤展示、不改群数据。
   群风格页可手改：特征 tag 点 × 删这一条权重，注入文本可整段编辑（留空保存 = 恢复自动）。
   两者写进 `data/style/` 的档案（`block_override` 与 `traits`），规则见 `BEHAVIOR.md` §11。
   群知识库页签同时展示短期记忆与长期记忆（分类、重要度、召回次数），数据来自
   `groupkb.notes_of` 与 `groupkb.long_term_of`。
+- 「单聊管理」是单聊配置的唯一入口：左侧是私聊用户列表（可按账号切换，支持手填用户 id 打开），
+  右侧是当前用户的聊天记录（与群聊同样的模拟聊天窗口）、会话记忆（可重置）、按用户覆盖的私聊配置
+  （只列出私聊可覆盖的 10 段，保存带 `version` 乐观锁）、角色预设绑定、访问档位（默认 / 白名单 /
+  屏蔽）与今日对话配额（可重置今日计数）。「所有单聊 · 默认」编辑 `direct` 段的三个开关与
+  `direct_default_preset`。删除用户会解绑预设、清覆盖 / 会话 / 聊天 / 配额与用户目录。
 - **聊天记录页签**是模拟聊天窗口：用户消息靠左、机器人回复靠右，每行先给名字与时间，
   气泡里是正文（图片按缩略图平铺，语音与表情只标类型；QQ 图床有防盗链、原生链接又常是 http，
   图片统一经 `/api/groups/chat/image` 同源代理，只放行 QQ 图床域名）；被引用的消息在气泡顶部还原成
@@ -752,8 +827,8 @@ npm --prefix frontend run build
 
 | 症状 | 原因 |
 |---|---|
-| 启动退出 2，报「缺失项」 | QQ 两项（`secrets`）、模型两项（`llm.api_key` / `llm.model`）或 `mcp.servers[].url` 没填 |
-| LLM 返回空内容 | `llm.base_url` 少了 `/v1`（DeepSeek） |
+| 启动退出 2，报「缺失项」 | QQ 两项（`secrets`）、模型两项（`profiles.items[0].llm.api_key` / `model`）或 `mcp.servers[].url` 没填 |
+| LLM 返回空内容 | `items[].llm.base_url` 少了 `/v1`（DeepSeek） |
 | 回复被切断 | `max_tokens` 设太小，思考内容也算在里面 |
 | 配置了思考却没生效 | 写成了 `reasoning_effort: none`，或在 SDK 顶层传 `thinking` |
 | 内网 MCP 502 | `use_env_proxy` 被改成了 `true` |

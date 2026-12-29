@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from stellar.config.models import (
     DEFAULT_CONFIG_PATH,
+    DEFAULT_PRESET_ID,
     EXAMPLE_CONFIG_PATH,
     FIELD_HINTS,
     KNOWN_JOIN_SIGNALS,
@@ -98,14 +99,36 @@ def _hoist_legacy(raw: dict[str, Any], *, quiet: bool = False) -> dict[str, Any]
     return hoisted
 
 
-def _collect_required(behavior: BehaviorConfig, missing: list[str]) -> None:
-    """``llm`` 段的两项必填：空值算「没填」，归入 missing 而不是「类型错」。"""
-    for name, value in (("llm.api_key", behavior.llm.api_key), ("llm.model", behavior.llm.model)):
-        if _filled(value):
-            continue
-        item = _label(name)
-        if item not in missing:
-            missing.append(item)
+def _add_missing(missing: list[str], item: str) -> None:
+    if item not in missing:
+        missing.append(item)
+
+
+def _collect_required(profiles: ProfilesSection, missing: list[str]) -> None:
+    """模型必填项：至少一套可用模型，且默认角色预设的 chat 指向它。"""
+    if not profiles.items:
+        _add_missing(missing, _label("profiles.items"))
+
+    default = profiles.default_preset()
+    if default is None or not default.roles.chat:
+        _add_missing(missing, _label("profiles.role_presets[default].roles.chat"))
+        return
+
+    target = profiles.find(default.roles.chat)
+    if target is None:
+        # 指向不存在的模型 id 由 check_profiles 报「非法引用」，这里不重复归为缺失
+        return
+    index = next((i for i, item in enumerate(profiles.items) if item.id == target.id), 0)
+    if not (target.llm.model or "").strip():
+        _add_missing(
+            missing,
+            f"profiles.items[{index}].llm.model：模型名（必须支持 function calling）",
+        )
+    if not (target.llm.api_key or "").strip():
+        _add_missing(
+            missing,
+            f"profiles.items[{index}].llm.api_key：该模型的 API Key（模型预设不再继承顶层 key）",
+        )
 
 
 def _label(field_name: str) -> str:
@@ -230,15 +253,15 @@ def _load_behavior(
 
 
 def _load_profiles(raw: dict[str, Any], invalid: list[str]) -> ProfilesSection:
-    """解析 ``profiles`` 段；坏掉时返回空表（默认仍走顶层 ``llm``，不影响启动）。"""
+    """解析 ``profiles`` 段（并把旧顶层 ``llm`` 折成扁平模型）。"""
     block = raw.get("profiles")
-    if block is None:
-        return ProfilesSection()
-    if not isinstance(block, dict):
-        invalid.append("profiles：必须是映射（items / role_presets / active / bindings）")
+    if block is not None and not isinstance(block, dict):
+        invalid.append(
+            "profiles：必须是映射（items / role_presets / group_default_preset / direct_default_preset）"
+        )
         return ProfilesSection()
     try:
-        return ProfilesSection.model_validate(fold_profiles(block))
+        return ProfilesSection.model_validate(fold_profiles(block, raw.get("llm")))
     except ValidationError as exc:
         for error in exc.errors():
             location = ".".join(str(part) for part in (error.get("loc") or ()))
@@ -246,11 +269,17 @@ def _load_profiles(raw: dict[str, Any], invalid: list[str]) -> ProfilesSection:
         return ProfilesSection()
 
 
-def check_profiles(profiles: ProfilesSection, base: LLMConfig) -> list[str]:
+def check_profiles(
+    profiles: ProfilesSection,
+    base: LLMConfig | None = None,
+    *,
+    total_timeout_s: float | None = None,
+) -> list[str]:
     """模型配置自己的语义校验（界面保存前与启动期共用同一份规则）。
 
     返回 ``invalid`` 文案列表，路径形如 ``profiles.items[0].llm.model``，
-    方便控制台把它挂回对应模型配置。
+    方便控制台把它挂回对应模型配置。``base`` 仅为兼容旧调用保留，不再作为
+    ``api_key`` 的继承来源。
     """
     invalid: list[str] = []
     models: dict[str, int] = {}
@@ -258,16 +287,16 @@ def check_profiles(profiles: ProfilesSection, base: LLMConfig) -> list[str]:
     for index, item in enumerate(profiles.items):
         label = f"profiles.items[{index}]"
         if not item.id:
-            invalid.append(f"{label}.id：必填（角色组合与群绑定都靠它）")
+            invalid.append(f"{label}.id：必填（角色预设与绑定都靠它）")
         elif item.id in models:
-            invalid.append(f"{label}.id：与第 {models[item.id]} 项重复（组合会指向不确定的一套）")
+            invalid.append(f"{label}.id：与第 {models[item.id]} 项重复（角色预设会指向不确定的一套）")
         else:
             models[item.id] = index
 
         if not (item.llm.model or "").strip():
             invalid.append(f"{label}.llm.model：必填（必须支持 function calling）")
-        if not ((item.llm.api_key or "").strip() or (base.api_key or "").strip()):
-            invalid.append(f"{label}.llm.api_key：必填（或先填顶层 llm.api_key，让模型预设复用它）")
+        if not (item.llm.api_key or "").strip():
+            invalid.append(f"{label}.llm.api_key：必填（每套模型各自维护自己的 key）")
 
         profile = provider_profile(item.llm.provider)
         if item.llm.reasoning_effort and item.llm.reasoning_effort not in profile.effort_values:
@@ -280,25 +309,63 @@ def check_profiles(profiles: ProfilesSection, base: LLMConfig) -> list[str]:
             invalid.append(f"{label}.llm.extra_body：不要覆盖核心字段 {sorted(reserved)}")
         if item.llm.proxy and not _URL_PATTERN.match(item.llm.proxy):
             invalid.append(f"{label}.llm.proxy：必须带协议头（http://host:port），留空表示直连")
+        if total_timeout_s is not None and item.llm.timeout_s >= total_timeout_s:
+            invalid.append(
+                f"{label}.llm.timeout_s：必须小于 agent.total_timeout_s"
+                f"（当前 {item.llm.timeout_s} >= {total_timeout_s}，整轮超时会先掐断单次调用）"
+            )
 
     combos: dict[str, int] = {}
+    default_index: int | None = None
     for index, preset in enumerate(profiles.role_presets):
         label = f"profiles.role_presets[{index}]"
         if not preset.id:
-            invalid.append(f"{label}.id：必填（群绑定与生效组合都靠它）")
+            invalid.append(f"{label}.id：必填（绑定与默认预设都靠它）")
         elif preset.id in combos:
-            invalid.append(f"{label}.id：与第 {combos[preset.id]} 项重复（群绑定会指向不确定的一套）")
+            invalid.append(f"{label}.id：与第 {combos[preset.id]} 项重复（绑定会指向不确定的一套）")
         else:
             combos[preset.id] = index
+        if preset.id == DEFAULT_PRESET_ID:
+            default_index = index
 
         for role, profile_id in preset.roles.bound():
             if profile_id not in models:
                 invalid.append(
-                    f"{label}.roles.{role}：没有 id 为 {profile_id!r} 的模型预设（留空表示沿用生效组合）"
+                    f"{label}.roles.{role}：没有 id 为 {profile_id!r} 的模型预设（留空表示沿用默认角色预设）"
                 )
 
+        downgrade = preset.downgrade
+        if downgrade.enabled:
+            if not downgrade.model.strip():
+                invalid.append(f"{label}.downgrade.model：开启降级时必填（指向一个模型预设 id）")
+            elif downgrade.model not in models:
+                invalid.append(f"{label}.downgrade.model：没有 id 为 {downgrade.model!r} 的模型预设")
+            if downgrade.max_turns <= 0:
+                invalid.append(f"{label}.downgrade.max_turns：开启降级时必须大于 0")
+        elif downgrade.model.strip() and downgrade.model not in models:
+            invalid.append(f"{label}.downgrade.model：没有 id 为 {downgrade.model!r} 的模型预设")
+
+    if DEFAULT_PRESET_ID not in combos:
+        invalid.append(
+            f"profiles.role_presets：必须包含 id 为 {DEFAULT_PRESET_ID!r} 的默认角色预设"
+        )
+    if default_index is not None and profiles.items:
+        default = profiles.role_presets[default_index]
+        if not default.roles.chat:
+            invalid.append(f"profiles.role_presets[{default_index}].roles.chat：默认角色预设必须指定对话模型")
+
     if profiles.active and profiles.active not in combos:
-        invalid.append(f"profiles.active：没有 id 为 {profiles.active!r} 的角色预设（留空表示用顶层 llm）")
+        invalid.append(
+            f"profiles.active：没有 id 为 {profiles.active!r} 的角色预设（留空表示用默认角色预设）"
+        )
+    if profiles.group_default_preset and profiles.group_default_preset not in combos:
+        invalid.append(
+            f"profiles.group_default_preset：没有 id 为 {profiles.group_default_preset!r} 的角色预设"
+        )
+    if profiles.direct_default_preset and profiles.direct_default_preset not in combos:
+        invalid.append(
+            f"profiles.direct_default_preset：没有 id 为 {profiles.direct_default_preset!r} 的角色预设"
+        )
 
     bound: dict[str, int] = {}
     for index, binding in enumerate(profiles.bindings):
@@ -312,6 +379,23 @@ def check_profiles(profiles: ProfilesSection, base: LLMConfig) -> list[str]:
             )
         else:
             bound[binding.group] = index
+
+        if not binding.preset:
+            invalid.append(f"{label}.preset：必填（想用默认组合就别写这条绑定）")
+        elif binding.preset not in combos:
+            invalid.append(f"{label}.preset：没有 id 为 {binding.preset!r} 的角色预设")
+
+    direct_bound: dict[str, int] = {}
+    for index, binding in enumerate(profiles.direct_bindings):
+        label = f"profiles.direct_bindings[{index}]"
+        if not binding.user:
+            invalid.append(f"{label}.user：必填（填用户 ID）")
+        elif binding.user in direct_bound:
+            invalid.append(
+                f"{label}.user：与第 {direct_bound[binding.user]} 项重复（同一个用户只写一条）"
+            )
+        else:
+            direct_bound[binding.user] = index
 
         if not binding.preset:
             invalid.append(f"{label}.preset：必填（想用默认组合就别写这条绑定）")
@@ -551,29 +635,30 @@ def _cross_validate(
                 f"将以显式 proxy={server.proxy} 为准，环境代理被忽略"
             )
 
-    llm = behavior.llm
-    if llm.thinking and llm.thinking not in _THINKING_VALUES:
-        invalid.append("llm.thinking：只能是 enabled / disabled（留空 = 不传，跟随服务端默认）")
-    if llm.reasoning_effort:
-        profile = provider_profile(llm.provider)
-        if llm.reasoning_effort not in profile.effort_values:
-            allowed = " / ".join(sorted(profile.effort_values))
-            invalid.append(
-                f"llm.reasoning_effort：{profile.label} 不接受 {llm.reasoning_effort!r}，"
-                f"可选 {allowed}（别名会先归一到 low/high/max 再判断）"
-            )
-    reserved = {"model", "messages", "tools", "tool_choice", "stream"} & set(llm.extra_body)
-    if reserved:
-        invalid.append(f"llm.extra_body：不要覆盖核心字段 {sorted(reserved)}")
-    if llm.proxy and not llm.proxy.startswith(("http://", "https://")):
-        invalid.append("llm.proxy：必须带协议头（http://host:port），留空表示直连")
+    if not profiles.items:
+        llm = behavior.llm
+        if llm.thinking and llm.thinking not in _THINKING_VALUES:
+            invalid.append("llm.thinking：只能是 enabled / disabled（留空 = 不传，跟随服务端默认）")
+        if llm.reasoning_effort:
+            profile = provider_profile(llm.provider)
+            if llm.reasoning_effort not in profile.effort_values:
+                allowed = " / ".join(sorted(profile.effort_values))
+                invalid.append(
+                    f"llm.reasoning_effort：{profile.label} 不接受 {llm.reasoning_effort!r}，"
+                    f"可选 {allowed}（别名会先归一到 low/high/max 再判断）"
+                )
+        reserved = {"model", "messages", "tools", "tool_choice", "stream"} & set(llm.extra_body)
+        if reserved:
+            invalid.append(f"llm.extra_body：不要覆盖核心字段 {sorted(reserved)}")
+        if llm.proxy and not llm.proxy.startswith(("http://", "https://")):
+            invalid.append("llm.proxy：必须带协议头（http://host:port），留空表示直连")
 
     # 模型配置与顶层 llm 共用同一份检查：网页保存前拿到的问题清单必须和启动期一致
-    invalid.extend(check_profiles(profiles, llm))
+    invalid.extend(check_profiles(profiles, total_timeout_s=behavior.agent.total_timeout_s))
 
     invalid.extend(check_group_behavior(behavior, quiet=quiet))
 
-    if behavior.agent.total_timeout_s <= behavior.llm.timeout_s:
+    if not profiles.items and behavior.agent.total_timeout_s <= behavior.llm.timeout_s:
         warn(
             f"agent.total_timeout_s={behavior.agent.total_timeout_s} 不大于 "
             f"llm.timeout_s={behavior.llm.timeout_s}，整轮超时会先掐断单次调用"
@@ -608,7 +693,7 @@ def check_config(raw: dict[str, Any], *, quiet: bool = False) -> tuple[list[str]
     profiles = _load_profiles(hoisted, invalid)
     _cross_validate(behavior, profiles, invalid, quiet=quiet)
     secrets = _collect_secrets(hoisted.get("secrets"), missing, invalid)
-    _collect_required(behavior, missing)
+    _collect_required(profiles, missing)
 
     if missing or invalid or secrets is None:
         return missing, invalid, None
@@ -636,7 +721,7 @@ def load_settings(config_path: str = DEFAULT_CONFIG_PATH) -> Settings:
     profiles = _load_profiles(raw, invalid)
     _cross_validate(behavior, profiles, invalid)
     secrets = _collect_secrets(raw.get("secrets"), missing, invalid)
-    _collect_required(behavior, missing)
+    _collect_required(profiles, missing)
 
     if missing or invalid or secrets is None:
         raise ConfigError(missing=missing, invalid=invalid)

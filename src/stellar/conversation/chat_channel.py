@@ -25,6 +25,7 @@ class ChatLogChannel:
         name_of: Callable[[str], str] | None = None,
         account_id: str = "",
         account_name: str = "",
+        direct_record_enabled: Callable[[], bool] | None = None,
     ) -> None:
         # 不改协议类型：``ReplyChannel`` 是 Protocol，通道实现由装配根注入
         self.inner = inner
@@ -32,6 +33,7 @@ class ChatLogChannel:
         self.name_of = name_of
         self.account_id = account_id
         self.account_name = account_name
+        self.direct_record_enabled = direct_record_enabled
 
     async def send(
         self,
@@ -65,18 +67,30 @@ class ChatLogChannel:
         voice: bool,
         sticker: bool,
     ) -> None:
-        if self.log is None or ctx.channel != "group" or not ctx.channel_id:
+        if self.log is None:
+            return
+        if ctx.channel == "group":
+            if not ctx.channel_id:
+                return
+            target, channel = ctx.channel_id, "group"
+        elif ctx.channel == "direct":
+            if self.direct_record_enabled is not None and not self.direct_record_enabled():
+                return
+            if not ctx.user_id:
+                return
+            target, channel = ctx.user_id, "direct"
+        else:
             return
         name = ""
-        if self.name_of is not None:
+        if channel == "group" and self.name_of is not None:
             try:
-                name = self.name_of(ctx.channel_id)
+                name = self.name_of(target)
             except Exception as exc:  # 群名/昵称解析失败只影响显示名
                 get_logger(ctx.session_key, stage="chatlog").debug(
                     f"bot name resolve failed err={type(exc).__name__}: {exc}"
                 )
         self.log.append(
-            ctx.channel_id,
+            target,
             ROLE_BOT,
             text=text,
             name=name,
@@ -86,6 +100,7 @@ class ChatLogChannel:
             record=ctx.reply_record_id,
             account_id=ctx.account_id or self.account_id,
             account_name=ctx.account_name or self.account_name,
+            channel=channel,
         )
 
 

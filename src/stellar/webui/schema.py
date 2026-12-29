@@ -19,6 +19,7 @@ from stellar.config.models import (
     AmbientConfig,
     BotConfig,
     ConcurrencyConfig,
+    DirectConfig,
     GroupKBConfig,
     ImageConfig,
     LLMConfig,
@@ -465,6 +466,22 @@ AMBIENT_GLOBAL = Section(
         Field("persist", "重启后恢复"),
         Field("dir", "存储目录", kind="str", mono=True, advanced=True),
         Field("max_groups", "最多旁听群数", kind="int", min=1, unit="个"),
+    ),
+)
+
+DIRECT = Section(
+    id="direct",
+    title="单聊控制",
+    fields=(
+        Field("enabled", "启用单聊"),
+        Field(
+            "access_mode",
+            "准入模式",
+            kind="select",
+            options=("all", "allowlist"),
+            option_labels=("所有人（黑名单除外）", "仅白名单"),
+        ),
+        Field("record_chat", "记录单聊聊天"),
     ),
 )
 
@@ -1246,6 +1263,7 @@ SECTIONS: tuple[Section, ...] = (
     VIDEO,
     TTS,
     BOT,
+    DIRECT,
     REPLY,
     IMAGES,
     MEDIA,
@@ -1266,6 +1284,7 @@ SECTION_MODELS: dict[str, type[BaseModel]] = {
     "system": SystemConfig,
     "webui": WebUIConfig,
     "bot": BotConfig,
+    "direct": DirectConfig,
     "ambient": AmbientConfig,
     "reply": ReplyConfig,
     "llm": LLMConfig,
@@ -1500,6 +1519,32 @@ def describe_group_sections(*, tts_provider: str = "deepseek") -> list[dict[str,
     return payload
 
 
+def describe_direct_fields() -> list[dict[str, Any]]:
+    """单聊页「所有单聊 · 默认」的 ``direct`` 段字段表。"""
+    return _describe_group_section_fields("direct", DIRECT, tuple(item.key for item in DIRECT.fields))
+
+
+def describe_direct_sections(*, tts_provider: str = "deepseek") -> list[dict[str, Any]]:
+    """单聊页可按用户覆盖的配置段：字段边界由 ``scope="direct"`` 决定。"""
+    section_map: dict[str, Section] = {sec.id: sec for sec in SECTIONS}
+    payload: list[dict[str, Any]] = []
+    for sec_id in overridable_sections(scope="direct"):
+        allowed = overridable_fields(sec_id, scope="direct", tts_provider=tts_provider)
+        if not allowed:
+            continue
+        section = section_map.get(sec_id)
+        fields = _describe_group_section_fields(sec_id, section, allowed)
+        payload.append(
+            {
+                "id": sec_id,
+                "title": section.title if section is not None else sec_id,
+                "kicker": section.kicker if section is not None else "",
+                "fields": fields,
+            }
+        )
+    return payload
+
+
 def describe_profile_fields() -> list[dict[str, Any]]:
     """模型配置弹窗的字段表（与主配置表单同构，前端复用同一套控件）。"""
     payload: list[dict[str, Any]] = []
@@ -1548,6 +1593,8 @@ __all__ = [
     "Field",
     "Section",
     "describe",
+    "describe_direct_fields",
+    "describe_direct_sections",
     "describe_group_fields",
     "describe_group_sections",
     "describe_profile_fields",

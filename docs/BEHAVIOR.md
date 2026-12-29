@@ -9,7 +9,7 @@
 
 | 状态 | 条件 | 走向 |
 |---|---|---|
-| `direct` | 私聊 | 完整 Agent |
+| `direct` | 私聊（需通过单聊门禁） | 完整 Agent |
 | `mention` | @ 了机器人 / 隐性 @（叫名字）/ 只 @ 不说话 / **引用了机器人自己的消息** | 完整 Agent |
 | `ambient` | 群里没点名 | 只进旁听缓冲 |
 | `ignore` | 自己的消息、空消息、被降级的「@ 别人」 | 丢弃 |
@@ -30,6 +30,48 @@
 用它把「引用我」降级成旁听，正是漏答的来源。
 
 **接收 ≠ 回复。** 四态判定必须留在 `trigger.py`：塞回胶水层就离不开 amiyabot，也就没法离线覆盖。
+
+### 1.1 单聊门禁与配置覆盖
+
+私聊消息进网关后先过 `_allow_direct()`（`gateway.py`）：
+
+1. 先把用户记入单聊目录（`data/direct-users.json`：昵称、所属账号、首次 / 最近出现时间），
+   目录写盘失败只 warn，不阻断消息；
+2. `direct.enabled: false` 时一律不回复，日志 `direct chat disabled user=…`；
+3. 按该用户的访问档位与 `direct.access_mode` 判定：
+   - `block` 在任何模式下都拒绝；
+   - `allowlist` 模式只放行 `allow`；
+   - `all` 模式放行 `default` 与 `allow`；
+   拒绝时日志 `direct access denied user=… mode=…`。名单读取异常时按允许处理（不把所有人静音）。
+4. 通过后进入完整 Agent；`direct.record_chat: true` 时单聊消息与回复写入控制台聊天记录
+   （会话标识 `direct:<user_id>`）。
+
+**按用户配置覆盖**：`data/direct-config/<sha256(user_id)[:16]>.json` 支持对私聊单独覆盖
+`bot` / `web` / `video` / `agent` / `memory` / `concurrency` / `reply` / `images` / `media` / `tts`
+共 10 个配置段（字段边界与全局一致，`reply.proactive_followups` 为群专属字段不参与）。
+生效顺序为内置默认 → 全局 `config.yaml` → 该用户覆盖；覆盖文件带 `version` 乐观锁，删除字段或
+删文件即恢复继承。`ambient` / `style` / `groupkb` / `stickers` 是群专属功能，不按私聊覆盖。
+网关的触发配置与按钮点击处理也读同一份按用户覆盖。
+
+**单聊模型路由**：私聊走 `direct_bindings` 精确绑定 → `direct_default_preset` → 默认角色预设。
+`join_prefilter` 只对群聊生效：解析单聊生效预设时会被清空，单聊没有接话预筛这一步。
+
+### 1.2 每日对话轮数配额与超量降级
+
+`ChatQuotaTracker`（`core/quota.py`）按 `(渠道, 会话标识)` 统计当天对话轮数：群聊用群 id，
+私聊用用户 id，跨天按 UTC+8 切分，落盘 `data/chat-quota.json`（原子写、0600；坏文件或跨天旧计数
+直接丢弃）。只有真正完成过模型调用或产出正文的问答 / 接话才计数（`mode` 为 `answer` / `join`）；
+命令、屏蔽、提前中止与失败重试不消耗额度。
+
+角色预设的 `downgrade` 控制降级：仅当 `enabled: true`、`downgrade.model` 非空且 `max_turns > 0`
+时生效；启用但未填 `model` 时沿用默认角色预设的 `downgrade.model`。当天已用轮数达到 `max_turns` 后：
+
+- 候选链切换为「该预设的降级模型 → 默认角色预设的降级模型 → 默认角色预设的 `chat`」；
+- 未超限时为「生效 `chat` → 默认角色预设 `chat` → 已启用时的降级模型」；
+- 模型侧失败（鉴权、超时、5xx）沿候选链换下一档；工具不可用、整轮超时换模型也救不了。
+
+降级状态会写进回复记录（`agent.downgraded`）与启动 / 运行日志；控制台群聊管理与单聊管理页显示
+今日已用 / 阈值与「已降级」标签，并可「重置今日计数」。
 
 ## 2. 隐性 @（叫名字不点 @）
 
@@ -1008,7 +1050,7 @@ https://…
 | 情况 | 是否重试 | 模型看到的话 |
 |---|---|---|
 | 408 / 429 / 5xx | 是（`max_retries`，带退避+抖动，`Retry-After` 优先） | 「搜索服务暂时不可用（HTTP 429），稍后再试」 |
-| 401 | 否 | 「鉴权失败：检查 `web.api_key` / `llm.api_key`」 |
+| 401 | 否 | 「鉴权失败：检查 `web.api_key` / `profiles.items[].llm.api_key`」 |
 | 402 | 否 | 「账户余额不足，充值后才能继续联网查」 |
 | 403 / 404（fetch） | 否 | 「被安全策略拒绝」/「抓不到可用的正文（可能被拦截、需登录）」 |
 | 400 / 413 | 否 | 「请求不合法」/「内容太大」 |
@@ -1135,8 +1177,8 @@ pipeline.handle()        回复前 groupkb.block(group_id, 用户这句话)
   `0.85 * strength + 0.15 * importance / 5` 排序，取 `long_term_inject_top_k` 条；
 - 注入块先放 `[长期记忆]`（受 `long_term_block_max_chars` 限制），有余量再放 `[近期记录]`
   （受 `block_max_chars` 限制），共用同一标题与边界说明；`block()` 只在内存里累加召回统计；
-- `use_group_model=true` 时归纳与整合都优先走 `AgentPool` 的群绑定模型链（未绑定群走默认组合的
-  `chat`），失败逐档回落，最终由默认模型兜底；关掉后固定用默认模型；
+- `use_group_model=true` 时归纳与整合都优先走 `AgentPool` 的群绑定模型路由（未绑定群走默认角色预设的
+  `chat`），失败逐档回落，最终由默认角色预设兜底；关掉后固定用默认角色预设的 `chat`；
 - `aclose()` 不发起新调用：开启长期记忆且有路由时只把短期记录压到
   `max_notes + max(effective_batch, 10)` 的软缓冲，把整合留到下次启动。
 
@@ -1213,7 +1255,7 @@ pipeline.handle()        回复前 groupkb.block(group_id, 用户这句话)
 | `consolidate done notes-=… notes=… long_term=… ops=… saved=…` | 每整合一次一行 |
 | `consolidate unparsable, keep notes` | 整合输出读不懂，旧记录原样保留，等下次重试 |
 | `consolidate failed … keep old notes` | 整合调用失败（超时 / 5xx），旧记录不动 |
-| `llm route failed … fallback` | 群绑定模型链某一档失败，正在换下一档 |
+| `llm route failed … fallback` | 模型候选链某一档失败，正在换下一档 |
 | `groupkb observe failed` | 采样异常，已被吞掉，不影响回复 |
 
 ### 不做什么

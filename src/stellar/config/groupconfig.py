@@ -43,6 +43,7 @@ GROUP_AMBIENT_FIELD_SET = frozenset(GROUP_AMBIENT_FIELDS)
 # 默认目录跟着 ``ambient.dir`` 走：同一个 data 卷下另开一个子目录，
 # 容器重建镜像时不会跟着丢。
 GROUP_CONFIG_DIRNAME = "group-config"
+DIRECT_CONFIG_DIRNAME = "direct-config"
 
 _UNSET = object()
 
@@ -66,9 +67,20 @@ def group_config_root(ambient_dir: str) -> Path:
     return base / GROUP_CONFIG_DIRNAME
 
 
+def direct_config_root(ambient_dir: str | Path) -> Path:
+    """``data/ambient`` → ``data/direct-config``；空值按默认布局处理。"""
+    base = Path(ambient_dir or "data/ambient").parent
+    return base / DIRECT_CONFIG_DIRNAME
+
+
 def group_file_stem(group_id: str) -> str:
     """群标识 → 文件名（稳定、不可逆、不含 openid）。"""
     return hashlib.sha256(group_id.encode("utf-8")).hexdigest()[:16]
+
+
+def direct_file_stem(user_id: str) -> str:
+    """用户标识 → 文件名（稳定、不可逆、不含用户 id）。"""
+    return hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -80,6 +92,11 @@ class GroupOverride:
     version: int = 0
     updated_at: float = 0.0
     self_tune: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def user(self) -> str:
+        """私聊覆盖里的用户标识别名。"""
+        return self.group
 
     @property
     def ambient(self) -> dict[str, Any]:
@@ -99,8 +116,21 @@ class GroupConfigStore:
       的引用：全局热重载原地改字段时，未覆盖的字段立即反映到 ``resolve()``。
     """
 
-    def __init__(self, root: Path | str, default: BehaviorConfig | AmbientConfig) -> None:
+    def __init__(
+        self,
+        root: Path | str,
+        default: BehaviorConfig | AmbientConfig,
+        *,
+        scope: str = "group",
+        id_field: str = "group",
+        allow_self_tune: bool = True,
+    ) -> None:
         self._root = Path(root)
+        self._scope = scope
+        self._id_field = id_field
+        self._allow_self_tune = allow_self_tune
+        self._entity = "用户" if id_field == "user" else "群"
+        self._scope_noun = "私聊" if scope == "direct" else "群"
         if isinstance(default, AmbientConfig):
             behavior = BehaviorConfig()
             behavior.ambient = default
@@ -146,10 +176,16 @@ class GroupConfigStore:
         items: dict[str, GroupOverride] = {}
         error = ""
         if self._root.exists() and not self._root.is_dir():
-            error = f"分群配置路径不是目录：{self._root}"
+            label = "私聊配置" if self._scope == "direct" else "分群配置"
+            error = f"{label}路径不是目录：{self._root}"
         elif self._root.is_dir():
             for path in sorted(self._root.glob("*.json")):
-                entry = _read_file(path)
+                entry = _read_file(
+                    path,
+                    scope=self._scope,
+                    id_field=self._id_field,
+                    allow_self_tune=self._allow_self_tune,
+                )
                 if entry is None:
                     continue
                 clean = self._sanitize_sections(entry.sections)
@@ -169,12 +205,15 @@ class GroupConfigStore:
 
     def _allowed_fields(self, section: str) -> frozenset[str]:
         provider = self._default.tts.provider
-        return frozenset(overridable_fields(section, tts_provider=provider))
+        return frozenset(overridable_fields(section, scope=self._scope, tts_provider=provider))
+
+    def _overridable_sections(self) -> tuple[str, ...]:
+        return overridable_sections(self._scope)
 
     def _sanitize_sections(self, raw_sections: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
         """把磁盘文件里的多段覆盖逐字段清洗成运行时可直接使用的形状。"""
         clean: dict[str, dict[str, Any]] = {}
-        for section in overridable_sections():
+        for section in self._overridable_sections():
             raw = raw_sections.get(section)
             if not isinstance(raw, Mapping) or not raw:
                 continue
@@ -288,7 +327,7 @@ class GroupConfigStore:
             }
             unoverridden_refs = {
                 sec: id(getattr(self._default, sec))
-                for sec in overridable_sections()
+                for sec in self._overridable_sections()
                 if sec not in overridden_bases and hasattr(self._default, sec)
             }
             merged = self._build_merged_behavior(entry.sections)
@@ -355,9 +394,9 @@ class GroupConfigStore:
         """在同一把群级锁内执行增量合并、全量校验与原子落盘。"""
         target = str(group_id or "").strip()
         if not target:
-            raise GroupConfigError("缺少群标识")
+            raise GroupConfigError(f"缺少{self._entity}标识")
 
-        valid_sections = set(overridable_sections())
+        valid_sections = set(self._overridable_sections())
         if set_sections is not None and not isinstance(set_sections, Mapping):
             raise GroupConfigError("覆盖内容应当是按段分组的字段表")
         if delete_fields is not None and not isinstance(delete_fields, Mapping):
@@ -365,19 +404,19 @@ class GroupConfigStore:
 
         for sec, values in (set_sections or {}).items():
             if sec not in valid_sections:
-                raise GroupConfigError(f"不能按群覆盖的配置段：{sec}")
+                raise GroupConfigError(f"不能按{self._scope_noun}覆盖的配置段：{sec}")
             if not isinstance(values, Mapping):
                 raise GroupConfigError(f"{sec} 的覆盖内容应当是字段表")
             allowed = self._allowed_fields(sec)
             unknown = sorted(set(values) - allowed)
             if unknown:
                 raise GroupConfigError(
-                    f"不能按群覆盖的字段：{', '.join(f'{sec}.{k}' for k in unknown)}"
+                    f"不能按{self._scope_noun}覆盖的字段：{', '.join(f'{sec}.{k}' for k in unknown)}"
                 )
 
         for sec, keys in (delete_fields or {}).items():
             if sec not in valid_sections:
-                raise GroupConfigError(f"不能按群覆盖的配置段：{sec}")
+                raise GroupConfigError(f"不能按{self._scope_noun}覆盖的配置段：{sec}")
             if not isinstance(keys, Sequence) or isinstance(keys, (str, bytes)):
                 raise GroupConfigError(f"{sec} 待删除字段应当是列表")
 
@@ -408,7 +447,9 @@ class GroupConfigStore:
 
             normalized = self._validate_and_normalize(next_sections)
 
-            if self_tune is _UNSET:
+            if not self._allow_self_tune:
+                next_tune = {}
+            elif self_tune is _UNSET:
                 next_tune = copy.deepcopy(current.self_tune) if current.self_tune else {}
                 # 当所有配置段都被清回全局默认时，若未专门保留自调节状态，则一并清理以避免空壳文件残留
                 if not normalized and next_tune:
@@ -448,7 +489,7 @@ class GroupConfigStore:
                 continue
             model = section_model(sec)
             if model is None:
-                raise GroupConfigError(f"不能按群覆盖的配置段：{sec}")
+                raise GroupConfigError(f"不能按{self._scope_noun}覆盖的配置段：{sec}")
             base_dump = getattr(self._default, sec).model_dump()
             try:
                 validated = model.model_validate({**base_dump, **fields})
@@ -482,7 +523,7 @@ class GroupConfigStore:
             raise GroupConfigError("覆盖内容应当是字段表")
         target = str(group_id or "").strip()
         if not target:
-            raise GroupConfigError("缺少群标识")
+            raise GroupConfigError(f"缺少{self._entity}标识")
         with self._lock_for(target):
             current = self._get(target)
             existing = list((current.sections.get(section) or {}).keys()) if current is not None else []
@@ -535,7 +576,11 @@ class GroupConfigStore:
                 if clean == current.sections:
                     continue
                 changed.append(target)
-                tune = copy.deepcopy(current.self_tune) if clean and current.self_tune else {}
+                tune = (
+                    copy.deepcopy(current.self_tune)
+                    if self._allow_self_tune and clean and current.self_tune
+                    else {}
+                )
                 if not clean and not tune:
                     self._remove_file(target)
                     with self._meta_lock:
@@ -557,6 +602,8 @@ class GroupConfigStore:
 
     def clear_self_tune(self, group_id: str) -> bool:
         """仅撤销自动调节托管的字段与自调节状态，保留管理员手改的其它覆盖。"""
+        if not self._allow_self_tune:
+            return False
         target = str(group_id or "").strip()
         if not target:
             return False
@@ -589,14 +636,14 @@ class GroupConfigStore:
     def _write_file(self, entry: GroupOverride) -> None:
         self._root.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
-            "group": entry.group,
+            self._id_field: entry.group,
             "version": entry.version,
         }
-        for section in overridable_sections():
+        for section in self._overridable_sections():
             fields = entry.sections.get(section)
             if fields:
                 payload[section] = fields
-        if entry.self_tune:
+        if self._allow_self_tune and entry.self_tune:
             payload["self_tune"] = entry.self_tune
         payload["updated_at"] = round(entry.updated_at, 3)
 
@@ -625,7 +672,50 @@ class GroupConfigStore:
             pass
 
 
-def _read_file(path: Path) -> GroupOverride | None:
+class DirectConfigStore(GroupConfigStore):
+    """私聊用户级覆盖：沿用群覆盖的锁、版本与合并，但只允许私聊可覆盖范围。"""
+
+    def __init__(self, root: Path | str, default: BehaviorConfig | AmbientConfig) -> None:
+        super().__init__(
+            root,
+            default,
+            scope="direct",
+            id_field="user",
+            allow_self_tune=False,
+        )
+
+    def patch_user(
+        self,
+        user_id: str,
+        *,
+        set_sections: Mapping[str, Mapping[str, Any]] | None = None,
+        delete_fields: Mapping[str, Sequence[str]] | None = None,
+        expected_version: int | None = None,
+    ) -> GroupOverride:
+        """增量更新某个私聊用户的覆盖（与 ``patch_group`` 同一套锁与校验）。"""
+        return self.patch_group(
+            user_id,
+            set_sections=set_sections,
+            delete_fields=delete_fields,
+            expected_version=expected_version,
+        )
+
+    def get(self, user_id: str) -> dict[str, dict[str, Any]]:
+        """某个用户显式覆盖的字段表；没有覆盖返回空表。"""
+        return self.override_sections(user_id)
+
+    def list_users(self) -> list[str]:
+        """有覆盖的用户标识（已排序，便于控制台稳定展示）。"""
+        return self.groups()
+
+
+def _read_file(
+    path: Path,
+    *,
+    scope: str = "group",
+    id_field: str = "group",
+    allow_self_tune: bool = True,
+) -> GroupOverride | None:
     """读一个覆盖文件；坏文件返回 ``None``，一个群写坏不该影响别的群。"""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -633,22 +723,22 @@ def _read_file(path: Path) -> GroupOverride | None:
         return None
     if not isinstance(data, dict):
         return None
-    group = str(data.get("group") or "").strip()
+    group = str(data.get(id_field) or "").strip()
     if not group:
         return None
 
     sections: dict[str, dict[str, Any]] = {}
-    for section in overridable_sections():
+    for section in overridable_sections(scope):
         raw = data.get(section)
         if not isinstance(raw, dict):
             continue
-        allowed = set(overridable_fields(section))
+        allowed = set(overridable_fields(section, scope=scope))
         cleaned = {key: value for key, value in raw.items() if key in allowed}
         if cleaned:
             sections[section] = cleaned
 
     raw_tune = data.get("self_tune")
-    self_tune = dict(raw_tune) if isinstance(raw_tune, dict) else {}
+    self_tune = dict(raw_tune) if allow_self_tune and isinstance(raw_tune, dict) else {}
     if not sections and not self_tune:
         return None
 
@@ -674,14 +764,18 @@ def ambient_fields(values: Sequence[str] | None = None) -> list[str]:
 
 
 __all__ = [
+    "DIRECT_CONFIG_DIRNAME",
     "GROUP_AMBIENT_FIELDS",
     "GROUP_AMBIENT_FIELD_SET",
     "GROUP_CONFIG_DIRNAME",
+    "DirectConfigStore",
     "GroupConfigConflictError",
     "GroupConfigError",
     "GroupConfigStore",
     "GroupOverride",
     "ambient_fields",
+    "direct_config_root",
+    "direct_file_stem",
     "group_config_root",
     "group_file_stem",
 ]
