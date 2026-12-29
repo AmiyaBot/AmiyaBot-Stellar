@@ -46,11 +46,13 @@ profiles:
       name: "便宜"
       llm:
         provider: deepseek
+        api_key: "sk-p1-1111"
         model: "deepseek-flash"
     - id: "p3"
       name: "贵的"
       llm:
         provider: gemini
+        api_key: "sk-p3-3333"
         model: "gemini-3.8-flash"
 """
 
@@ -68,9 +70,9 @@ _PRIMARY = _ITEMS + """\
 """
 
 
-def _load(work_dir: Path, body: str):
+def _load(work_dir: Path, body: str, *, base: str = _BASE):
     path = work_dir / "config.yaml"
-    path.write_text(_BASE + "\n" + body, encoding="utf-8")
+    path.write_text(base + "\n" + body, encoding="utf-8")
     return load_settings(config_path=str(path))
 
 
@@ -108,7 +110,12 @@ def test_unbound_role_falls_back_to_default_preset(work_dir: Path) -> None:
 
 
 def test_no_preset_folds_first_model_as_default_chat(work_dir: Path) -> None:
-    settings = _load(work_dir, _ITEMS)
+    """没有顶层 llm 也没有角色预设时，第一套模型成为默认 chat。"""
+    base = _BASE.replace(
+        'llm:\n  provider: deepseek\n  api_key: "sk-base-12345678"\n  model: "deepseek-chat"\n\n',
+        "",
+    )
+    settings = _load(work_dir, _ITEMS, base=base)
 
     assert settings.profile_for_role(ROLE_CHAT) == "p1"
     assert settings.llm_for_role(ROLE_CHAT)[1].model == "deepseek-flash"

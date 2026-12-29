@@ -102,8 +102,8 @@ profiles:
 - 群记忆例外：`groupkb.use_group_model`（默认 `true`）让归纳与长期整合优先走该群绑定的
   `chat` 路由（未绑定群走默认角色预设的 `chat`），失败逐档回落；关掉后固定用默认角色预设。
 - 表情包打标与视频理解不进角色预设：分别固定读 `stickers.learn_profile` 与 `video.profile`。
-- 旧写法读入时自动折叠：顶层 `llm` 段在 `items` 为空时折成一套模型预设（`legacy_default`，
-  名为「默认模型」），顶层 `llm.api_key` 会补到 `api_key` 留空的条目；`default` / `roles` 合成
+- 旧写法读入时自动折叠：缺少 `default` 角色预设时，顶层 `llm` 段折成一套模型预设（`legacy_default`，
+  名为「默认模型」，已有 `items` 也保留），顶层 `llm.api_key` 会补到 `api_key` 留空的条目；`default` / `roles` 合成
   「原有配置」预设，旧 `bindings[].profiles` 链只取第一档并折成只含 `chat` 的预设；缺少
   `default` 时自动补齐。在控制台保存一次即写回新结构。
 

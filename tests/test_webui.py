@@ -1640,6 +1640,7 @@ profiles:
         {"value": "", "label": "不指定（跟随默认角色预设对话模型）"},
         {"value": "p1", "label": "Google官方（p1）"},
         {"value": "p2", "label": "p2"},
+        {"value": "legacy_default", "label": "默认模型（legacy_default）"},
     ]
     field = next(
         item

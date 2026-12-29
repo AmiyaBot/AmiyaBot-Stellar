@@ -295,8 +295,8 @@ profiles:
 - `bindings[].group` 与 `direct_bindings[].user` 各自唯一；`preset` 必填且必须存在。
 - 控制台「模型配置」页保存会整段重写 `profiles`，段外注释不受影响；页面上没有的高级字段
   （`stop_sequences` / `extra_body` / `join_*` 等）保存时按 id 合并保留。
-- 旧写法读入时自动折叠：顶层 `llm` 段在 `items` 为空时折成一套模型预设（名为「默认模型」，
-  id 为 `legacy_default`）；顶层 `llm.api_key` 在折叠时会补到 `api_key` 留空的模型条目上；
+- 旧写法读入时自动折叠：缺少 `default` 角色预设时，顶层 `llm` 段折成一套模型预设（名为「默认模型」，
+  id 为 `legacy_default`，已有 `items` 也保留）；顶层 `llm.api_key` 在折叠时会补到 `api_key` 留空的模型条目上；
   `profiles.default` / `roles` 合成「原有配置」预设，旧 `bindings[].profiles` 链只取第一档并折成
   只含 `chat` 的预设；缺少 `default` 时会自动补齐并排到第一位。在控制台保存一次即写回新结构。
 - 启动日志会打印默认角色预设、群 / 单聊绑定与当前生效模型，确认路由看这些行。

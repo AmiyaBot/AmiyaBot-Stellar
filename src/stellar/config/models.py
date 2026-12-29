@@ -904,31 +904,35 @@ def fold_profiles(raw_profiles: Any, raw_llm: Any = None) -> dict[str, Any]:
             item["llm"] = dict(raw_item["llm"])
         items.append(item)
 
-    legacy_api_key = _strip(raw_llm.get("api_key"))
-    if legacy_api_key:
-        for item in items:
-            llm = item.get("llm")
-            if not isinstance(llm, dict):
-                llm = {}
-                item["llm"] = llm
-            if not _strip(llm.get("api_key")):
-                llm["api_key"] = legacy_api_key
+    raw_presets = _dicts(block.get("role_presets"))
+    # 已有 default 角色预设说明是新版保存的配置：残留的顶层 llm 不再折叠，
+    # 否则用户删掉的模型会被旧段落复活。
+    has_default_preset = any(_strip(preset.get("id")) == DEFAULT_PRESET_ID for preset in raw_presets)
 
-    # 已经写有扁平模型列表时，顶层 llm 只是遗留段：不能再把它折叠成一个
-    # 「默认模型」项，否则保存新版 profiles 后会多出一套重复模型。
+    legacy_api_key = _strip(raw_llm.get("api_key"))
     legacy_model_id = ""
-    if _llm_present(raw_llm):
-        for item in items:
-            if _equivalent_model(item, raw_llm, legacy_api_key):
-                legacy_model_id = _strip(item.get("id"))
-                break
-        if not legacy_model_id and not items:
-            legacy_model_id = _unique_item_id(items)
-            items.append({"id": legacy_model_id, "name": "默认模型", "llm": dict(raw_llm)})
+    if not has_default_preset:
+        if legacy_api_key:
+            for item in items:
+                llm = item.get("llm")
+                if not isinstance(llm, dict):
+                    llm = {}
+                    item["llm"] = llm
+                if not _strip(llm.get("api_key")):
+                    llm["api_key"] = legacy_api_key
+
+        if _llm_present(raw_llm):
+            for item in items:
+                if _equivalent_model(item, raw_llm, legacy_api_key):
+                    legacy_model_id = _strip(item.get("id"))
+                    break
+            if not legacy_model_id:
+                legacy_model_id = _unique_item_id(items)
+                items.append({"id": legacy_model_id, "name": "默认模型", "llm": dict(raw_llm)})
 
     names = {_strip(item.get("id")): _strip(item.get("name")) for item in items}
     presets: list[dict[str, Any]] = []
-    for raw_preset in _dicts(block.get("role_presets")):
+    for raw_preset in raw_presets:
         preset: dict[str, Any] = {
             "id": _strip(raw_preset.get("id")),
             "name": _strip(raw_preset.get("name")),
@@ -1012,6 +1016,8 @@ def fold_profiles(raw_profiles: Any, raw_llm: Any = None) -> dict[str, Any]:
                     (_strip(item.get("id")) for item in items if _strip(item.get("id"))), ""
                 )
                 roles[ROLE_CHAT] = seed_chat
+            if not roles[ROLE_CHAT] and legacy_model_id:
+                roles[ROLE_CHAT] = legacy_model_id
             default_preset: dict[str, Any] = {
                 "id": DEFAULT_PRESET_ID,
                 "name": DEFAULT_PRESET_NAME,

@@ -525,6 +525,43 @@ def test_existing_presets_win_over_legacy_fields() -> None:
     assert folded["bindings"] == [{"group": "1", "preset": "a"}]
 
 
+def test_pre_migration_llm_folds_alongside_existing_items() -> None:
+    """缺少 default 预设的旧配置：已有 items 时顶层 llm 仍要折进列表并成为默认 chat。"""
+    folded = fold_profiles(
+        {
+            "items": [
+                {"id": "p1", "llm": {"model": "m1", "api_key": "k1"}},
+                {"id": "p2", "llm": {"model": "m2"}},
+            ],
+            "role_presets": [{"id": "rp1", "roles": {"chat": "p1"}}],
+            "active": "",
+        },
+        {"provider": "doubao", "api_key": "sk-doubao", "model": "doubao-seed"},
+    )
+
+    assert [item["id"] for item in folded["items"]] == ["p1", "p2", "legacy_default"]
+    assert folded["items"][2]["llm"]["model"] == "doubao-seed"
+    assert folded["items"][1]["llm"]["api_key"] == "sk-doubao"
+    default = next(preset for preset in folded["role_presets"] if preset["id"] == "default")
+    assert default["roles"]["chat"] == "legacy_default"
+
+
+def test_leftover_llm_does_not_resurrect_after_default_preset_exists() -> None:
+    """已有 default 角色预设的新配置：残留顶层 llm 不再注入、也不再补 key。"""
+    folded = fold_profiles(
+        {
+            "items": [{"id": "p1", "llm": {"model": "m1"}}],
+            "role_presets": [{"id": "default", "roles": {"chat": "p1"}}],
+        },
+        {"provider": "doubao", "api_key": "sk-doubao", "model": "doubao-seed"},
+    )
+
+    assert [item["id"] for item in folded["items"]] == ["p1"]
+    assert "api_key" not in folded["items"][0]["llm"]
+    default = next(preset for preset in folded["role_presets"] if preset["id"] == "default")
+    assert default["roles"]["chat"] == "p1"
+
+
 # ---------------------------------------------------------------------------
 # 控制台：模型配置页的读写
 # ---------------------------------------------------------------------------
@@ -1191,7 +1228,8 @@ def test_profiles_view_normalizes_legacy_providers(work_dir: Path) -> None:
     legacy = (
         _BASE
         + "\nprofiles:\n  items:\n    - id: p1\n      llm:\n        provider: astraflow_gemini\n"
-        "        model: gemini-2.5-pro\n"
+        "        api_key: sk-own\n        model: gemini-2.5-pro\n"
+        '  role_presets:\n    - id: default\n      roles:\n        chat: p1\n'
     )
     view = _state(_write(work_dir, legacy)).profiles_view()
 
