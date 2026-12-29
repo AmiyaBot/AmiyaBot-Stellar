@@ -1116,6 +1116,30 @@ pipeline.handle()        回复前 groupkb.block(group_id, 用户这句话)
 **相似记忆会合并**：关键词重叠 ≥ 60% 或标题二元组 Jaccard ≥ 70%，且时间相差 ≤ 7 天，
 就并进同一条（要点取并集、摘要取更长的）。同一件事被聊三轮不该攒出三条记忆。
 
+### 长期记忆与滚动整合
+
+短期记忆超过 `max_notes` 或有条目超过 `max_age_days` 时，先交给一次后台整合调用沉淀成
+**长期记忆**（`data/groupkb/` 档案 `version: 2` 的 `long_term` 数组），成功后才删除已处理的旧记录：
+
+- 分类固定为 `member`（成员）/ `meme`（群梗）/ `fact`（共识）/ `event`（事件），清洗/打码/闸门与
+  短期记忆共用同一套（`clean_long_term` 再查一次）；字段上限 `title` 24、`summary` 180、
+  `points` 5×80、`keywords` 10×12、`entities` 6×16，`importance` 1–5；
+- 超量时选最旧 `max(overflow, effective_batch, len(expired))` 条（`consolidate_batch ≥ max_notes`
+  时 `effective_batch = max(1, max_notes // 2)`），过期时至少处理全部过期条目；
+- 单群单飞，受 `consolidate_min_interval_s` 约束；模型输出 `{"add", "update", "drop"}`：
+  `drop` 按 `mem_id` 删、`update` 保留 `created_at` / `recall_count` / `last_recalled_at` 并递增
+  `updated_at` / `source_count`、`add` 与既有条目高度相似时合并；读不懂则旧记录原样保留并记失败；
+- 超出 `long_term_max_items` 时按
+  `importance * 2 + log1p(recall_count) + 0.5 ** (age_days / 90)` 排序保留（同分按 `updated_at` 新者优先）；
+- 检索不走时间衰减、不受 `max_age_days` 限制：关键词 / 实体 / 标题 / 正文命中后按
+  `0.85 * strength + 0.15 * importance / 5` 排序，取 `long_term_inject_top_k` 条；
+- 注入块先放 `[长期记忆]`（受 `long_term_block_max_chars` 限制），有余量再放 `[近期记录]`
+  （受 `block_max_chars` 限制），共用同一标题与边界说明；`block()` 只在内存里累加召回统计；
+- `use_group_model=true` 时归纳与整合都优先走 `AgentPool` 的群绑定模型链（未绑定群走默认组合的
+  `chat`），失败逐档回落，最终由默认模型兜底；关掉后固定用默认模型；
+- `aclose()` 不发起新调用：开启长期记忆且有路由时只把短期记录压到
+  `max_notes + max(effective_batch, 10)` 的软缓冲，把整合留到下次启动。
+
 ### 回忆：检索与注入
 
 `select_notes()` 两条通路互补：
@@ -1161,7 +1185,7 @@ pipeline.handle()        回复前 groupkb.block(group_id, 用户这句话)
 
 | 命令 | 作用 |
 |---|---|
-| `/memory` | 看这个群记住了多少、最近 5 条主题（读本地档案，**不烧 token**） |
+| `/memory` | 看这个群记住了多少、最近 5 条主题、长期记忆条数与最近 3 条标题（读本地档案，**不烧 token**） |
 | `/memory reset` | 忘掉这个群的全部记忆（内存 + 磁盘 + 在飞归纳）。默认仅**群管理员** |
 
 查看对所有人开放（「它到底记了我什么」必须能被问）；重置只给管理员（`groupkb.reset_admin_only`），
@@ -1186,6 +1210,10 @@ pipeline.handle()        回复前 groupkb.block(group_id, 用户这句话)
 | `distill skipped reason=too_few_samples` | 样本不足 `min_messages`（正常，尤其在慢群） |
 | `distill unparsable, keep samples` | 模型没按 JSON 回，样本与旧记忆都保留，等下个窗口重试 |
 | `distill failed … keep old memory` | 调用失败（超时 / 5xx），旧记忆不动 |
+| `consolidate done notes-=… notes=… long_term=… ops=… saved=…` | 每整合一次一行 |
+| `consolidate unparsable, keep notes` | 整合输出读不懂，旧记录原样保留，等下次重试 |
+| `consolidate failed … keep old notes` | 整合调用失败（超时 / 5xx），旧记录不动 |
+| `llm route failed … fallback` | 群绑定模型链某一档失败，正在换下一档 |
 | `groupkb observe failed` | 采样异常，已被吞掉，不影响回复 |
 
 ### 不做什么

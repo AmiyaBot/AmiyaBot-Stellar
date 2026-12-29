@@ -1049,7 +1049,7 @@
         const id = manualOpenid.value.trim();
         if (!id) return;
         if (!allGroups.value.some((item) => item.id === id)) {
-          extraGroups.value = [...extraGroups.value, { id, messages: 0, notes: 0, preset: "", override_count: 0 }];
+          extraGroups.value = [...extraGroups.value, { id, messages: 0, notes: 0, long_term: 0, preset: "", override_count: 0 }];
           S.needGroupNames([id]);
         }
         selected.value = id;
@@ -1140,6 +1140,17 @@
           .filter((bucket) => bucket.items.length);
       });
       const notes = computed(() => detail.value?.kb?.notes || []);
+      const longTerm = computed(() => detail.value?.kb?.long_term || []);
+      const LONG_TERM_LABELS = { member: "成员", meme: "群梗", fact: "共识", event: "事件" };
+      function longTermLabel(category) {
+        return LONG_TERM_LABELS[category] || category || "长期";
+      }
+      function longTermType(category) {
+        if (category === "member") return "info";
+        if (category === "meme") return "warning";
+        if (category === "fact") return "success";
+        return "default";
+      }
       const levelPercent = computed(() => {
         const item = styleInfo.value;
         if (!item.messages_seen) return 0;
@@ -1182,7 +1193,8 @@
         resetGroupConfig, resetSelfTune, toggleField, setField, setPreset, setActivePreset, resetArchive,
         deleteGroup, addBlocked, setBlockedLevel, removeBlocked, shortUser,
         addManualGroup, avatarText, info, botState, infoTags, fmtJoined,
-        styleInfo, styleSurface, styleTraits, notes, levelPercent, levelGap,
+        styleInfo, styleSurface, styleTraits, notes, longTerm, longTermLabel, longTermType,
+        levelPercent, levelGap,
         blockEditing, blockDraft, blockSaving, dropTrait, startBlockEdit, cancelBlockEdit, saveBlock,
         chatMessages, chatTotal, chatHasMore, chatEnabled, chatLoading, chatOlder, chatError,
         chatScroller, loadChat, loadOlderChat, onChatScroll, clearChat, chatClock, chatDay, showChatDay, chatAvatar,
@@ -1265,6 +1277,7 @@
                     <span v-if="S.groupNameReason(group.id)" class="gm-name-bad" :title="S.groupNameReason(group.id)">群名未取到</span>
                     <span>{{ group.preset ? group.preset_name : '默认组合' }}</span>
                     <span v-if="group.messages"> · {{ S.fmtNumber(group.messages) }} 条</span>
+                    <span v-if="group.notes || group.long_term"> · {{ group.notes }} 记忆<template v-if="group.long_term">/{{ group.long_term }} 长期</template></span>
                   </template>
                 </div>
               </div>
@@ -1715,13 +1728,15 @@
                 <n-tab-pane name="kb">
                   <template #tab>
                     <span>群知识库</span>
-                    <n-tag v-if="notes.length" size="tiny" :bordered="false" style="margin-left: 6px">{{ notes.length }}</n-tag>
+                    <n-tag v-if="notes.length || longTerm.length" size="tiny" :bordered="false" style="margin-left: 6px">
+                      {{ notes.length + longTerm.length }}
+                    </n-tag>
                   </template>
 
                   <div class="stack">
                     <div class="row-between" style="gap: 12px; align-items: center; flex-wrap: wrap">
                       <span class="muted" style="font-size: 12px">
-                        {{ notes.length }} 条记忆 · 观察 {{ S.fmtNumber(detail?.kb?.group?.messages_seen || 0) }} 条
+                        {{ notes.length }} 条记忆 · {{ longTerm.length }} 条长期 · 观察 {{ S.fmtNumber(detail?.kb?.group?.messages_seen || 0) }} 条
                       </span>
                       <n-popconfirm @positive-click="resetArchive('kb')">
                         <template #trigger><n-button size="tiny" quaternary type="error">忘掉这个群</n-button></template>
@@ -1729,7 +1744,35 @@
                       </n-popconfirm>
                     </div>
 
-                    <div v-if="!notes.length" class="empty-line">
+                    <div v-if="longTerm.length" class="stack" style="gap: 10px">
+                      <div class="gm-subhead">长期记忆</div>
+                      <div v-for="item in longTerm" :key="item.mem_id" class="note-card">
+                        <div class="row-between">
+                          <div class="row" style="gap: 6px; align-items: center">
+                            <n-tag size="tiny" :type="longTermType(item.category)" :bordered="false">
+                              {{ longTermLabel(item.category) }}
+                            </n-tag>
+                            <span style="font-weight: 600; font-size: 13px">{{ item.title || '（无标题）' }}</span>
+                          </div>
+                          <span class="muted" style="font-size: 11px">
+                            重要度 {{ item.importance ?? '—' }} · 召回 {{ item.recall_count || 0 }} 次
+                          </span>
+                        </div>
+                        <div v-if="item.summary" style="margin-top: 5px; font-size: 12.5px">{{ item.summary }}</div>
+                        <ul v-if="item.points && item.points.length" class="note-points">
+                          <li v-for="(point, index) in item.points" :key="index">{{ point }}</li>
+                        </ul>
+                        <div class="row row-wrap" style="margin-top: 6px; gap: 6px; align-items: center">
+                          <n-tag v-for="word in item.keywords || []" :key="'k-' + word" size="tiny" :bordered="false">{{ word }}</n-tag>
+                          <n-tag v-for="entity in item.entities || []" :key="'e-' + entity" size="tiny" :bordered="false" type="info">{{ entity }}</n-tag>
+                          <span v-if="item.updated_at" class="muted" style="font-size: 11px">
+                            更新于 {{ S.fmtClock(item.updated_at) }}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div v-if="!notes.length && !longTerm.length" class="empty-line">
                       这个群还没有归纳出记忆。一段对话至少 {{ view?.kb?.config?.min_messages ?? '若干' }} 条才会总结出一条。
                     </div>
                     <div v-else class="stack" style="gap: 10px">

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -711,3 +712,28 @@ def test_tts_amiya_requires_base_url(paths: dict[str, str]) -> None:
 
     filled = _config_with(paths, head + "  base_url: 'http://127.0.0.1:9880'\n")
     assert load_settings(config_path=filled).behavior.tts.effective_base_url == "http://127.0.0.1:9880"
+
+
+def test_groupkb_consolidate_batch_warns_when_not_below_max_notes(
+    paths: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """开启长期记忆且 consolidate_batch >= max_notes 时 warn（运行期自动收到 max_notes//2）。"""
+    body = _CREDENTIALS + _MINIMAL_MCP + "groupkb:\n  max_notes: 10\n  consolidate_batch: 10\n"
+    with caplog.at_level(logging.WARNING, logger="stellar"):
+        settings = load_settings(config_path=_config_with(paths, body))
+    assert settings.behavior.groupkb.max_notes == 10
+    assert settings.behavior.groupkb.consolidate_batch == 10
+    assert any("groupkb.consolidate_batch=10" in rec.getMessage() for rec in caplog.records), caplog.text
+
+    caplog.clear()
+    disabled = body + "  long_term_enabled: false\n"
+    with caplog.at_level(logging.WARNING, logger="stellar"):
+        settings_disabled = load_settings(config_path=_config_with(paths, disabled))
+    assert settings_disabled.behavior.groupkb.long_term_enabled is False
+    assert not any("groupkb.consolidate_batch" in rec.getMessage() for rec in caplog.records)
+
+    caplog.clear()
+    below = _CREDENTIALS + _MINIMAL_MCP + "groupkb:\n  max_notes: 10\n  consolidate_batch: 9\n"
+    with caplog.at_level(logging.WARNING, logger="stellar"):
+        load_settings(config_path=_config_with(paths, below))
+    assert not any("groupkb.consolidate_batch" in rec.getMessage() for rec in caplog.records)

@@ -445,6 +445,11 @@ def check_group_behavior(behavior: BehaviorConfig, *, quiet: bool = True) -> lis
         )
     if groupkb.enabled and not groupkb.blocked_words:
         warn("groupkb.blocked_words 为空：脏话与歧视词会被写进群记忆。除非你确定这个群不需要，否则删掉这一行用内置表")
+    if groupkb.long_term_enabled and groupkb.consolidate_batch >= groupkb.max_notes:
+        warn(
+            f"groupkb.consolidate_batch={groupkb.consolidate_batch} 大于等于 groupkb.max_notes="
+            f"{groupkb.max_notes}，运行时会自动把单次整合批次上限收到 max_notes//2"
+        )
 
     web = behavior.web
     if web.enabled:

@@ -502,6 +502,8 @@ class PageSource:
     reset: Callable[[str], bool] | None = None
     # 单群正文（列表不带正文的页面用；返回条目数组）
     detail: Callable[[str], list[dict[str, Any]]] | None = None
+    # 单群长期记忆（与 detail 并列返回，不参与列表轮询）
+    long_term: Callable[[str], list[dict[str, Any]]] | None = None
     # 控制台手改：删一条特征 / 整段替换注入块；为 ``None`` 时页面只读
     drop_trait: Callable[[str, str, str], bool] | None = None
     set_block: Callable[[str, str], bool] | None = None
@@ -831,6 +833,8 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsS
             target = (group_id or "").strip()
             if target and source.detail is not None:
                 data["detail"] = {"group_id": target, "notes": source.detail(target)}
+                if source.long_term is not None:
+                    data["detail"]["long_term"] = source.long_term(target)
         except Exception as exc:  # 快照失败不该让整页 500
             _log.warning(f"page snapshot failed name={name} err={type(exc).__name__}: {exc}")
             return {"ok": False, "available": True, "message": f"读取失败：{type(exc).__name__}", "data": {}}

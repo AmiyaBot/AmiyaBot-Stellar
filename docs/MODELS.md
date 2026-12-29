@@ -15,7 +15,7 @@ profiles.items[]        模型预设：provider / model / key / 温度 / 思考�
 stickers.learn_profile  表情包打标：全局唯一，不进角色组合、不跟群换
 video.profile           视频理解：全局唯一，留空则沿用当前会话模型
 
-profiles.active         默认组合：未绑定群 + 全部后台调用用它
+profiles.active         默认组合：未绑定群 + 不随群走的调用用它
 profiles.bindings[]     群 → 一套组合，只替换该群的 chat；失败由默认模型接手
 llm 段                  默认模型配置：唯一能当「默认」的那套，页面顶部直接编辑
 ```
@@ -69,6 +69,8 @@ profiles:
 - `active` 是进程级的：未绑定群的对话与接话预筛都从它取值，不能按群区分。
 - 默认模型只有一处：`llm` 段。模型预设**不能**当默认——它们只被角色组合和群绑定消费。
 - 群绑定只替换 `chat`：后台角色是进程级资源，不跟着群走。
+- 群记忆例外：`groupkb.use_group_model`（默认 `true`）让归纳与长期整合优先走该群绑定的
+  `chat` 链（未绑定群走默认组合的 `chat`），失败逐档回落到默认模型；关掉后固定用默认模型。
 - 表情包打标与视频理解不进组合：分别固定读 `stickers.learn_profile` 与 `video.profile`（在「系统配置」对应卡片选模型预设，`video.profile` 留空时沿用当前会话模型）；
   组合里写 `sticker_learn` 会被忽略。
 - 旧写法（`default` / `roles` / `bindings[].profiles`）读进来会折成组合，行为不变：

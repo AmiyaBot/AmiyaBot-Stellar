@@ -15,7 +15,7 @@
 | 词 | 指什么 |
 |---|---|
 | MCP 知识库 | 外部 MCP 服务提供的游戏资料（干员、材料、关卡、公开招募）。本文说「知识库」都指它 |
-| 群记忆 | `groupkb` 段。把一个群里「聊过什么」归纳成带时间的条目，只存归纳结果。控制台里在「群聊管理」右栏按群查看 |
+| 群记忆 | `groupkb` 段。把一个群里「聊过什么」归纳成带时间的条目，并把超量/过期的短期记忆整合成长期记忆，只存归纳结果。控制台里在「群聊管理」右栏按群查看 |
 | 群风格 | `style` 段。只学一个群「怎么说」，不学「说什么」 |
 | 被点名 | @ 机器人、私聊、引用机器人的消息、在群里叫名字。这几类走完整 Agent |
 | 旁听 | 收到群里没点名的消息，放进缓冲，不直接回 |
@@ -127,7 +127,7 @@ src/stellar/
 │   ├── chat_channel.py  回复通道装饰器：把发出去的群消息抄进聊天记录
 │   ├── judge.py         灰区判官：放行之后、调模型之前的一次二分类
 │   ├── style.py         群风格采样 / 归纳 / 注入
-│   ├── groupkb.py       群记忆：采样 / 归纳 / 检索 / 注入
+│   ├── groupkb.py       群记忆：采样 / 归纳 / 长期整合 / 检索 / 注入
 │   ├── pipeline.py      单条消息编排与内置命令门面
 │   ├── pipeline_ambient.py  主动接话、观察跳过记录与旁听上下文拼装
 │   └── pipeline_helpers.py  纯辅助函数、SessionGate 与 ConcurrencyLimiter
@@ -221,7 +221,8 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 机器人发言会带上这次回复的记录 id（`RequestContext.reply_record_id`），控制台点气泡
 就按它打开抽屉里的链路详情——详情组件 `views/record_detail.js` 与「回复记录」页共用。
 
-「群聊管理」里的群风格与群记忆读的是组件自己的 `snapshot()`（内存里的档案 + 当前配置），
+「群聊管理」里的群风格与群记忆读的是组件自己的 `snapshot()` 与按群正文接口
+（群记忆的 `notes_of()` / `long_term_of()`，内存里的档案 + 当前配置），
 由装配根以 `PageSource` 注入，控制台不反向 import 会话层。重置按钮走组件自身的
 `reset()`，与群里 `/memory reset`、`/style reset` 是同一条路径。
 

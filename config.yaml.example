@@ -651,6 +651,24 @@ groupkb:
   # 最多保留多少个群的档案（内存与磁盘同时收敛）
   max_groups: 50
 
+  # —— 长期记忆与滚动整合 ——
+  # 超量或过期的短期记忆先交给模型整合成长期记忆再删除原记录；关掉 = 只按原规则淘汰
+  long_term_enabled: true
+  # 每群长期记忆条数上限，超出按「重要度 + 回忆次数 + 新鲜度」保留分淘汰
+  long_term_max_items: 60
+  # 单次整合最多处理多少条旧记录；大于等于 max_notes 时运行期自动收到 max_notes//2
+  consolidate_batch: 50
+  # 同群两次整合的最小间隔（秒）
+  consolidate_min_interval_s: 300
+  # 单次整合请求超时（秒）
+  consolidate_timeout_s: 60
+  # 与当前问题相关的长期记忆最多注入几条（0 = 不注入长期记忆）
+  long_term_inject_top_k: 2
+  # 注入块里 [长期记忆] 段的字数上限
+  long_term_block_max_chars: 350
+  # 归纳/整合优先用该群绑定的模型组合，失败回落到默认模型
+  use_group_model: true
+
   # —— 注入（回复侧，零额外调用） ——
   # 问句像在回忆（「上次」「之前」「还记得」）时，总是带上最近几条
   inject_recent: 2

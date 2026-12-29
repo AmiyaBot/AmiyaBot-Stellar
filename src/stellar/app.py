@@ -42,7 +42,14 @@ from stellar.conversation.tickets import ButtonTicketStore
 from stellar.core.accounts import AccountGroupMap
 from stellar.core.billing import BillingStore
 from stellar.core.chatlog import ChatLog
-from stellar.core.contracts import VIDEO_TOOL_SERVER, WEB_TOOL_SERVER, ProbeReport, ToolCallContext, tool_context_now
+from stellar.core.contracts import (
+    VIDEO_TOOL_SERVER,
+    WEB_TOOL_SERVER,
+    LLMClient,
+    ProbeReport,
+    ToolCallContext,
+    tool_context_now,
+)
 from stellar.core.errors import ConfigError
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger, setup_logging
@@ -529,7 +536,19 @@ async def assemble(
         f"block_max={behavior.style.block_max_chars} dir={behavior.style.dir or '-'}"
     )
     # 群记忆（记「说过什么」）。与风格共用接收通路。
-    groupkb = GroupKnowledge(behavior.groupkb, llm=llm, cfg_of=group_config.groupkb_for)
+    # 路由按群实时查 AgentPool：热重载重建模型时这里自动拿到新客户端。
+    def _group_llm_routes(group_id: str) -> list[tuple[LLMClient, str]]:
+        pool = pool_holder[0]
+        if pool is None:
+            return []
+        return [(route.agent.llm, route.profile) for route in pool.chain_for_group(group_id)]
+
+    groupkb = GroupKnowledge(
+        behavior.groupkb,
+        llm=llm,
+        cfg_of=group_config.groupkb_for,
+        llm_routes_of=_group_llm_routes,
+    )
     log.info(
         f"groupkb {'on' if behavior.groupkb.enabled else 'off'} "
         f"observe={behavior.groupkb.min_messages} every={behavior.groupkb.distill_every} "
@@ -1129,6 +1148,7 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
                         snapshot=context.groupkb.snapshot,
                         reset=context.groupkb.reset,
                         detail=context.groupkb.notes_of,
+                        long_term=context.groupkb.long_term_of,
                     ),
                     "style": PageSource(
                         snapshot=context.style.snapshot,

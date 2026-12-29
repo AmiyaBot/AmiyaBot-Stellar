@@ -998,6 +998,8 @@ def test_console_http_routes_and_auth(work_dir: Path) -> None:
     state.sources["kb"] = console.PageSource(
         snapshot=lambda: {"enabled": True, "groups": [{"group_id": "g1"}]},
         reset=lambda group_id: group_id == "g1",
+        detail=lambda group_id: [{"title": "基建排班", "group_id": group_id}],
+        long_term=lambda group_id: [{"mem_id": "m1", "category": "fact", "title": "共识", "group_id": group_id}],
     )
     handle = console._build(state, "127.0.0.1", 0, "s3cret")
     handle.start()
@@ -1024,6 +1026,11 @@ def test_console_http_routes_and_auth(work_dir: Path) -> None:
         status, body = _get(handle.url + "/api/kb", token="s3cret")
         assert status == 200
         assert body["data"]["groups"][0]["group_id"] == "g1"
+        assert "detail" not in body["data"]
+        status, body = _get(handle.url + "/api/kb?group=g1", token="s3cret")
+        assert status == 200
+        assert body["data"]["detail"]["notes"] == [{"title": "基建排班", "group_id": "g1"}]
+        assert body["data"]["detail"]["long_term"][0]["mem_id"] == "m1"
         status, body = _post(handle.url + "/api/kb/reset", {"group_id": "g1"}, token="s3cret")
         assert status == 200
         assert body["removed"] is True
@@ -1283,6 +1290,55 @@ def test_page_detail_is_fetched_only_when_asked(work_dir: Path) -> None:
     body = state.page("kb", "g1")
     assert body["data"]["detail"] == {"group_id": "g1", "notes": [{"title": "基建排班", "group_id": "g1"}]}
     assert asked == ["g1"]
+
+
+def test_page_detail_includes_long_term_when_source_provides_it(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+    state.sources["kb"] = console.PageSource(
+        snapshot=lambda: {"enabled": True, "groups": [{"group_id": "g1"}]},
+        detail=lambda group_id: [{"title": "基建排班", "group_id": group_id}],
+        long_term=lambda group_id: [{"mem_id": "m1", "category": "fact", "title": "共识", "group_id": group_id}],
+    )
+
+    body = state.page("kb", "g1")
+
+    assert body["data"]["detail"]["notes"] == [{"title": "基建排班", "group_id": "g1"}]
+    assert body["data"]["detail"]["long_term"] == [
+        {"mem_id": "m1", "category": "fact", "title": "共识", "group_id": "g1"}
+    ]
+
+
+def test_group_detail_exposes_long_term_alongside_notes(work_dir: Path) -> None:
+    state = _state(_write(work_dir))
+    state.sources["kb"] = console.PageSource(
+        snapshot=lambda: {
+            "groups": [{"group_id": "g1", "note_count": 2, "long_term_count": 1, "messages_seen": 20}],
+            "config": {},
+        },
+        detail=lambda group_id: [{"note_id": "n1", "title": "短期", "group_id": group_id}],
+        long_term=lambda group_id: [{"mem_id": "m1", "category": "meme", "title": "群梗", "group_id": group_id}],
+    )
+
+    view = state.groups_view()
+    assert view["groups"][0]["notes"] == 2
+    assert view["groups"][0]["long_term"] == 1
+
+    status, detail = state.group_detail("g1")
+    assert status == 200
+    assert detail["kb"]["notes"] == [{"note_id": "n1", "title": "短期", "group_id": "g1"}]
+    assert detail["kb"]["long_term"] == [{"mem_id": "m1", "category": "meme", "title": "群梗", "group_id": "g1"}]
+
+    def boom(group_id: str) -> list[dict]:
+        raise RuntimeError("boom")
+
+    state.sources["kb"] = console.PageSource(
+        snapshot=lambda: {"groups": [{"group_id": "g1"}]},
+        detail=lambda group_id: [],
+        long_term=boom,
+    )
+    status, detail = state.group_detail("g1")
+    assert status == 200
+    assert detail["kb"]["long_term"] == []
 
 
 def test_tts_form_shows_fields_per_provider() -> None:

@@ -244,7 +244,9 @@ profiles:
   只兜模型侧故障（`llm_error` / `llm_timeout`）；工具不可用、整轮超时换模型也救不了。
 - 兜底档只影响「对话失败后换一档」，不参与角色派发——后台调用没有重试链。
 - `active` 只影响进程级：未绑定群、接话预筛、表情打标的默认来源。留空 = 默认模型。
-- `items[].llm` 是完整的 `LLMConfig`。群记忆与灰区判官跟随「默认组合」的 `chat`。
+- `items[].llm` 是完整的 `LLMConfig`。灰区判官跟随「默认组合」的 `chat`；群记忆默认
+  （`groupkb.use_group_model: true`）归纳与长期整合优先走该群绑定的 `chat` 链，未绑定群走默认组合的
+  `chat`，失败逐档回落到默认模型；关掉后固定用默认模型。
   表情包打标**不在组合里**：它固定读 `stickers.learn_profile`（全局唯一，不跟群换）。
   搜索与语音使用各自的专用配置。
 - `api_key` 留空继承默认模型；`base_url` **不继承**，留空就按该组自己的 `provider` 取默认端点。
@@ -477,6 +479,14 @@ B 站视频理解内置工具（`video_digest`），详细机制与选档规则�
 | `max_notes` | `200` | 每群记忆条数上限，超出按时间淘汰 |
 | `max_age_days` | `90` | 记忆保留天数 |
 | `max_groups` | `50` | 档案数量上限（内存与磁盘同时收敛） |
+| `long_term_enabled` | `true` | 超量或过期的短期记忆先整合成长期记忆再删除；关掉 = 只按原规则淘汰 |
+| `long_term_max_items` | `60` | 每群长期记忆条数上限，超出按保留分淘汰 |
+| `consolidate_batch` | `50` | 单次整合最多处理多少条旧记录；≥ `max_notes` 时运行期自动收到 `max_notes//2` |
+| `consolidate_min_interval_s` | `300` | 同群两次整合的最小间隔（秒） |
+| `consolidate_timeout_s` | `60` | 单次整合超时（秒） |
+| `long_term_inject_top_k` | `2` | 与当前问题相关的长期记忆最多注入几条（0 = 不注入） |
+| `long_term_block_max_chars` | `350` | `[长期记忆]` 段字数上限（120–1500） |
+| `use_group_model` | `true` | 归纳/整合优先走该群绑定的模型组合，失败回落默认模型 |
 | `inject_recent` | `2` | 问句像在回忆时额外带的最近记忆条数（0 = 不带） |
 | `inject_top_k` | `3` | 与当前问题相关的记忆最多注入几条 |
 | `inject_recent_hours` | `72` | 「最近」的判定窗口；更旧的只在关键词命中时出现 |
@@ -497,6 +507,8 @@ B 站视频理解内置工具（`video_digest`），详细机制与选档规则�
    表现为「群里聊了很久也没记住」。
 3. 采样通路与 `style` 相同（见上）。想让机器人「只听不说但记得住」，
    用 `ambient.enabled=true` + `observe_only=true`，不要关 `enabled`。
+4. **`consolidate_batch ≥ max_notes` 且 `long_term_enabled` 时会 warn**：运行期会自动
+   把单次整合批次上限收到 `max_notes // 2`，不是非法配置。
 
 ## stickers
 
@@ -654,6 +666,8 @@ npm --prefix frontend run build
   群归属按收到消息的账号记录在 `data/group-accounts.json`，切账号只过滤展示、不改群数据。
   群风格页可手改：特征 tag 点 × 删这一条权重，注入文本可整段编辑（留空保存 = 恢复自动）。
   两者写进 `data/style/` 的档案（`block_override` 与 `traits`），规则见 `BEHAVIOR.md` §11。
+  群知识库页签同时展示短期记忆与长期记忆（分类、重要度、召回次数），数据来自
+  `groupkb.notes_of` 与 `groupkb.long_term_of`。
 - **聊天记录页签**是模拟聊天窗口：用户消息靠左、机器人回复靠右，每行先给名字与时间，
   气泡里是正文（图片按缩略图平铺，语音与表情只标类型；QQ 图床有防盗链、原生链接又常是 http，
   图片统一经 `/api/groups/chat/image` 同源代理，只放行 QQ 图床域名）；被引用的消息在气泡顶部还原成

@@ -1128,6 +1128,27 @@ class GroupKBConfig(BaseModel):
     recency_half_life_days: float = Field(7.0, gt=0.0, description="只影响排序，不影响过期。")
     min_score: float = Field(0.15, ge=0.0, le=1.0, description="低于它的记忆不进提示词。")
 
+    # —— 长期记忆与滚动整合 ——
+    long_term_enabled: bool = Field(
+        True,
+        description="把超量或过期的短期记忆整合成长期记忆；关掉 = 只按原规则淘汰。",
+    )
+    long_term_max_items: int = Field(60, ge=1, description="每群长期记忆条数上限，超出按保留分淘汰。")
+    consolidate_batch: int = Field(50, ge=1, description="单次整合最多处理多少条旧记忆。")
+    consolidate_min_interval_s: float = Field(300.0, ge=0.0, description="同群两次整合的最小间隔（秒）。")
+    consolidate_timeout_s: float = Field(60.0, gt=0.0, description="单次整合调用超时（秒）。")
+    long_term_inject_top_k: int = Field(2, ge=0, le=5, description="与当前问题相关的长期记忆最多注入几条。")
+    long_term_block_max_chars: int = Field(
+        350,
+        ge=120,
+        le=1500,
+        description="[长期记忆] 段字数上限（含段标题；放不下就不展示这一段）。",
+    )
+    use_group_model: bool = Field(
+        True,
+        description="群记忆归纳与整合优先使用该群绑定的模型组合，失败再回落到默认模型。",
+    )
+
     # —— 命令 ——
     reset_admin_only: bool = Field(True, description="群共享记忆，不能谁都能一键抹掉。")
     blocked_words: list[str] = Field(

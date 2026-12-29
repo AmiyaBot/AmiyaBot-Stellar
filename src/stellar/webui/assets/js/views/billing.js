@@ -18,6 +18,7 @@
   const labels = {
     answer: "对话回复", join: "主动接话", judge: "主动插话判断", vision: "识图",
     sticker: "表情包学习", style: "群风格学习", groupkb: "群知识库学习",
+    groupkb_consolidate: "群长期记忆归档",
     web_search: "联网搜索", web_fetch: "网页抓取", tts: "语音合成", probe: "连接测试",
     group: "群聊", direct: "私聊", channel: "频道", public: "公共任务",
     known: "已计费", unknown: "费用未知", unpriced: "未配置价格",

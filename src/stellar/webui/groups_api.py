@@ -247,6 +247,7 @@ class _GroupsStateMixin:
                     "level": int(style_item.get("level") or 0),
                     "level_text": str(style_item.get("level_text") or ""),
                     "notes": int(kb_item.get("note_count") or 0),
+                    "long_term": int(kb_item.get("long_term_count") or 0),
                     "preset": preset,
                     "preset_name": preset_names.get(preset, preset) or "默认模型",
                     "override_count": override_count,
@@ -438,6 +439,7 @@ class _GroupsStateMixin:
         )
 
         notes: list[dict[str, Any]] = []
+        long_term: list[dict[str, Any]] = []
         kb = self._archive_snapshot("kb")
         source = self.sources.get("kb")
         if source is not None and source.detail is not None:
@@ -445,6 +447,11 @@ class _GroupsStateMixin:
                 notes = source.detail(target) or []
             except Exception as exc:  # 读不到记忆只影响这一块
                 _log.debug(f"kb notes failed group={target[:8]}… err={type(exc).__name__}: {exc}")
+        if source is not None and source.long_term is not None:
+            try:
+                long_term = source.long_term(target) or []
+            except Exception as exc:  # 长期记忆读失败不影响短期列表
+                _log.debug(f"kb long_term failed group={target[:8]}… err={type(exc).__name__}: {exc}")
         kb_item = next(
             (
                 item
@@ -480,7 +487,7 @@ class _GroupsStateMixin:
                 "editable": store is not None,
             },
             "style": style_item,
-            "kb": {"notes": notes, "group": kb_item},
+            "kb": {"notes": notes, "long_term": long_term, "group": kb_item},
             "blocked": {"users": blocked_users, "levels": list(BLOCK_LEVELS)},
         }
 

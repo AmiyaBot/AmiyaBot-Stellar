@@ -311,3 +311,33 @@ def test_resolve_cache_and_revalidate_on_global_change(tmp_path: Path) -> None:
     changed_tts = store.revalidate()
     assert "g-cache" in changed_tts
     assert "tts" not in store.override_sections("g-cache")
+
+
+def test_groupkb_long_term_fields_are_overridable_per_group(tmp_path: Path) -> None:
+    """长期记忆/整合的 8 个字段都允许按群覆盖，未覆盖字段继续继承全局。"""
+    fields = {
+        "long_term_enabled": False,
+        "long_term_max_items": 90,
+        "consolidate_batch": 12,
+        "consolidate_min_interval_s": 45.0,
+        "consolidate_timeout_s": 25.0,
+        "long_term_inject_top_k": 1,
+        "long_term_block_max_chars": 420,
+        "use_group_model": False,
+    }
+    assert set(fields) <= set(overridable_fields("groupkb"))
+
+    store = _store(tmp_path, BehaviorConfig())
+    store.patch_group("g-1", set_sections={"groupkb": fields})
+
+    resolved = store.resolve("g-1").groupkb
+    for key, value in fields.items():
+        assert getattr(resolved, key) == value
+    defaults = BehaviorConfig().groupkb
+    for key in ("enabled", "min_messages", "distill_every", "max_notes", "max_age_days"):
+        assert getattr(resolved, key) == getattr(defaults, key)
+
+    other = store.resolve("g-2").groupkb
+    assert other.long_term_enabled is True
+    assert other.use_group_model is True
+    assert other.long_term_max_items == defaults.long_term_max_items
