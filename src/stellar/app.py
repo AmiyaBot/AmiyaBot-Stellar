@@ -1251,10 +1251,10 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
     这期间用户就能把浏览器打开；``assemble`` 失败时也仍然能改配置。
     """
     setup_logging(settings.behavior.logging.level, log_file=settings.behavior.logging.file or None)
-    chat_llm = settings.llm_for_role(ROLE_CHAT)
+    chat_profile, chat_llm = settings.llm_for_role(ROLE_CHAT)
     get_logger(stage="config").info(
         f"config loaded servers={[s.name for s in settings.enabled_servers()]} "
-        f"model={chat_llm.model} profile={settings.profile_name(settings.profile_for_role(ROLE_CHAT))} "
+        f"model={chat_llm.model} profile={settings.profile_name(chat_profile)} "
         f"preset={settings.active_preset_name()} "
         f"prefix={settings.behavior.bot.prefix!r} "
         f"thinking={chat_llm.thinking or 'default'} "
